@@ -1646,7 +1646,18 @@ void VKGSRender::clear_surface(u32 mask)
 	u8 ctx = rsx::framebuffer_creation_context::context_draw;
 	if (mask & RSX_GCM_CLEAR_COLOR_RGBA_MASK) ctx |= rsx::framebuffer_creation_context::context_clear_color;
 	if (mask & RSX_GCM_CLEAR_DEPTH_STENCIL_MASK) ctx |= rsx::framebuffer_creation_context::context_clear_depth;
+
+	// vanillad1: X527 CFDROP: a depth clear whose scissor covers the whole surface clip (prepare_rtts' depth commit may drop
+	// the dead colour section at the same address instead of writing it back)
+	{
+		const auto& r = rsx::method_registers;
+		m_vd1_cfdrop_clear = (mask & RSX_GCM_CLEAR_DEPTH_BIT) && vd1::live(vd1::lf::CFDROP) &&
+			r.surface_clip_origin_x() == 0 && r.surface_clip_origin_y() == 0 &&
+			r.scissor_origin_x() == 0 && r.scissor_origin_y() == 0 &&
+			r.scissor_width() >= r.surface_clip_width() && r.scissor_height() >= r.surface_clip_height();
+	}
 	init_buffers(rsx::framebuffer_creation_context{ctx});
+	m_vd1_cfdrop_clear = false;
 
 	if (!m_graphics_state.test(rsx::rtt_config_valid))
 	{
@@ -3162,10 +3173,11 @@ void VKGSRender::vd1_subn_on_submit()
 	if (now - s.last_ms < 10000) return;
 	auto& pm = m_prog_buffer->m_vd1_pmemo_stats; // vanillad1: X527 PMEMO
 	rsx_log.notice("vanillad1: subn 10s: SUBN=%u primary submits %u (by SUBN %u, empty %u), draws %llu, max %u a submit; "
-		"submits with 1-15 draws %u, 16-63 %u, 64-255 %u, 256-1023 %u, 1024+ %u; PMEMO=%u hits %u misses %u bad %u",
+		"submits with 1-15 draws %u, 16-63 %u, 64-255 %u, 256-1023 %u, 1024+ %u; PMEMO=%u hits %u misses %u bad %u; CFDROP=%u commit flushes %u dropped %u",
 		vd1::live(vd1::lf::SUBN), s.submits, s.by_subn, s.empty, s.draws, s.max_draws, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.hist[4],
-		vd1::live(vd1::lf::PMEMO), pm[0], pm[1], pm[2]);
+		vd1::live(vd1::lf::PMEMO), pm[0], pm[1], pm[2], vd1::live(vd1::lf::CFDROP), m_texture_cache.vd1_cf_flush, m_texture_cache.vd1_cf_drop);
 	pm[0] = pm[1] = pm[2] = 0;
+	m_texture_cache.vd1_cf_flush = m_texture_cache.vd1_cf_drop = 0;
 	s = {};
 	s.last_ms = now;
 }
@@ -3501,7 +3513,9 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
 		}
 		else
 		{
+			m_texture_cache.vd1_commit_cleared = m_vd1_cfdrop_clear; // vanillad1: X527 CFDROP (the depth commit only)
 			m_texture_cache.commit_framebuffer_memory_region(*m_current_command_buffer, surface_range);
+			m_texture_cache.vd1_commit_cleared = false;
 		}
 	}
 

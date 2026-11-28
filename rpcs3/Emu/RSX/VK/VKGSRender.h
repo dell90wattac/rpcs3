@@ -361,6 +361,7 @@ protected:
 	u64 m_vd1_sd_spin_t0 = 0, m_vd1_sd_spin_last = 0;
 	// vanillad1: X527 SUBN (live, VKDraw.cpp begin): draws recorded into the open primary command buffer since its last submit
 	u32 m_vd1_draws_in_cb = 0;
+	bool m_vd1_cfdrop_clear = false; // vanillad1: X527 CFDROP: this init_buffers comes from a full-surface depth clear
 	u64 m_vd1_last_submit_us = 0;
 	void vd1_subn_on_submit();
 	void notify_tile_unbound(u32 tile) override;

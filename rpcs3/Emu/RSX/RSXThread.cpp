@@ -2324,14 +2324,17 @@ namespace rsx
 
 		struct vd1_prog_cache_t
 		{
-			std::array<vd1_fpmru_t, 8> fp{};
-			u32 fp_next = 0;
+			std::array<vd1_fpmru_t, 256> fp{}; // X527 build 7: direct-mapped by address (build 6's 8 slots hit 0.1 %)
 			s32 fp_cur = -1;               // the entry of the last prefetch's bytes, -1 none
 			void* fp_would = nullptr;      // check mode: the hint a seed would have set
+			vd1_fp_props_t fp_would_props{};
+			u32 fp_changed = 0;            // a slot's address seen again with other bytes
 			std::array<vd1_vp_entry, 16> vp{};
 			u32 vp_next = 0;
 			vd1_vp_entry* vp_cur = nullptr;
 			void* vp_would = nullptr;
+			u32 vp_would_out = 0, vp_would_ctrl = 0;
+			decltype(RSXVertexProgram::texture_state) vp_would_tex{};
 			u32 fp_hit = 0, fp_miss = 0, fp_seed = 0, fp_bad = 0, vp_seed = 0, vp_bad = 0;
 		};
 
@@ -2339,6 +2342,11 @@ namespace rsx
 		{
 			static auto* s = new vd1_prog_cache_t(); // the RSX thread only; never freed (as E20's array was)
 			return *s;
+		}
+
+		u32 vd1_fpmru_slot(u32 addr)
+		{
+			return ((addr >> 4) ^ (addr >> 12) ^ (addr >> 20)) & 255u;
 		}
 
 		bool vd1_fpmru_match(const void* ptr, const vd1_fpmru_t& e)
@@ -2380,14 +2388,16 @@ namespace rsx
 		auto& pc = vd1_pc();
 		if (pc.fp_cur >= 0 && fragment_program)
 		{
-			if (pc.fp_would && pc.fp_would != fragment_program) pc.fp_bad++;
+			if (pc.fp_would && pc.fp_would != fragment_program && pc.fp_would_props == vd1_fp_props_t::of(current_fragment_program)) pc.fp_bad++;
 			auto& e = pc.fp[pc.fp_cur];
 			e.prog = const_cast<void*>(fragment_program);
 			e.props = vd1_fp_props_t::of(current_fragment_program);
 		}
 		if (pc.vp_cur && vertex_program)
 		{
-			if (pc.vp_would && pc.vp_would != vertex_program) pc.vp_bad++;
+			if (pc.vp_would && pc.vp_would != vertex_program && pc.vp_would_out == current_vertex_program.output_mask &&
+				pc.vp_would_ctrl == current_vertex_program.ctrl && pc.vp_would_tex == current_vertex_program.texture_state)
+				pc.vp_bad++; // a state change after the prefetch is not a miss: real mode's invalidate drops that seed too
 			pc.vp_cur->prog = const_cast<void*>(vertex_program);
 			pc.vp_cur->out_mask = current_vertex_program.output_mask;
 			pc.vp_cur->ctrl = current_vertex_program.ctrl;
@@ -2425,12 +2435,12 @@ namespace rsx
 		const u32 vd1_addr = rsx::get_address(program_offset, program_location);
 		vd1_p.fp_cur = -1;
 		vd1_p.fp_would = nullptr;
-		for (u32 i = 0; vd1_mru && i < vd1_p.fp.size(); ++i)
+		if (vd1_mru)
 		{
-			if (!vd1_p.fp[i].bytes.empty() && vd1_p.fp[i].addr == vd1_addr)
+			const u32 vd1_slot = vd1_fpmru_slot(vd1_addr);
+			if (!vd1_p.fp[vd1_slot].bytes.empty() && vd1_p.fp[vd1_slot].addr == vd1_addr)
 			{
-				vd1_p.fp_cur = static_cast<s32>(i);
-				break;
+				vd1_p.fp_cur = static_cast<s32>(vd1_slot);
 			}
 		}
 		const bool vd1_mru_hit = vd1_p.fp_cur >= 0 && vd1_fpmru_match(data_ptr, vd1_p.fp[vd1_p.fp_cur]);
@@ -2455,11 +2465,8 @@ namespace rsx
 			else if (vd1_mru)
 			{
 				vd1_p.fp_miss++;
-				if (vd1_p.fp_cur < 0)
-				{
-					vd1_p.fp_cur = static_cast<s32>(vd1_p.fp_next);
-					vd1_p.fp_next = (vd1_p.fp_next + 1) % ::size32(vd1_p.fp);
-				}
+				if (vd1_p.fp_cur >= 0) vd1_p.fp_changed++; // the same address, other bytes
+				vd1_p.fp_cur = static_cast<s32>(vd1_fpmru_slot(vd1_addr));
 				auto& e = vd1_p.fp[vd1_p.fp_cur];
 				const auto* p = static_cast<const u8*>(data_ptr);
 				e.addr = vd1_addr;
@@ -2497,11 +2504,11 @@ namespace rsx
 			else if (now - vd1_fs.last_ms >= 10000)
 			{
 				rsx_log.notice("vanillad1: fp scan 10s: FPSCAN=%u prefetch=%u long=%u capped=%u full=%u dirty by: set=%u flip=%u write=%u; "
-					"FPMRU=%u hits %u misses %u seeds %u bad %u; VPHINT=%u seeds %u bad %u",
+					"FPMRU=%u hits %u misses %u (same address, other bytes %u) seeds %u bad %u; VPHINT=%u seeds %u bad %u",
 					vd1_fpscan, vd1_fs.prefetch, vd1_fs.longscan, vd1_fs.capped, vd1_fs.full, vd1_fs.by_set, vd1_fs.by_flip, vd1_fs.by_write,
-					vd1_mru, vd1_p.fp_hit, vd1_p.fp_miss, vd1_p.fp_seed, vd1_p.fp_bad, vd1::live(vd1::lf::VPHINT), vd1_p.vp_seed, vd1_p.vp_bad);
+					vd1_mru, vd1_p.fp_hit, vd1_p.fp_miss, vd1_p.fp_changed, vd1_p.fp_seed, vd1_p.fp_bad, vd1::live(vd1::lf::VPHINT), vd1_p.vp_seed, vd1_p.vp_bad);
 				vd1_fs = {};
-				vd1_p.fp_hit = vd1_p.fp_miss = vd1_p.fp_seed = vd1_p.fp_bad = vd1_p.vp_seed = vd1_p.vp_bad = 0;
+				vd1_p.fp_hit = vd1_p.fp_miss = vd1_p.fp_changed = vd1_p.fp_seed = vd1_p.fp_bad = vd1_p.vp_seed = vd1_p.vp_bad = 0;
 				vd1_fs.last_ms = now;
 
 				// vanillad1 (X466.2): the SPU return shortcut's lookups (VANILLAD1_SPU_MIRROR_STATS=1; unlocked counters)
@@ -2576,6 +2583,7 @@ namespace rsx
 				else
 				{
 					vd1_p.fp_would = e.prog; // check mode: compared with the lookup's own answer in vd1_prog_note
+					vd1_p.fp_would_props = e.props;
 				}
 			}
 		}
@@ -2669,6 +2677,9 @@ namespace rsx
 			else
 			{
 				vd1_p.vp_would = vd1_p.vp_cur->prog;
+				vd1_p.vp_would_out = vd1_p.vp_cur->out_mask;
+				vd1_p.vp_would_ctrl = vd1_p.vp_cur->ctrl;
+				vd1_p.vp_would_tex = vd1_p.vp_cur->tex;
 			}
 		}
 

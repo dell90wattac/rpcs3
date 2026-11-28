@@ -1656,8 +1656,21 @@ namespace rsx
 
 						result.sections_to_unprotect.push_back(&tex);
 					}
+					else if (vd1_commit_cleared && cause == invalidation_cause::committed_as_fbo && vd1::live(vd1::lf::CFDROP) &&
+						tex.get_context() == rsx::texture_upload_context::framebuffer_storage &&
+						tex.get_section_base() == fault_range_in.start && tex.get_section_range().inside(fault_range_in) &&
+						tex.get_memory_read_flags() != memory_read_flags::flush_always &&
+						!vd1_fault_fast_covers(tex.get_section_range()) && !vd1_rcb_covers(tex.get_section_range()) &&
+						!vd1_rcb_stock_covers(tex.get_section_range()))
+					{
+						// vanillad1: X527 CFDROP: dead bytes under a full depth clear: drop, don't write back
+						tex.set_dirty(true);
+						result.sections_to_unprotect.push_back(&tex);
+						vd1_cf_drop++;
+					}
 					else
 					{
+						if (cause == invalidation_cause::committed_as_fbo) vd1_cf_flush++; // vanillad1: X527 CFDROP counter
 						result.sections_to_flush.push_back(&tex);
 					}
 
@@ -2244,6 +2257,14 @@ namespace rsx
 
 		texture_cache() : m_storage(this), m_predictor(this) {}
 		~texture_cache() = default;
+
+		// vanillad1: X527 CFDROP (live): the backend sets this around a depth commit that a full-surface depth clear opens
+		// (VKGSRender::clear_surface -> prepare_rtts). On a PS3 that clear overwrites the memory, so the flushable colour section
+		// at the same start (the stock commit writes it back first, waiting for the GPU to reach its readback copy: ~12 % of the
+		// RSX thread at the plaza, X527) holds dead bytes: it is dropped (dirty + unprotected, stock's route for a clobbered
+		// section) instead. Counters for the backend's 10-s line.
+		bool vd1_commit_cleared = false;
+		u32 vd1_cf_flush = 0, vd1_cf_drop = 0;
 
 		void clear()
 		{
