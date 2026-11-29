@@ -2603,6 +2603,31 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 
 	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
 
+	// vanillad1: X527.14 TINYTEX (live): its 10-s line (rsx::vd1_tinytex, texture_cache_utils.h)
+	if (const u32 vd1_tt = vd1::live(vd1::lf::TINYTEX))
+	{
+		static u64 s_tt_last_us = 0;
+		if (const u64 now = get_system_time(); now - s_tt_last_us >= 10'000'000)
+		{
+			s_tt_last_us = now;
+			namespace tt = rsx::vd1_tinytex;
+			u32 hot = 0;
+			std::string hot_list;
+			for (const auto& s : tt::g_slot)
+			{
+				const u64 v = s.load(std::memory_order_relaxed);
+				if (static_cast<u32>(v) >= tt::hot_writes)
+				{
+					hot++;
+					if (hot <= 4) fmt::append(hot_list, " 0x%08x", static_cast<u32>(v >> 32));
+				}
+			}
+			rsx_log.notice("vanillad1: TINYTEX 10s: TINYTEX=%u write faults on tiny textures %llu, hot uploads %llu (hash-guarded when 1), "
+				"draw re-lookups %llu, found changed %llu; hot bases %u:%s",
+				vd1_tt, tt::g_wfaults.exchange(0), tt::g_hot.exchange(0), tt::g_relooks.exchange(0), tt::g_changed.exchange(0), hot, hot_list);
+		}
+	}
+
 	if (m_queue_status & flush_queue_state::deadlock)
 	{
 		// Clear offloader deadlock

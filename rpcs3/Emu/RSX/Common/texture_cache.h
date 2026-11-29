@@ -1685,6 +1685,14 @@ namespace rsx
 						tex.set_dirty(true);
 					}
 
+					// vanillad1: X527.14 TINYTEX (live): a CPU write faulted on a page-guarded tiny shader_read texture: learn its base
+					if ((cause == invalidation_cause::write || cause == invalidation_cause::deferred_write) && tex.is_locked(true) &&
+						tex.get_context() == texture_upload_context::shader_read && tex.get_section_size() <= vd1_tinytex::max_size &&
+						vd1::live(vd1::lf::TINYTEX))
+					{
+						vd1_tinytex::note_write(tex.get_section_base());
+					}
+
 					if (tex.is_locked(true))
 					{
 						result.sections_to_unprotect.push_back(&tex);
@@ -3631,6 +3639,16 @@ namespace rsx
 		template <typename surface_store_type, typename RsxTextureType>
 		bool test_if_descriptor_expired(commandbuffer_type& cmd, surface_store_type& surface_cache, sampled_image_descriptor* descriptor, const RsxTextureType& tex)
 		{
+			// vanillad1: X527.14 TINYTEX (1, and 0 after 1: a section keeps its hash guard until it is reset): a hash-guarded texture
+			// raises no fault when the CPU writes it, so nothing marks the samplers dirty: its descriptor is looked up again at
+			// every draw (find_cached_texture compares the hash there)
+			if (descriptor->ref_address && descriptor->upload_context == texture_upload_context::shader_read &&
+				vd1::live(vd1::lf::TINYTEX) != 2 && vd1_tinytex::is_hot(descriptor->ref_address))
+			{
+				vd1_tinytex::g_relooks.fetch_add(1, std::memory_order_relaxed);
+				return true;
+			}
+
 			// vanillad1: RCB keep (P13.1): a sampler over VANILLAD1_RCB_RANGE is re-resolved every draw, so the fetch always goes
 			// upload_texture -> get_merged_texture_memory_region -> memory_barrier(shader_read) (the P13 reload)
 			// vanillad1: cached RCB test (X302): the ranges never change, so the answer holds while ref_address does

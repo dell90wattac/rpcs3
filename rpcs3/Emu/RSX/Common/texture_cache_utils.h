@@ -10,6 +10,7 @@
 
 #include <list>
 #include <unordered_set>
+#include <atomic>
 
 namespace rsx
 {
@@ -25,6 +26,49 @@ namespace rsx
 		lock,
 		hash
 	};
+
+	// vanillad1: X527.14 TINYTEX (live): a tiny shader_read texture the game keeps rewriting (X527 fight: 0xCF881800 and
+	// 0xCF885800, 32x32 RGBA32F, 16 KiB, written by PPU pc 0x5c6de8 every other frame; each write a page fault of ~1.8 ms)
+	// is guarded by its hash instead of by its pages, as stock guards a section under 4 KiB: no fault, its bytes compared at
+	// each use. "Hot" = hot_writes write faults on a page-guarded shader_read section of <= max_size at that base. The table
+	// is written under the exclusive texture cache lock (invalidate_range_impl_base) and read anywhere (relaxed atomics).
+	namespace vd1_tinytex
+	{
+		inline constexpr u32 max_size = 0x4000;
+		inline constexpr u32 hot_writes = 2;
+		inline constexpr u32 slots = 16;
+
+		inline std::atomic<u64> g_slot[slots]{}; // base << 32 | write faults seen at that base
+		inline std::atomic<u64> g_wfaults{0};    // write faults on candidate sections (any TINYTEX mode)
+		inline std::atomic<u64> g_hot{0};        // uploads of a hot section (1: guarded by hash; 2: guarded by pages, counted)
+		inline std::atomic<u64> g_relooks{0};    // 1: a cached descriptor of a hot texture looked up again at a draw
+		inline std::atomic<u64> g_changed{0};    // a hash-guarded section over 4 KiB found changed at a lookup (re-uploaded)
+
+		inline u32 slot_of(u32 base)
+		{
+			return ((base >> 12) ^ (base >> 16)) % slots;
+		}
+
+		inline void note_write(u32 base)
+		{
+			auto& s = g_slot[slot_of(base)];
+			const u64 v = s.load(std::memory_order_relaxed);
+			const u32 n = (static_cast<u32>(v >> 32) == base) ? static_cast<u32>(v) + 1 : 1;
+			s.store((u64{base} << 32) | n, std::memory_order_relaxed);
+			g_wfaults.fetch_add(1, std::memory_order_relaxed);
+		}
+
+		inline bool is_hot(u32 base)
+		{
+			if (!base)
+			{
+				return false;
+			}
+
+			const u64 v = g_slot[slot_of(base)].load(std::memory_order_relaxed);
+			return static_cast<u32>(v >> 32) == base && static_cast<u32>(v) >= hot_writes;
+		}
+	}
 
 	static inline void memory_protect(const address_range32& range, utils::protection prot)
 	{
@@ -900,6 +944,17 @@ namespace rsx
 
 		void reset(const address_range32& memory_range);
 
+		// vanillad1: X527.14 TINYTEX: guard this section by its hash (stock's strategy under 4 KiB); only while it is unlocked,
+		// right before its protect(ro). A later protect(no) or reset returns it to page guards, as stock does.
+		void vd1_use_hash()
+		{
+			if (!locked)
+			{
+				protection_strat = section_protection_strategy::hash;
+				mem_hash = 0;
+			}
+		}
+
 	protected:
 		void invalidate_range();
 
@@ -1519,6 +1574,11 @@ namespace rsx
 		{
 			if (!buffered_section::sync())
 			{
+				if (get_section_size() > 4096) // vanillad1: X527.14 TINYTEX: a hash-guarded section of ours found changed
+				{
+					vd1_tinytex::g_changed.fetch_add(1, std::memory_order_relaxed);
+				}
+
 				discard(true);
 				ensure(is_dirty());
 				return false;

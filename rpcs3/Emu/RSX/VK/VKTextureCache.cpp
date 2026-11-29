@@ -1507,6 +1507,19 @@ namespace vk
 		{
 		case rsx::texture_upload_context::shader_read:
 		case rsx::texture_upload_context::blit_engine_src:
+			// vanillad1: X527.14 TINYTEX (live): a tiny shader_read texture the CPU keeps rewriting: 1 = guarded by its hash, not
+			// its pages (no write fault; compared at each use); 2 = page guards as stock, the upload counted
+			if (context == rsx::texture_upload_context::shader_read && region.get_section_size() <= rsx::vd1_tinytex::max_size &&
+				vd1::live(vd1::lf::TINYTEX) && rsx::vd1_tinytex::is_hot(region.get_section_base()))
+			{
+				rsx::vd1_tinytex::g_hot.fetch_add(1, std::memory_order_relaxed);
+
+				if (vd1::live(vd1::lf::TINYTEX) == 1)
+				{
+					region.vd1_use_hash();
+				}
+			}
+
 			region.protect(utils::protection::ro);
 			read_only_range = region.get_min_max(read_only_range, rsx::section_bounds::locked_range);
 			break;

@@ -477,8 +477,10 @@ void VKGSRender::load_texture_env()
 		{
 			*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
 
+			// vanillad1: X527.14 TINYTEX (not 2): a hash-guarded texture is never memoised (a CPU write to it marks nothing dirty)
 			if (vd1_memo_on && sampler_state->image_handle && !sampler_state->is_cyclic_reference &&
-				sampler_state->upload_context == rsx::texture_upload_context::shader_read)
+				sampler_state->upload_context == rsx::texture_upload_context::shader_read &&
+				!(vd1::live(vd1::lf::TINYTEX) != 2 && rsx::vd1_tinytex::is_hot(sampler_state->ref_address)))
 			{
 				auto& slot = vd1_memo[i];
 				auto& entry = slot.entries[slot.next];
