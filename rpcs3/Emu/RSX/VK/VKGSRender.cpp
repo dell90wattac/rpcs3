@@ -1133,6 +1133,56 @@ static void vd1_ff_log()
 		rsx::vd1_ff_stats::g_timeouts.exchange(0), rsx::vd1_ff_stats::g_wb_skips.exchange(0));
 }
 
+// vanillad1: X527.14 TCWAIT (live): the pre-wait's counters (vk::texture_cache::vd1_tc_prewait), any thread; the RSX thread logs
+// them every 10 s (do_local_task)
+namespace vd1_tcw
+{
+	static atomic_t<u64> g_rsx{0}, g_other{0}, g_done{0}, g_gaveup{0}, g_timeout{0}, g_ticks{0}, g_max{0};
+	static atomic_t<u64> g_would{0}, g_would_ticks{0}; // check mode: stock flush_all entered with a copy still running, its time
+
+	static constexpr u64 limit_us = 16'000;
+
+	static void note(int r, bool on_rsx, u64 ticks)
+	{
+		if (r == 0)
+		{
+			return;
+		}
+
+		(on_rsx ? g_rsx : g_other)++;
+		(r == 1 ? g_done : r == 4 ? g_timeout : g_gaveup)++;
+		g_ticks += ticks;
+		g_max.atomic_op([ticks](u64& v) { if (ticks > v) v = ticks; });
+	}
+
+	static void log(u64 now_us)
+	{
+		static u64 s_last_us = 0; // RSX thread only
+
+		if (now_us - s_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		s_last_us = now_us;
+
+		if (!vd1::live(vd1::lf::TCWAIT) && !g_rsx.load() && !g_other.load() && !g_would.load())
+		{
+			return;
+		}
+
+		const u64 freq = utils::get_tsc_freq();
+		const double ms = freq ? 1000.0 / static_cast<double>(freq) : 1.0 / 3'000'000.0;
+		const u64 n_rsx = g_rsx.exchange(0), n_other = g_other.exchange(0), n_done = g_done.exchange(0), n_gaveup = g_gaveup.exchange(0);
+		const u64 n_timeout = g_timeout.exchange(0), t_wait = g_ticks.exchange(0), t_max = g_max.exchange(0);
+		const u64 n_would = g_would.exchange(0), t_would = g_would_ticks.exchange(0);
+		rsx_log.notice("vanillad1: TCWAIT 10s: TCWAIT=%u pre-waits %llu (RSX %llu, other %llu): done %llu, gave up %llu, timeouts %llu, %.2f ms waited (max %.2f ms); "
+			"check: would wait under the lock %llu, %.2f ms in flush_all there",
+			vd1::live(vd1::lf::TCWAIT), n_rsx + n_other, n_rsx, n_other, n_done, n_gaveup, n_timeout,
+			static_cast<double>(t_wait) * ms, static_cast<double>(t_max) * ms, n_would, static_cast<double>(t_would) * ms);
+	}
+}
+
 bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
 	// vanillad1: fault stats (X300.3): VANILLAD1_FAULT_STATS (vd1_fault above), the time from here to each return
@@ -1279,6 +1329,19 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 			rsx::vd1_ff_stats::g_stock++;
 		}
 
+		// vanillad1: X527.14 TCWAIT (live): 1 = copies already submitted are waited for here, outside the exclusive cache lock
+		// (another thread before its flush request; the RSX thread below, after its own submit); 2 = check mode: stock runs, a
+		// flush_all entered with a copy still running is counted and timed (the lock held across a GPU wait). 0 = stock.
+		const u32 vd1_tcw_mode = vd1::live(vd1::lf::TCWAIT);
+		bool vd1_tcw_would = false;
+
+		if (vd1_tcw_mode == 1 && !is_current_thread())
+		{
+			const u64 vd1_tw = utils::get_tsc();
+			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us);
+			vd1_tcw::note(vd1_r, false, utils::get_tsc() - vd1_tw);
+		}
+
 		bool has_queue_ref = false;
 		std::function<void()> data_transfer_completed_callback{};
 		const u64 vd1_t1 = vd1_stats ? utils::get_tsc() : 0; // vanillad1: fault stats (X300.3): the handshake from here
@@ -1303,6 +1366,16 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 
 			// Flush primary cb queue to sync pending changes (e.g image transitions!)
 			flush_command_queue();
+
+			// vanillad1: X527.14 TCWAIT: the RSX thread's own fault (SDPRE's pre-flush of sdsm's depth copy): its copy is
+			// submitted now; wait for it before flush_all takes the exclusive lock (X527 fight: ~17 % of the RSX thread in
+			// imp_flush's wait under it, the SPUs' faults on the hand-off pages queued behind)
+			if (vd1_tcw_mode == 1)
+			{
+				const u64 vd1_tw = utils::get_tsc();
+				const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us);
+				vd1_tcw::note(vd1_r, true, utils::get_tsc() - vd1_tw);
+			}
 		}
 
 		if (has_queue_ref)
@@ -1317,8 +1390,19 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 			};
 		}
 
-		const u64 vd1_t2 = vd1_stats ? utils::get_tsc() : 0; // vanillad1: fault stats (X300.3): the flush from here
+		if (vd1_tcw_mode == 2) // vanillad1: X527.14 TCWAIT check mode: does stock flush_all hold the lock across a GPU wait here?
+		{
+			vd1_tcw_would = m_texture_cache.vd1_tc_prewait(result, 0) == 3;
+		}
+
+		const u64 vd1_t2 = (vd1_stats || vd1_tcw_would) ? utils::get_tsc() : 0; // vanillad1: fault stats (X300.3): the flush from here
 		m_texture_cache.flush_all(*m_secondary_cb_list.next(), result, data_transfer_completed_callback);
+
+		if (vd1_tcw_would) // vanillad1: X527.14 TCWAIT check mode
+		{
+			vd1_tcw::g_would++;
+			vd1_tcw::g_would_ticks += utils::get_tsc() - vd1_t2;
+		}
 
 		if (vd1_stats) // vanillad1: fault stats (X300.3)
 		{
@@ -2516,6 +2600,8 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 				take(w::cd_timeout));
 		}
 	}
+
+	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
 
 	if (m_queue_status & flush_queue_state::deadlock)
 	{

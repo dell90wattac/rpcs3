@@ -701,5 +701,79 @@ namespace vk
 		u64 get_temporary_memory_in_use() const;
 
 		bool is_overallocated() const;
+
+		// vanillad1: X527.14 TCWAIT (live): a fault whose sections all hold a readback copy already submitted to the GPU waits
+		// for those copies here, in rounds ~20 us apart, under the cache's reader lock only for each look (stock flush_all waits
+		// in imp_flush under the exclusive lock, so every other thread's fault queued behind the GPU: SPUs and PPU job #1 in
+		// region_intersects_cache, X527 fight). Afterwards the stock flush_all finds the events set and holds its lock briefly.
+		// limit_us = 0: look once (check mode). Returns 0 nothing to wait for (every copy done, or one the stock path must still
+		// record or submit, or a flush_always section), 1 waited until every copy finished, 2 gave up (the cache changed or a
+		// copy was dropped meanwhile), 3 a copy is still running (check mode: stock would wait under the lock), 4 timed out.
+		int vd1_tc_prewait(const thrashed_set& data, u64 limit_us)
+		{
+			if (data.sections_to_flush.empty())
+			{
+				return 0;
+			}
+
+			const u64 freq = utils::get_tsc_freq();
+			const u64 per_us = freq ? freq / 1'000'000 : 3'000;
+			const u64 t0 = utils::get_tsc();
+			bool waited = false;
+
+			for (;;)
+			{
+				{
+					reader_lock lock(m_cache_mutex);
+
+					if (m_cache_update_tag.load() != data.cache_tag)
+					{
+						return waited ? 2 : 0;
+					}
+
+					bool pending = false;
+
+					for (const auto* surface : data.sections_to_flush)
+					{
+						if (surface->get_memory_read_flags() == rsx::memory_read_flags::flush_always)
+						{
+							return waited ? 2 : 0;
+						}
+
+						const int state = surface->vd1_copy_state();
+
+						if (state == 0)
+						{
+							return waited ? 2 : 0;
+						}
+
+						pending = pending || state == 2;
+					}
+
+					if (!pending)
+					{
+						return waited ? 1 : 0;
+					}
+
+					if (!limit_us)
+					{
+						return 3;
+					}
+				}
+
+				if (utils::get_tsc() - t0 > limit_us * per_us)
+				{
+					return 4;
+				}
+
+				waited = true;
+				const u64 tg = utils::get_tsc();
+
+				while (utils::get_tsc() - tg < 20 * per_us)
+				{
+					utils::pause();
+				}
+			}
+		}
 	};
 }
