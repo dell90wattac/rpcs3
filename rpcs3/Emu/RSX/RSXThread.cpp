@@ -3162,6 +3162,121 @@ namespace rsx
 		return std::make_pair(persistent_memory_size, volatile_memory_size);
 	}
 
+	// vanillad1: X527 delay switches (live, plan E): a known delay added to the graphics thread, read as FPS lost per ms.
+	// DLYRSX=<n>: n x 100 us of busy work once per game frame, at the emu flip. DLYGPU=<n>: n x 100 us added once per game frame
+	// to the RSX thread's first wait for the card (vk::wait_for_event / vk::wait_for_fence, after the wait), holding the thread
+	// as a slower card would. Both spin on the TSC (the steady clock without a TSC frequency), never sleep. 0 = stock.
+	// RSX thread only, so the counters need no lock; one "vanillad1: dly 10s" line while either is on or added time.
+	namespace
+	{
+		struct vd1_dly_t
+		{
+			u64 frame = 0;           // emu flips seen (the frame number DLYGPU keys on)
+			u64 gpu_frame = umax;    // the frame DLYGPU last delayed
+			u64 frames = 0;          // in this window
+			u64 rsx_n = 0, rsx_us = 0;
+			u64 gpu_n = 0, gpu_us = 0, gpu_waits = 0;
+			u64 last_ms = 0;
+		};
+
+		vd1_dly_t& vd1_dly()
+		{
+			static vd1_dly_t s;
+			return s;
+		}
+
+		// Busy work for <us> microseconds; returns the time it actually took (us)
+		u64 vd1_dly_burn(u64 us)
+		{
+			const auto t0 = std::chrono::steady_clock::now();
+			u64 acc = static_cast<u64>(t0.time_since_epoch().count()) | 1;
+			const u64 freq = utils::get_tsc_freq();
+
+			if (freq >= 1'000'000)
+			{
+				const u64 stop = utils::get_tsc() + us * (freq / 1'000'000);
+				while (utils::get_tsc() < stop)
+				{
+					for (u32 i = 0; i < 64; i++)
+					{
+						acc ^= acc << 13; acc ^= acc >> 7; acc ^= acc << 17; // xorshift: real ALU work, not a pause
+					}
+				}
+			}
+			else
+			{
+				const auto stop = t0 + std::chrono::microseconds(us);
+				while (std::chrono::steady_clock::now() < stop)
+				{
+					for (u32 i = 0; i < 64; i++)
+					{
+						acc ^= acc << 13; acc ^= acc >> 7; acc ^= acc << 17;
+					}
+				}
+			}
+
+			static volatile u64 s_sink = 0;
+			s_sink = acc; // keep the loop
+
+			return static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
+	}
+
+	// Called by the Vulkan backend after the RSX thread's waits for the card (vkutils/sync.cpp)
+	void vd1_dly_gpu_wait()
+	{
+		if (!cpu_thread::get_current<rsx::thread>())
+		{
+			return;
+		}
+
+		auto& d = vd1_dly();
+		d.gpu_waits++;
+
+		const u32 n = vd1::live(vd1::lf::DLYGPU);
+		if (!n || d.gpu_frame == d.frame)
+		{
+			return;
+		}
+
+		d.gpu_frame = d.frame;
+		d.gpu_n++;
+		d.gpu_us += vd1_dly_burn(u64{std::min<u32>(n, 1000)} * 100);
+	}
+
+	static void vd1_dly_on_flip()
+	{
+		auto& d = vd1_dly();
+		d.frame++;
+		d.frames++;
+
+		if (const u32 n = vd1::live(vd1::lf::DLYRSX))
+		{
+			d.rsx_n++;
+			d.rsx_us += vd1_dly_burn(u64{std::min<u32>(n, 1000)} * 100);
+		}
+
+		const u64 now = get_system_time() / 1000;
+		if (!d.last_ms)
+		{
+			d.last_ms = now;
+		}
+		else if (now - d.last_ms >= 10000)
+		{
+			const u32 dly_rsx = vd1::live(vd1::lf::DLYRSX), dly_gpu = vd1::live(vd1::lf::DLYGPU);
+			if (dly_rsx || dly_gpu || d.rsx_n || d.gpu_n)
+			{
+				rsx_log.notice("vanillad1: dly 10s: frames %llu; DLYRSX=%u delayed %llu frames, added %.1f ms (%.2f ms a frame); "
+					"DLYGPU=%u delayed %llu frames, added %.1f ms (%.2f ms a frame), card waits %llu",
+					d.frames, dly_rsx, d.rsx_n, d.rsx_us / 1000., d.frames ? d.rsx_us / 1000. / d.frames : 0.,
+					dly_gpu, d.gpu_n, d.gpu_us / 1000., d.frames ? d.gpu_us / 1000. / d.frames : 0., d.gpu_waits);
+			}
+
+			d.frames = d.rsx_n = d.rsx_us = d.gpu_n = d.gpu_us = d.gpu_waits = 0;
+			d.last_ms = now;
+		}
+	}
+
 	void thread::flip(const display_flip_info_t& info)
 	{
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
@@ -3182,6 +3297,8 @@ namespace rsx
 		if (info.emu_flip)
 		{
 			performance_counters.sampled_frames++;
+
+			vd1_dly_on_flip(); // vanillad1: X527 DLYRSX / DLYGPU
 
 			if (m_pause_after_x_flips && m_pause_after_x_flips-- == 1)
 			{
