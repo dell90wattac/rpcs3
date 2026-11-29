@@ -1029,6 +1029,9 @@ namespace rsx
 		// touched under the exclusive m_cache_mutex, on the RSX thread only
 		std::vector<section_storage_type*> m_vd1_wb_pending;
 
+		// vanillad1: X527.14 RB32: pages of tiny read-back targets waiting for their copies (vd1_rb32_writeback); RSX thread only
+		std::vector<u32> m_vd1_rb32_pages;
+
 		//Memory usage
 		const u32 m_max_zombie_objects = 64; //Limit on how many texture objects to keep around for reuse after they are invalidated
 
@@ -2838,6 +2841,108 @@ namespace rsx
 					unprotect_set(data);
 					invalidate_samplers = invalidate_samplers || data.invalidate_samplers;
 					g_vd1_fault_rsx_wb++;
+				}
+			}
+
+			return invalidate_samplers;
+		}
+
+		// vanillad1: X527.14 RB32 (live): tiny render targets the CPU reads back (X527 fight: 0xCF880000 / 0400 / 0800, 32x1
+		// RGBA32F, 0x200 bytes each on one page; PPU pc 0x59793c, 167 reads per 10 s, each a fault that waited ~3.2 ms for the
+		// GPU to reach the readback copy recorded at the target's unbind). The backend queues the page when that copy is
+		// recorded (and submits it at once); the RSX thread writes the page back here once every copy on it has finished, so
+		// the game's read finds current, unprotected memory. Only a page whose every locked section is a synchronized,
+		// clean, flush_once render target inside it; anything else is left to its fault. RSX thread only.
+		u32 vd1_rb32_stats[5]{}; // pages queued, submits, pages written back, pages that would be (check mode), pages declined
+
+		void vd1_rb32_queue(u32 page)
+		{
+			if (m_vd1_rb32_pages.size() < 8 && std::find(m_vd1_rb32_pages.begin(), m_vd1_rb32_pages.end(), page) == m_vd1_rb32_pages.end())
+			{
+				m_vd1_rb32_pages.push_back(page);
+				vd1_rb32_stats[0]++;
+			}
+		}
+
+		// apply = false (check mode): the pages are looked at and counted, nothing written. Returns whether samplers must be
+		// invalidated. Never waits: the cache lock is only tried, and a copy still on the GPU is looked at again next time.
+		template <typename Ready, typename ...Args>
+		bool vd1_rb32_writeback(commandbuffer_type& cmd, bool apply, Ready&& ready, Args&&... extras)
+		{
+			if (m_vd1_rb32_pages.empty())
+			{
+				return false;
+			}
+
+			std::unique_lock<shared_mutex> lock(m_cache_mutex, std::defer_lock);
+			if (!lock.try_lock())
+			{
+				return false;
+			}
+
+			bool invalidate_samplers = false;
+
+			for (usz i = 0; i < m_vd1_rb32_pages.size();)
+			{
+				const address_range32 page = address_range32::start_length(m_vd1_rb32_pages[i], 4096);
+				int state = 1; // 1 = every copy done, 2 = one still on the GPU, 0 = not ours to write back
+				bool any = false;
+
+				for (auto It = m_storage.range_begin(page, locked_range, true); It != m_storage.range_end(); ++It)
+				{
+					auto& section = *It;
+					any = true;
+
+					if (!section.is_flushable() || !section.is_synchronized() || section.is_dirty() ||
+						section.get_memory_read_flags() == memory_read_flags::flush_always ||
+						section.get_context() != texture_upload_context::framebuffer_storage ||
+						!section.get_section_range().inside(page) || !section.get_locked_range().inside(page))
+					{
+						state = 0;
+						break;
+					}
+
+					if (!ready(section))
+					{
+						state = 2;
+					}
+				}
+
+				if (any && state == 2)
+				{
+					i++;
+					continue;
+				}
+
+				m_vd1_rb32_pages.erase(m_vd1_rb32_pages.begin() + i);
+
+				if (!any)
+				{
+					continue; // nothing guarded there any more (a fault or a rebind got there first)
+				}
+
+				if (state == 0)
+				{
+					vd1_rb32_stats[4]++;
+					continue;
+				}
+
+				if (!apply)
+				{
+					vd1_rb32_stats[3]++;
+					continue;
+				}
+
+				// The fault's own path, as vd1_writeback_ready: a deferred read classifies the page (synchronized flushables
+				// only, checked above), flush_set writes them back (no transfer), unprotect_set releases the page
+				thrashed_set data = invalidate_range_impl_base(cmd, page, invalidation_cause::deferred_read, {}, std::forward<Args>(extras)...);
+
+				if (data.num_flushable > 0)
+				{
+					flush_set(cmd, data, {}, std::forward<Args>(extras)...);
+					unprotect_set(data);
+					invalidate_samplers = invalidate_samplers || data.invalidate_samplers;
+					vd1_rb32_stats[2]++;
 				}
 			}
 

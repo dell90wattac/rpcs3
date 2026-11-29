@@ -2605,6 +2605,20 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 
 	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
 
+	// vanillad1: X527.14 RB32 (live): its 10-s line (vk::texture_cache::vd1_rb32_stats)
+	if (const u32 vd1_rb = vd1::live(vd1::lf::RB32))
+	{
+		static u64 s_rb_last_us = 0;
+		if (const u64 now = get_system_time(); now - s_rb_last_us >= 10'000'000)
+		{
+			s_rb_last_us = now;
+			auto& st = m_texture_cache.vd1_rb32_stats;
+			rsx_log.notice("vanillad1: RB32 10s: RB32=%u tiny readback pages queued %u, early submits %u, written back %u, would be written back (2) %u, declined %u",
+				vd1_rb, st[0], st[1], st[2], st[3], st[4]);
+			for (auto& v : st) v = 0;
+		}
+	}
+
 	// vanillad1: X527.14 TINYTEX (live): its 10-s line (rsx::vd1_tinytex, texture_cache_utils.h)
 	if (const u32 vd1_tt = vd1::live(vd1::lf::TINYTEX))
 	{
@@ -2675,6 +2689,17 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 		{
 			if (m_texture_cache.vd1_writeback_ready(*m_current_command_buffer,
 				[](vk::cached_texture_section& section) { return section.vd1_copy_done(0); }))
+			{
+				std::lock_guard lock(m_sampler_mutex);
+				m_samplers_dirty.store(true);
+			}
+		}
+
+		// vanillad1: X527.14 RB32 (live): the tiny targets' pages, once their copies are done (1 = written back; 2 = counted)
+		if (const u32 vd1_rb32 = vd1::live(vd1::lf::RB32))
+		{
+			if (m_texture_cache.vd1_rb32_writeback(*m_current_command_buffer, vd1_rb32 == 1,
+				[](vk::cached_texture_section& section) { return section.vd1_copy_state() == 1; }))
 			{
 				std::lock_guard lock(m_sampler_mutex);
 				m_samplers_dirty.store(true);
@@ -3502,6 +3527,8 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
 	const auto color_bpp = get_format_block_size_in_bytes(m_framebuffer_layout.color_format);
 	const auto samples = get_format_sample_count(m_framebuffer_layout.aa_mode);
 	bool vd1_ff_copied = false; // vanillad1: X527 FFSUB: a readback copy in VANILLAD1_FAULT_FAST's ranges was recorded below
+	const u32 vd1_rb32 = vd1::live(vd1::lf::RB32); // vanillad1: X527.14 RB32
+	bool vd1_rb32_copied = false;
 
 	for (u8 i = 0; i < rsx::limits::color_buffers_count; ++i)
 	{
@@ -3511,9 +3538,19 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
 		{
 			const utils::address_range32 rsx_range = m_surface_info[i].get_memory_range();
 			m_texture_cache.set_memory_read_flags(rsx_range, rsx::memory_read_flags::flush_once);
-			if (m_texture_cache.flush_if_cache_miss_likely(*m_current_command_buffer, rsx_range) && rsx::vd1_fault_fast_covers(rsx_range))
+			const bool vd1_copied = m_texture_cache.flush_if_cache_miss_likely(*m_current_command_buffer, rsx_range);
+			if (vd1_copied && rsx::vd1_fault_fast_covers(rsx_range))
 			{
 				vd1_ff_copied = true;
+			}
+
+			// vanillad1: X527.14 RB32 (live): a tiny target's readback copy (one page at most, e.g. the 32x1 targets at
+			// 0xCF880000 / 0400 / 0800) recorded here: queue its page for the RSX thread's write-back (do_local_task) and
+			// (1) submit the copy now, so the GPU reaches it before the game's read instead of at that read's flush request
+			if (vd1_copied && vd1_rb32 && rsx_range.length() <= 0x1000 && (rsx_range.start >> 12) == (rsx_range.end >> 12))
+			{
+				m_texture_cache.vd1_rb32_queue(rsx_range.start & ~0xfffu);
+				vd1_rb32_copied = true;
 			}
 		}
 
@@ -3563,6 +3600,11 @@ void VKGSRender::prepare_rtts(rsx::framebuffer_creation_context context)
 			s_ffsub_last_us = now;
 		}
 
+		flush_command_queue();
+	}
+	else if (vd1_rb32_copied && vd1_rb32 == 1) // vanillad1: X527.14 RB32: the tiny targets' copies go to the GPU now
+	{
+		m_texture_cache.vd1_rb32_stats[1]++;
 		flush_command_queue();
 	}
 
