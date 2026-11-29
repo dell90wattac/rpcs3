@@ -6,8 +6,13 @@ R"(
 // X467.2: VD1_SCALED 1 = the variant for a resolution-scaled frame: w x h (P+0x64 / +0x68) are the host size, the last tile
 // row / column may be partial (780 / 24 = 32.5 at 125 %; its invocations outside take part in the barriers and nothing else),
 // the push block's last two words move the rays by the host pixel centres. VD1_SCALED 0 = the guest-size pass, as before.
+// X527.18 GL1: VD1_IMG 1 = depth, G-buffer A and the NV0039 source read from their surfaces as sampled images (texelFetch of
+// a UNORM8 texel, the byte back by round(x * 255): exact) instead of copies into the buffer; far tiles write G-buffer A's
+// word back into o_g so the copy out leaves them as they were. VD1_IMG 2 = also the light target's far tiles from its image
+// (f16 -> f32 -> packHalf2x16), so its copy in goes too. VD1_IMG 0 = the buffers, as before.
 #define VD1_VK %vk
 #define VD1_SCALED %scaled
+#define VD1_IMG %img
 layout(local_size_x = 32, local_size_y = 24, local_size_z = 1) in;
 #if VD1_VK
 layout(set = 0, binding = 0, std430) buffer ssbo0 { uint data[]; };
@@ -29,6 +34,31 @@ layout(std140, binding = 0) uniform push_block {
 	uint bias_x;   // X467.2, VD1_SCALED: f32 bits, the rays' sub-pixel offset at the host size, 0.5 - 0.5 * W / w (unused otherwise)
 	uint bias_y;   // the same for H / h
 };
+
+#if VD1_IMG
+// flags bit 2: the 8-bit buffer's byte from img_x (the NV0039 source) at bit (flags >> 16) & 31 of its word; else from o_m
+#if VD1_VK
+layout(set = 0, binding = 1) uniform sampler2D img_z;
+layout(set = 0, binding = 2) uniform sampler2D img_g;
+layout(set = 0, binding = 3) uniform sampler2D img_x;
+#if VD1_IMG == 2
+layout(set = 0, binding = 4) uniform sampler2D img_l;
+#endif
+#else
+layout(binding = 1) uniform sampler2D img_z;
+layout(binding = 2) uniform sampler2D img_g;
+layout(binding = 3) uniform sampler2D img_x;
+#if VD1_IMG == 2
+layout(binding = 4) uniform sampler2D img_l;
+#endif
+#endif
+// a B8G8R8A8_UNORM texel as the host word a copy to a buffer gives (bytes B, G, R, A)
+uint word8888(vec4 c)
+{
+	const uvec4 b = uvec4(round(clamp(c, 0.0, 1.0) * 255.0));
+	return (b.a << 24) | (b.r << 16) | (b.g << 8) | b.b;
+}
+#endif
 
 shared uint s_zmin, s_zmax;
 shared uint s_vis[8];
@@ -152,11 +182,23 @@ void main()
 #else
 	const uint pix = g.y * w + g.x;
 #endif
+#if VD1_IMG
+#if VD1_SCALED
+	const ivec2 tc = inb ? ivec2(g) : ivec2(0);   // the texel of pix (the buffer path reads word 0 outside the frame)
+#else
+	const ivec2 tc = ivec2(g);
+#endif
+#endif
 	if (li == 0u) { s_zmin = 0xffffffffu; s_zmax = 0u; }
 	if (li < 8u) s_vis[li] = 0u;
 	if (li < 192u) { s_qa[li] = 0u; s_q[0][li] = 0u; s_q[1][li] = 0u; s_q[2][li] = 0u; }
 	barrier();
+#if VD1_IMG
+	const uint zw = word8888(texelFetch(img_z, tc, 0));
+	const uint gw = word8888(texelFetch(img_g, tc, 0));
+#else
 	const uint zw = data[o_z + pix];
+#endif
 #if VD1_SCALED
 	if (inb)
 	{
@@ -169,7 +211,24 @@ void main()
 #endif
 	barrier();
 	const float zmin = uintBitsToFloat(s_zmin), zmax = uintBitsToFloat(s_zmax);
-	if (!(55188.0 > zmin)) return;   // 0x0571c: the job leaves a far tile alone (the whole group returns)
+	if (!(55188.0 > zmin))   // 0x0571c: the job leaves a far tile alone (the whole group returns)
+	{
+#if VD1_IMG
+		// X527.18 GL1: no copy in: the far tile's words go into the buffer the copy out reads
+#if VD1_SCALED
+		if (inb)
+#endif
+		{
+			data[o_g + pix] = gw;
+#if VD1_IMG == 2
+			const vec4 lv = texelFetch(img_l, tc, 0);
+			data[o_l + pix * 2u] = packHalf2x16(lv.rg);
+			data[o_l + pix * 2u + 1u] = packHalf2x16(lv.ba);
+#endif
+		}
+#endif
+		return;
+	}
 
 	// ---- the tile's light list (0x0a150), one light per invocation
 	if (li < n_lights)
@@ -196,7 +255,9 @@ void main()
 	const vec3 cam = P3(0x110u);
 	const vec3 ray = (P3(0xc0u) * (1.0 - u) + P3(0xd0u) * u) * (1.0 - v) + (P3(0xe0u) * (1.0 - u) + P3(0xf0u) * u) * v;
 	const vec3 pos = cam + depth * ray;
+#if !VD1_IMG
 	const uint gw = data[o_g + pix];
+#endif
 	const vec3 rawn = vec3((gw >> 16) & 255u, (gw >> 8) & 255u, gw & 255u) * (2.0 / 255.0) - 1.0;
 	const float ln = length(rawn);
 	const vec3 N = rawn / ln;
@@ -208,7 +269,12 @@ void main()
 	const uint mat = min(((gw >> 24) * 0xaabu) >> 16, 9u);
 	const float sb = (15.0 - a * 15.0) * TB(8961u + mat * 2u) + TB(8960u + mat * 2u);
 	const float b = sb * sb;
+#if VD1_IMG
+	const uint mk = (flags & 4u) != 0u ? (word8888(texelFetch(img_x, tc, 0)) >> ((flags >> 16) & 31u)) & 255u :
+		(data[o_m + (pix >> 2)] >> (8u * (pix & 3u))) & 255u;
+#else
 	const uint mk = (data[o_m + (pix >> 2)] >> (8u * (pix & 3u))) & 255u;
+#endif
 	const float sm = (float(mk) / 255.0) * (float(mk) / 255.0);
 	const float c = spu_pow(sm, P(0x1ccu)), d = spu_pow(sm, P(0x16cu));   // (o_lut, the CPU's table: no longer read)
 
@@ -328,6 +394,10 @@ void main()
 		data[o_l + pix * 2u] = packHalf2x16(vec2(acc.r * 0.25, acc.g * 0.25));
 		data[o_l + pix * 2u + 1u] = packHalf2x16(vec2(acc.b * 0.25, acc.a * 0.75));
 	}
+	// (VD1_IMG 2 needs flags bit 0, as the host always sets it: a lit tile's light target is never left in place)
 	if ((flags & 2u) != 0u) data[o_g + pix] = packHalf2x16(vec2(lo, hi));
+#if VD1_IMG
+	else data[o_g + pix] = gw;
+#endif
 }
 )"

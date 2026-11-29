@@ -16,6 +16,8 @@
 
 #include "vkutils/buffer_object.h"
 #include "vkutils/scratch.h"
+#include "vkutils/barriers.h" // vanillad1: X527.18
+#include "vkutils/sampler.h" // vanillad1: X527.18 GL1
 
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/Host/MM.h"
@@ -4090,16 +4092,60 @@ namespace vk
 {
 	// vanillad1: X467.2 p28 (b): two variants of the shader: Scaled = VD1_SCALED 1, for a frame at a resolution-scaled host size
 	// (a partial last tile, the rays at the host pixel centres); the guest-size pass compiles the text as before (VD1_SCALED 0)
-	template <bool Scaled>
-	struct cs_vd1_gpu_light_t : compute_task
+	// vanillad1: X527.18: Variant = the shader's cheaper steps, each bit-equal to the stock pass (stock = 0): bits 0-1 VD1_IMG
+	// (live GL1: 1 = depth, G-buffer A and the NV0039 source as sampled images, 2 = + the light target's far tiles), bit 2
+	// VD1_POWLUT (GL2), bit 3 VD1_QUAD (GL3). One compute task per (Scaled, Variant), compiled at its first use.
+	struct cs_vd1_gpu_light_base : compute_task
 	{
 		const vk::buffer* m_buf = nullptr;
 		u32 m_len = 0;
 		std::array<u32, 12> m_pc{};
 		bool m_scaled_ok = true;   // vanillad1: X467.2 p28 (b): the shader guards a partial tile (an override file without VD1_SCALED: no)
+		bool m_variant_ok = true;  // vanillad1: X527.18: an override file without the variant's macros: the caller takes stock
+		u32 m_img = 0;             // vanillad1: X527.18 GL1: the sampled images bound at 1..3 (1) or 1..4 (2)
+		std::array<const vk::image_view*, 4> m_views{};
+		std::unique_ptr<vk::sampler> m_sampler;
 
+		std::vector<glsl::program_input> get_inputs() override
+		{
+			auto result = compute_task::get_inputs();
+			const u32 count = m_img >= 2 ? 4u : m_img ? 3u : 0u;
+			for (u32 i = 0; i < count; i++)
+			{
+				result.push_back(glsl::program_input::make(::glsl::glsl_compute_program, "vd1_img" + std::to_string(i),
+					vk::glsl::input_type_texture, 0, i + 1));
+			}
+			return result;
+		}
+
+		void bind_resources(const vk::command_buffer& cmd) override
+		{
+			vkCmdPushConstants(cmd, m_program->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constants_size, m_pc.data());
+			m_program->bind_uniform({ *m_buf, 0, m_len }, 0, 0);
+			if (m_img)
+			{
+				if (!m_sampler)
+				{
+					m_sampler = std::make_unique<vk::sampler>(*vk::get_current_renderer(),
+						VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+						VK_FALSE, 0.f, 1.f, 0.f, 0.f, VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+				}
+				const vk::sampler& sampler = *m_sampler;
+				const u32 count = m_img >= 2 ? 4u : 3u;
+				for (u32 i = 0; i < count; i++)
+				{
+					m_program->bind_uniform({ *m_views[i], sampler }, 0, i + 1);   // the image in SHADER_READ_ONLY_OPTIMAL now
+				}
+			}
+		}
+	};
+
+	template <bool Scaled, u32 Variant = 0>
+	struct cs_vd1_gpu_light_t : cs_vd1_gpu_light_base
+	{
 		cs_vd1_gpu_light_t()
 		{
+			m_img = Variant & 3u;
 			ssbo_count = 1;
 			use_push_constants = true;
 			push_constants_size = 48;
@@ -4121,6 +4167,8 @@ namespace vk
 				if (o1 != umax && o2 != umax && o2 > o1) text = text.substr(o1 + 3, o2 - o1 - 3);
 				rsx_log.success("vanillad1: gpu light: the shader from %svd1_gpu_light.glsl (%u bytes)", dir, ::size32(text));
 				m_scaled_ok = text.find("VD1_SCALED") != umax; // vanillad1: X467.2 p28 (b)
+				// vanillad1: X527.18: a variant needs its macros in the file (else its bindings and the host's copies disagree)
+				m_variant_ok = ((Variant & 3u) == 0 || text.find("VD1_IMG") != umax);
 				m_src = std::move(text);
 			}
 
@@ -4128,18 +4176,25 @@ namespace vk
 			{
 				{ "%vk", "1" },
 				{ "%scaled", Scaled ? "1" : "0" }, // vanillad1: X467.2 p28 (b)
+				{ "%img", std::to_string(Variant & 3u) }, // vanillad1: X527.18 GL1
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
 		}
-
-		void bind_resources(const vk::command_buffer& cmd) override
-		{
-			vkCmdPushConstants(cmd, m_program->layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, push_constants_size, m_pc.data());
-			m_program->bind_uniform({ *m_buf, 0, m_len }, 0, 0);
-		}
 	};
 	using cs_vd1_gpu_light = cs_vd1_gpu_light_t<false>;
+
+	// vanillad1: X527.18: the task for a variant chosen at run time (the live switches)
+	template <bool Scaled>
+	cs_vd1_gpu_light_base* vd1_gpu_light_task(u32 variant)
+	{
+		switch (variant)
+		{
+		case 1: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 1>>();
+		case 2: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 2>>();
+		default: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 0>>();
+		}
+	}
 
 	// vanillad1: G-buffer byte on the GPU (X300.7): NV0039's 4 -> 1 gather from the surface's words in scratch: one byte of
 	// each host word (byte 3 = A = the guest's first byte: A8R8G8B8 surfaces are byte-swapped into guest memory) packed four
@@ -4238,6 +4293,7 @@ namespace
 		u32 gb_gpu = 0, gb_nomatch = 0, gb_taken = 0;   // vanillad1: G-buffer byte on the GPU (X300.7)
 		u32 sc_frames = 0, sc_mismatch = 0, sc_override = 0, sc_w = 0, sc_h = 0;   // vanillad1: X467.2 p28 (b)
 		u32 zsame = 0, zreload = 0;   // vanillad1: X515.6 p30: lit frames with a stale "same" depth hand-off; reloads VANILLAD1_GPU_LIGHT_ZRELOAD forced
+		u32 gl_img = 0, gl_imgx = 0, gl_lut = 0, gl_quad = 0, gl_noquad = 0, gl_override = 0;   // vanillad1: X527.18: passes per step, declines
 		u64 last_ms = 0;
 	} s_vd1_gl;
 
@@ -4254,6 +4310,10 @@ namespace
 		if (vd1_gl_scaled()) // vanillad1: X467.2 p28 (b)
 			rsx_log.notice("vanillad1: gpu light scaled 10s: passes at a host size=%u (last %ux%u); declined: surfaces of two sizes=%u, override shader without VD1_SCALED=%u",
 				c.sc_frames, c.sc_w, c.sc_h, c.sc_mismatch, c.sc_override);
+		if (vd1::live(vd1::lf::GL1) || vd1::live(vd1::lf::GL2) || vd1::live(vd1::lf::GL3) || c.gl_img || c.gl_lut || c.gl_quad) // vanillad1: X527.18
+			rsx_log.notice("vanillad1: gpu light steps 10s: GL1=%u GL2=%u GL3=%u; passes: images=%u (8-bit byte from the image %u) table=%u quad=%u; "
+				"declined: quad (no subgroup clustered ops)=%u, override shader without the macros=%u",
+				vd1::live(vd1::lf::GL1), vd1::live(vd1::lf::GL2), vd1::live(vd1::lf::GL3), c.gl_img, c.gl_imgx, c.gl_lut, c.gl_quad, c.gl_noquad, c.gl_override);
 		c = {}; c.last_ms = now;
 		released = 0;
 	}
@@ -4435,6 +4495,21 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	static u32 s_gb_checks = 0;
 	const bool gb_check = xs && held.state == rsx::vd1_nv0039_args::check && !dump && !host_scaled && (s_gb_checks++ % 10) == 0;
 
+	// vanillad1: X527.18: this frame's variant of the pass (live GL1 / GL2 / GL3; 0 = stock). An override shader without the
+	// variant's macros keeps the stock pass.
+	u32 gl_variant = std::min<u32>(vd1::live(vd1::lf::GL1), 2u);
+	vk::cs_vd1_gpu_light_base* job = host_scaled ? vk::vd1_gpu_light_task<true>(gl_variant) : vk::vd1_gpu_light_task<false>(gl_variant);
+	if (gl_variant && !job->m_variant_ok)
+	{
+		c.gl_override++;
+		gl_variant = 0;
+		job = host_scaled ? vk::vd1_gpu_light_task<true>(0) : vk::vd1_gpu_light_task<false>(0);
+	}
+	const u32 gl_img = gl_variant & 3u;
+	// GL1: depth and G-buffer A are read from their surfaces (a dump frame still copies them out for the file); the NV0039
+	// source too, except in a gather-check frame (its copy and the gather run as before); at 2, the light target's copy in goes
+	const bool img_x = gl_img && xs && !gb_check;
+
 	// The swap: the six SPU instances take the tile past the last first and exit (the PPU's waits complete as usual)
 	if (swap)
 	{
@@ -4455,7 +4530,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	const u32 O_Z = 0, O_G = vd1_align(O_Z + px * 4), O_M = vd1_align(O_G + px * 4), O_L = vd1_align(O_M + px);
 	const u32 O_P = vd1_align(O_L + px * 8), O_LT = vd1_align(O_P + 0x280), O_T = vd1_align(O_LT + n * 240), O_LUT = vd1_align(O_T + 0x9350);
 	const u32 O_G0 = vd1_align(O_LUT + 2048), total_l = dump ? vd1_align(O_G0 + px * 4) : O_G0;
-	const u32 O_X = total_l, total = xs ? vd1_align(O_X + px * 4 + ((px & 3) ? 16u : 0u)) : total_l;   // + the gather's last partial word (X467.2)
+	const u32 O_X = total_l, total = (xs && !img_x) ? vd1_align(O_X + px * 4 + ((px & 3) ? 16u : 0u)) : total_l;   // + the gather's last partial word (X467.2); X527.18: none read from the image
 
 	auto* cmd = m_current_command_buffer;
 
@@ -4501,11 +4576,21 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	};
 	for (auto [s, off] : { std::pair{ zs, O_Z }, std::pair{ gs, O_G }, std::pair{ ls, O_L } })
 	{
+		// vanillad1: X527.18 GL1: the shader reads depth and G-buffer A from the surfaces; a dump frame still writes them to the
+		// file (depth at O_Z, G-buffer A in at O_G0, straight from the surface); at GL1=2 the light target's far tiles too
+		u32 to = off;
+		if (gl_img && s == zs && !dump) continue;
+		if (gl_img && s == gs)
+		{
+			if (!dump) continue;
+			to = O_G0;
+		}
+		if (gl_img >= 2 && s == ls) continue;
 		s->push_layout(*cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		vk::copy_image_to_buffer(*cmd, s, sb, region(s, off));
+		vk::copy_image_to_buffer(*cmd, s, sb, region(s, to));
 		s->pop_layout(*cmd);
 	}
-	if (xs)
+	if (xs && !img_x) // vanillad1: X527.18 GL1: none when the shader reads the byte from the image
 	{
 		xs->push_layout(*cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		vk::copy_image_to_buffer(*cmd, xs, sb, region(xs, O_X));
@@ -4579,14 +4664,17 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 	if (xs)
 	{
-		// vanillad1: G-buffer byte on the GPU (X300.7): the 8-bit buffer gathered from the surface's words
-		auto* gather = vk::get_compute_task<vk::cs_vd1_gbuf_byte>();
-		gather->m_buf = sb;
-		gather->m_len = total;
-		gather->m_pc = { O_X / 4, O_M / 4, (px + 3) / 4, s_gb_shift };   // vanillad1: X467.2 p28 (b): a partial last word at an odd host size
-		gather->run(*cmd, ((px + 3) / 4 + 255) / 256, 1, 1);
-		vk::insert_buffer_memory_barrier(*cmd, sb->value, O_M, px, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+		if (!img_x) // vanillad1: X527.18 GL1: the pass takes the byte from the image itself
+		{
+			// vanillad1: G-buffer byte on the GPU (X300.7): the 8-bit buffer gathered from the surface's words
+			auto* gather = vk::get_compute_task<vk::cs_vd1_gbuf_byte>();
+			gather->m_buf = sb;
+			gather->m_len = total;
+			gather->m_pc = { O_X / 4, O_M / 4, (px + 3) / 4, s_gb_shift };   // vanillad1: X467.2 p28 (b): a partial last word at an odd host size
+			gather->run(*cmd, ((px + 3) / 4 + 255) / 256, 1, 1);
+			vk::insert_buffer_memory_barrier(*cmd, sb->value, O_M, px, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+		}
 		c.gb_gpu++;
 		if (swap && held.state == rsx::vd1_nv0039_args::held)
 		{
@@ -4594,7 +4682,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 			c.gb_taken++;
 		}
 	}
-	if (dump)
+	if (dump && !gl_img) // vanillad1: X527.18 GL1: G-buffer A in went to O_G0 straight from the surface
 	{
 		const VkBufferCopy keep_in = { O_G, O_G0, px * 4 };
 		vkCmdCopyBuffer(*cmd, sb->value, sb->value, 1, &keep_in);
@@ -4602,12 +4690,34 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
 	}
 
+	// vanillad1: X527.18 GL1: the surfaces the pass samples, in SHADER_READ_ONLY_OPTIMAL for the dispatch (that layout's own
+	// barrier waits for the fragment / vertex stages only: the global barriers bring the compute stage in, as vd1_area_shrink.h)
+	vk::render_target* sampled[4] = { zs, gs, img_x ? xs : nullptr, gl_img >= 2 ? ls : nullptr };
+	if (gl_img)
+	{
+		for (vk::render_target* s : sampled)
+		{
+			if (s) s->push_layout(*cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		}
+		vk::insert_global_memory_barrier(*cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+		for (u32 i = 0; i < 4; i++)
+		{
+			// binding 3 without the NV0039 source: G-buffer A as a stand-in (flags bit 2 off: the shader reads o_m)
+			vk::render_target* s = sampled[i] ? sampled[i] : (i == 2 ? gs : nullptr);
+			job->m_views[i] = s ? s->get_view(rsx::default_remap_vector.with_encoding(vk::VK_REMAP_IDENTITY)) : nullptr;
+		}
+		c.gl_img++;
+		if (img_x) c.gl_imgx++;
+	}
+	// flags: bit 0 the light target, bit 1 the G-buffer pair; X527.18 GL1: bit 2 the byte from the image, at bit 16+ its shift
+	const u32 gl_flags = 3u | (img_x ? (4u | (s_gb_shift << 16)) : 0u);
+
+	job->m_buf = sb;
+	job->m_len = O_G0;
 	if (!host_scaled)
 	{
-		auto* job = vk::get_compute_task<vk::cs_vd1_gpu_light>();
-		job->m_buf = sb;
-		job->m_len = O_G0;
-		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, 3u, O_LUT / 4, 0u, 0u };
+		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, gl_flags, O_LUT / 4, 0u, 0u };
 		job->run(*cmd, w / 32, h / 24, 1);
 	}
 	else
@@ -4615,15 +4725,21 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 		// vanillad1: X467.2 p28 (b): the scaled variant over ceil(W / 32) x ceil(H / 24) tiles (780 / 24 = 32.5 at 125 %), the rays
 		// at the host pixel centres: host pixel k's centre is guest (k + 0.5) / s and the SPU's pixel j sits at u = j / w, so
 		// u = (k + 0.5 - 0.5 s) / W, s = W / w (VD1GpuLight.glsl bias_x / bias_y)
-		auto* job = vk::get_compute_task<vk::cs_vd1_gpu_light_t<true>>();
 		const f32 bias_x = 0.5f - 0.5f * (static_cast<f32>(W) / static_cast<f32>(w)), bias_y = 0.5f - 0.5f * (static_cast<f32>(H) / static_cast<f32>(h));
-		job->m_buf = sb;
-		job->m_len = O_G0;
-		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, 3u, O_LUT / 4, std::bit_cast<u32>(bias_x), std::bit_cast<u32>(bias_y) };
+		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, gl_flags, O_LUT / 4, std::bit_cast<u32>(bias_x), std::bit_cast<u32>(bias_y) };
 		job->run(*cmd, (W + 31) / 32, (H + 23) / 24, 1);
 		c.sc_frames++;
 		c.sc_w = W;
 		c.sc_h = H;
+	}
+	if (gl_img)
+	{
+		// vanillad1: X527.18 GL1: the reads end before the surfaces go back (that transition waits for fragment / vertex only)
+		vk::insert_global_memory_barrier(*cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0);
+		for (int i = 3; i >= 0; i--)
+		{
+			if (sampled[i]) sampled[i]->pop_layout(*cmd);
+		}
 	}
 	vk::insert_buffer_memory_barrier(*cmd, sb->value, 0, total, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
