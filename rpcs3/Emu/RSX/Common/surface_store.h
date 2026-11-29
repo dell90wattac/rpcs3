@@ -1588,6 +1588,20 @@ namespace rsx
 
 		void on_write(const std::array<bool, 4>& color_mrt_writes_enabled, const bool depth_stencil_writes_enabled)
 		{
+			// vanillad1: X527.15 SP6-SP8: every draw (and clear) changes the bound targets it writes, also after the tag
+			// shortcut below: their content versions move each time
+			for (const auto& i : m_bound_render_target_ids)
+			{
+				if (color_mrt_writes_enabled[i])
+				{
+					if (auto surface = m_bound_render_targets[i].second) surface->vd1_version++;
+				}
+			}
+			if (auto zsurface = m_bound_depth_stencil.second; zsurface && depth_stencil_writes_enabled)
+			{
+				zsurface->vd1_version++;
+			}
+
 			if (write_tag >= cache_tag && !m_invalidate_on_write)
 			{
 				return;

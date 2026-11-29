@@ -607,6 +607,9 @@ namespace rsx
 	{
 		u64 last_use_tag = 0;         // tag indicating when this block was last confirmed to have been written to
 		u32 base_addr = 0;
+		// vanillad1: X527.15 SP6-SP8: moves on every change of the image's contents (each draw into it while bound, every
+		// on_write, the backend's loads, clears and resolves); the conversion memo reuses a conversion while it holds
+		u64 vd1_version = 1;
 
 #if (ENABLE_SURFACE_CACHE_DEBUG)
 		u64 memory_hash = 0;
@@ -1123,6 +1126,8 @@ namespace rsx
 			rsx::surface_state_flags resolve_flags = surface_state_flags::require_resolve,
 			surface_raster_type type = rsx::surface_raster_type::undefined)
 		{
+			vd1_version++; // vanillad1: X527.15 SP6-SP8
+
 			if (write_tag)
 			{
 				// Update use tag if requested
@@ -1168,6 +1173,7 @@ namespace rsx
 		{
 			ensure(write_tag);
 			last_use_tag = write_tag;
+			vd1_version++; // vanillad1: X527.15 SP6-SP8
 
 			if (spp > 1 && sample_layout != surface_sample_layout::null)
 			{

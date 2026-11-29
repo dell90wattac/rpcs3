@@ -357,6 +357,7 @@ namespace vk
 	// Resolve the planar MSAA data into a linear block
 	void render_target::resolve(vk::command_buffer& cmd)
 	{
+		vd1_version++; // vanillad1: X527.15 SP6-SP8
 		VkImageSubresourceRange range = { aspect(), 0, 1, 0, 1 };
 
 		// NOTE: This surface can only be in the ATTACHMENT_OPTIMAL layout
@@ -430,6 +431,7 @@ namespace vk
 	// Unresolve the linear data into planar MSAA data
 	void render_target::unresolve(vk::command_buffer& cmd)
 	{
+		vd1_version++; // vanillad1: X527.15 SP6-SP8
 		ensure(!(msaa_flags & rsx::surface_state_flags::require_resolve));
 		VkImageSubresourceRange range = { aspect(), 0, 1, 0, 1 };
 
@@ -503,6 +505,7 @@ namespace vk
 	// Default-initialize memory without loading
 	void render_target::clear_memory(vk::command_buffer& cmd, vk::image* surface)
 	{
+		vd1_version++; // vanillad1: X527.15 SP6-SP8
 		const auto optimal_layout = (surface->current_layout == VK_IMAGE_LAYOUT_GENERAL) ?
 			VK_IMAGE_LAYOUT_GENERAL :
 			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -700,6 +703,7 @@ namespace vk
 	// Load memory from cell and use to initialize the surface
 	void render_target::load_memory(vk::command_buffer& cmd)
 	{
+		vd1_version++; // vanillad1: X527.15 SP6-SP8
 		auto& upload_heap = *vk::get_upload_heap();
 		const bool is_swizzled = (raster_type == rsx::surface_raster_type::swizzle);
 

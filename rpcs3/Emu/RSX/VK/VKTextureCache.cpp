@@ -1269,6 +1269,18 @@ namespace vk
 		vk::get_resource_manager()->dispose(disposable);
 	}
 
+	// vanillad1: X527.15 SP6-SP8: a single-sample surface with no pending changes (no load, clear, inheritance or resolve
+	// waiting): its content version; anything else 0 (the conversion memo then converts as stock)
+	u64 texture_cache::vd1_source_version(vk::image* src) const
+	{
+		const auto rtt = dynamic_cast<const vk::render_target*>(src);
+		if (!rtt || rtt->dirty() || rtt->samples() > 1)
+		{
+			return 0;
+		}
+		return rtt->vd1_version;
+	}
+
 	void texture_cache::initialize_subresource_from_memory(vk::command_buffer& cmd, vk::image* dst, const deferred_subresource& desc, rsx::texture_dimension_extended type) const
 	{
 		const auto subresources_layout = rsx::get_subresources_layout(desc, type);

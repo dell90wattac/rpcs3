@@ -2291,6 +2291,8 @@ namespace rsx
 
 		virtual void on_frame_end()
 		{
+			vd1_conv_frame_end(); // vanillad1: X527.15 SP6-SP8
+
 			// Must manually release each cached entry
 			for (auto& entry : m_temporary_subresource_cache)
 			{
@@ -3208,6 +3210,110 @@ namespace rsx
 			}
 		}
 
+		// vanillad1: X527.15 SP6 / SP7 / SP8 (live, the conversion memo): a view made from one surface by a copy or a blit
+		// (copy_image_static / _dynamic, blit_image_static, atlas_gather with one section) into X32_FLOAT (SP6), RGBA FP16 (SP7)
+		// or Y16X16 FP16 (SP8) is kept for the frame with the source's content version (render_target_descriptor::vd1_version:
+		// every draw into it, every on_write, the backend's loads, clears and resolves move it) and handed back while the
+		// version holds, instead of converting again (stock converts again after every bind of an overlapping target, and for
+		// every bind of an RCB-range or cyclic source). A source the backend cannot version (not a surface, or with pending
+		// changes) goes stock. =2 runs stock and counts what =1 would reuse. Released at the frame's end.
+		struct vd1_conv_entry_t
+		{
+			u64 props = 0;
+			u32 address = 0;
+			u32 remap = 0;
+			u32 cls = 0;
+			u64 version = 0;
+			copy_region_descriptor region{};
+			image_view_type view{};
+		};
+		std::vector<vd1_conv_entry_t> m_vd1_conv;
+		struct vd1_conv_stats_t
+		{
+			u32 frames = 0, other = 0;
+			std::array<u32, 3> asked{}, unversioned{}, reused{}, would{}, changed{}, made{};
+			u64 last_ms = 0;
+		} m_vd1_conv_stats{};
+
+		// The source's content version, 0 = cannot tell (the backend: a surface with no pending changes)
+		virtual u64 vd1_source_version(image_resource_type /*src*/) const
+		{
+			return 0;
+		}
+
+		static u32 vd1_conv_class(const deferred_subresource& desc)
+		{
+			if (desc.sections_to_copy.size() != 1 ||
+				(desc.op != deferred_request_command::copy_image_static && desc.op != deferred_request_command::copy_image_dynamic &&
+				 desc.op != deferred_request_command::blit_image_static && desc.op != deferred_request_command::atlas_gather))
+			{
+				return 0;
+			}
+
+			switch (desc.gcm_format)
+			{
+			case CELL_GCM_TEXTURE_X32_FLOAT: return 1;
+			case CELL_GCM_TEXTURE_W16_Z16_Y16_X16_FLOAT: return 2;
+			case CELL_GCM_TEXTURE_Y16_X16_FLOAT: return 3;
+			default: return 4; // counted only
+			}
+		}
+
+		static u32 vd1_conv_mode(u32 cls)
+		{
+			switch (cls)
+			{
+			case 1: return vd1::live(vd1::lf::SP6);
+			default: return 0;
+			}
+		}
+
+		static bool vd1_conv_same_region(const copy_region_descriptor& a, const copy_region_descriptor& b)
+		{
+			return a.src == b.src && a.xform == b.xform && a.base_addr == b.base_addr && a.level == b.level &&
+				a.src_x == b.src_x && a.src_y == b.src_y && a.src_w == b.src_w && a.src_h == b.src_h &&
+				a.dst_x == b.dst_x && a.dst_y == b.dst_y && a.dst_z == b.dst_z && a.dst_w == b.dst_w && a.dst_h == b.dst_h;
+		}
+
+		// The frame's end: the memo's views go; one line every 10 s while any of the three is on
+		void vd1_conv_frame_end()
+		{
+			for (auto& e : m_vd1_conv)
+			{
+				if (e.view) release_temporary_subresource(e.view);
+			}
+			m_vd1_conv.clear();
+
+			auto& s = m_vd1_conv_stats;
+			const u32 m6 = vd1::live(vd1::lf::SP6), m7 = vd1::live(vd1::lf::SP7), m8 = vd1::live(vd1::lf::SP8);
+			if (!(m6 | m7 | m8))
+			{
+				s = {};
+				return;
+			}
+
+			s.frames++;
+			const u64 now = get_system_time() / 1000;
+			if (!s.last_ms)
+			{
+				s.last_ms = now;
+				return;
+			}
+			if (now - s.last_ms < 10'000)
+			{
+				return;
+			}
+
+			rsx_log.notice("vanillad1: convmemo 10s: frames %u; SP6=%u (X32F) asked %u, unversioned %u, made %u, reused %u, would reuse %u, source changed %u; "
+				"SP7=%u (RGBA16F) asked %u, unversioned %u, made %u, reused %u, would reuse %u, source changed %u; "
+				"SP8=%u (RG16F) asked %u, unversioned %u, made %u, reused %u, would reuse %u, source changed %u; other one-source conversions %u",
+				s.frames, m6, s.asked[0], s.unversioned[0], s.made[0], s.reused[0], s.would[0], s.changed[0],
+				m7, s.asked[1], s.unversioned[1], s.made[1], s.reused[1], s.would[1], s.changed[1],
+				m8, s.asked[2], s.unversioned[2], s.made[2], s.reused[2], s.would[2], s.changed[2], s.other);
+			s = {};
+			s.last_ms = now;
+		}
+
 		image_view_type create_temporary_subresource(commandbuffer_type &cmd, deferred_subresource& desc)
 		{
 			// vanillad1: RCB range (P13): a view converted from a surface in VANILLAD1_RCB_RANGE is never cached (released
@@ -3237,6 +3343,58 @@ namespace rsx
 			vd1_wait_cache_mutex(true);
 			std::lock_guard lock(m_cache_mutex);
 			image_view_type result = 0;
+
+			// vanillad1: X527.15 SP6-SP8: the conversion memo (see vd1_conv_entry_t)
+			const u32 vd1_cls = vd1_conv_class(desc);
+			const u32 vd1_mode = vd1_conv_mode(vd1_cls);
+			u64 vd1_ver = 0;
+			u32 vd1_remap = 0;
+			if (vd1_cls == 4 && (vd1::live(vd1::lf::SP6) | vd1::live(vd1::lf::SP7) | vd1::live(vd1::lf::SP8)))
+			{
+				m_vd1_conv_stats.other++;
+			}
+			if (vd1_mode)
+			{
+				const u32 ci = vd1_cls - 1;
+				m_vd1_conv_stats.asked[ci]++;
+				vd1_ver = vd1_source_version(desc.sections_to_copy[0].src);
+				vd1_remap = rsx::get_remap_encoding(desc.remap);
+				if (!vd1_ver)
+				{
+					m_vd1_conv_stats.unversioned[ci]++;
+				}
+				else
+				{
+					const u64 props = desc.encoded_properties();
+					for (auto it = m_vd1_conv.begin(); it != m_vd1_conv.end(); ++it)
+					{
+						if (it->props != props || it->address != desc.address || it->remap != vd1_remap ||
+							!vd1_conv_same_region(it->region, desc.sections_to_copy[0]))
+						{
+							continue;
+						}
+
+						if (it->version == vd1_ver)
+						{
+							if (vd1_mode == 1 && it->view)
+							{
+								m_vd1_conv_stats.reused[ci]++;
+								return it->view;
+							}
+							m_vd1_conv_stats.would[ci]++;
+						}
+						else
+						{
+							m_vd1_conv_stats.changed[ci]++;
+						}
+
+						// replaced by this request's own conversion below
+						if (it->view) release_temporary_subresource(it->view);
+						m_vd1_conv.erase(it);
+						break;
+					}
+				}
+			}
 
 			switch (desc.op)
 			{
@@ -3301,6 +3459,33 @@ namespace rsx
 				//Throw
 				fmt::throw_exception("Invalid deferred command op 0x%X", static_cast<u32>(desc.op));
 			}
+			}
+
+			// vanillad1: X527.15 SP6-SP8: =1 the memo owns the view (out of the stock caches: no stale hit there, released at the
+			// frame's end); =2 only the key and the version, the view goes the stock way
+			if (result && vd1_mode && vd1_ver)
+			{
+				m_vd1_conv_stats.made[vd1_cls - 1]++;
+				if (m_vd1_conv.size() >= 32)
+				{
+					if (m_vd1_conv.front().view) release_temporary_subresource(m_vd1_conv.front().view);
+					m_vd1_conv.erase(m_vd1_conv.begin());
+				}
+
+				vd1_conv_entry_t e{};
+				e.props = desc.encoded_properties();
+				e.address = desc.address;
+				e.remap = vd1_remap;
+				e.cls = vd1_cls;
+				e.version = vd1_ver;
+				e.region = desc.sections_to_copy[0];
+				e.view = (vd1_mode == 1) ? result : image_view_type{};
+				m_vd1_conv.push_back(e);
+
+				if (vd1_mode == 1)
+				{
+					return result;
+				}
 			}
 
 			if (result) [[likely]]

@@ -648,6 +648,7 @@ namespace vk
 		vk::image_view* generate_2d_mipmaps_from_images(vk::command_buffer& cmd, const deferred_subresource& desc) override;
 
 		void release_temporary_subresource(vk::image_view* view) override;
+		u64 vd1_source_version(vk::image* src) const override; // vanillad1: X527.15 SP6-SP8
 
 		void initialize_subresource_from_memory(vk::command_buffer& cmd, vk::image* dst, const deferred_subresource& desc, rsx::texture_dimension_extended type) const;
 
