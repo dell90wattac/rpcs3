@@ -3813,12 +3813,240 @@ namespace vd1_jq
 			vd1::live(vd1::lf::DLYSPU), std::min<u32>(vd1::live(vd1::lf::DLYSPU), 1000) * 10, jobs, jobs / secs, us / 1000., us / 1000. / secs, jobs ? 1. * us / jobs : 0., secs);
 	}
 
-	// GETLLAR: remember the line of a count read (a job take decrements the same line)
-	static void on_getllar(const spu_thread& spu, u32 line)
+	// SPUPARK=T (X527.16): park an SPU in the kernel's idle cycle instead of letting it go round. The kernel's job loop runs
+	// with "keep polling" 0: when no queue has a job it returns to the SPURS kernel, and the workload's ready count (6 x the
+	// jobs pushed and not yet completed) sends it straight back, so an SPU with nothing to do cycles: the SPURS kernel's
+	// workload selection (atomics on the SPURS line), the kernel image reloaded, its init (one count-style read), a read of
+	// every queue's count, the exit. Parked here: at a count read of a line this SPU already read since its last job, with
+	// SPURS kernel atomics in between (pc < 0x4000: it went round once) and no other kernel or job atomic (a pop, the mutex,
+	// a job), and the line still holding the bytes this SPU saw last time. The park waits until any line in that set
+	// changes, or T us (capped at 5000), or the thread is asked to pause or stop, or a mailbox / signal arrives; then the
+	// GETLLAR runs. The SPU only runs later and reads current memory, so the park is exact in what the SPU observes; the set
+	// and the snapshots only decide when parking is worth it. A job pushed to a queue whose line is not in the set is seen at
+	// the bound: counted as a late wake (a job taken after a park that ended at the bound).
+	//   SP9 (SPUPARK's mode, bits): 1 = also wake on any change to the SPURS line (spurs_addr .. +0x80, by data);
+	//   2 = after the first 20 us yield the host thread between checks (default: a pause spin, ~0.1 us a check).
+	//   No park while the SPU has DMA queued or interrupts enabled with events masked in.
+	//   10-s line "vanillad1: spupark 10s": parks, the time parked (in SPUs), the wake reasons, the jobs taken, late wakes.
+	constexpr u32 park_lines = 8;
+
+	struct park_state
 	{
-		if (spu.pc == ls_load_getllar && kernel_resident(spu))
+		u32 n;         // lines in the set
+		u32 next;      // the slot a new line takes when the set is full
+		u32 spurs_mfc; // atomics at pc < 0x4000 (the SPURS kernel and its modules) so far
+		bool after_bound; // the last park ended at the bound and no job was taken since
+		u32 line[park_lines];
+		u32 epoch[park_lines]; // spurs_mfc when the line was last read
+		u8 snap[park_lines][128]; // the line's bytes when this SPU last read it
+		u8 spurs_snap[128];
+		u64 c[9], n_flush; // parks, us parked, woke by a set line, by the SPURS line, by state, at the bound, takes, late, skipped (DMA queued / interrupts)
+	};
+
+	static thread_local park_state t_p{};
+	static atomic_t<u64> s_park[9]{};
+	static atomic_t<u64> s_park_last_us{0};
+
+	static void flush_park()
+	{
+		if (++t_p.n_flush % 32)
 		{
-			t_s.load_line = line;
+			return;
+		}
+
+		for (usz i = 0; i < 9; i++)
+		{
+			if (t_p.c[i]) s_park[i] += std::exchange(t_p.c[i], 0);
+		}
+
+		const u64 now = get_system_time();
+		const u64 last = s_park_last_us.load();
+
+		if (!last)
+		{
+			s_park_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_park_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		u64 r[9];
+
+		for (usz i = 0; i < 9; i++)
+		{
+			r[i] = s_park[i].exchange(0);
+		}
+
+		const double secs = (now - last) / 1e6;
+
+		spu_log.warning("vanillad1: spupark 10s: SPUPARK=%u us SP9=%u: parks %llu (%.0f a second), parked %.1f ms (%.2f SPUs on average, %.1f us a park); woke by a set line %llu, by the SPURS line %llu, by state %llu, at the bound %llu; skipped %llu; jobs taken %llu, of them after a park at the bound (late) %llu (%.1f s)",
+			vd1::live(vd1::lf::SPUPARK), vd1::live(vd1::lf::SP9), r[0], r[0] / secs, r[1] / 1000., r[1] / 1e6 / secs, r[0] ? 1. * r[1] / r[0] : 0., r[2], r[3], r[4], r[5], r[8], r[6], r[7], secs);
+	}
+
+	static void park_clear()
+	{
+		t_p.n = 0;
+		t_p.next = 0;
+	}
+
+	static void park(spu_thread& spu)
+	{
+		const u64 bound = std::min<u32>(vd1::live(vd1::lf::SPUPARK), 5000);
+		const u32 mode = vd1::live(vd1::lf::SP9);
+		const u32 spurs = spu.spurs_addr;
+		const bool watch_spurs = (mode & 1) && spurs && spurs % 128 == 0 && spurs != 0u - 0x80u && vm::check_addr(spurs);
+
+		for (u32 i = 0; i < t_p.n; i++)
+		{
+			if (!vm::check_addr(t_p.line[i]))
+			{
+				park_clear();
+				return;
+			}
+		}
+
+		if (watch_spurs)
+		{
+			std::memcpy(t_p.spurs_snap, vm::base(spurs), 128);
+		}
+
+		const bs_t<cpu_flag> s_break = cpu_flag::stop + cpu_flag::exit + cpu_flag::pause + cpu_flag::suspend + cpu_flag::again + cpu_flag::memory +
+			cpu_flag::yield + cpu_flag::preempt + cpu_flag::req_exit + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::dbg_step;
+
+		const u64 t0 = get_system_time();
+		u64 now = t0;
+		usz why = 5; // c[] index: 2 a set line, 3 the SPURS line, 4 state, 5 the bound
+
+		spu.state += cpu_flag::wait;
+
+		while (true)
+		{
+			if (!spu.state.none_of(s_break) || spu.ch_in_mbox.get_count() || spu.ch_snr1.get_count() || spu.ch_snr2.get_count())
+			{
+				why = 4;
+				break;
+			}
+
+			bool changed = false;
+
+			for (u32 i = 0; i < t_p.n && !changed; i++)
+			{
+				changed = std::memcmp(t_p.snap[i], vm::base(t_p.line[i]), 128) != 0;
+			}
+
+			if (changed)
+			{
+				why = 2;
+				break;
+			}
+
+			if (watch_spurs && std::memcmp(t_p.spurs_snap, vm::base(spurs), 128) != 0)
+			{
+				why = 3;
+				break;
+			}
+
+			now = get_system_time();
+
+			if (now - t0 >= bound)
+			{
+				break;
+			}
+
+			if ((mode & 2) && now - t0 >= 20)
+			{
+				std::this_thread::yield();
+			}
+			else
+			{
+				utils::busy_wait(300);
+			}
+		}
+
+		now = get_system_time();
+
+		// Leaves the wait state (and pauses here if asked to); the GETLLAR then runs as if issued now
+		static_cast<void>(spu.test_stopped());
+
+		t_p.after_bound = why == 5;
+		t_p.c[0]++;
+		t_p.c[1] += now - t0;
+		t_p.c[why]++;
+		flush_park();
+	}
+
+	// SPUPARK at a count read (kernel resident, pc 0x4e84)
+	static void park_at_read(spu_thread& spu, u32 line)
+	{
+		const u8* mem = static_cast<const u8*>(vm::base(line));
+		u32 i = 0;
+
+		while (i < t_p.n && t_p.line[i] != line)
+		{
+			i++;
+		}
+
+		if (i == t_p.n)
+		{
+			// A line not read since the last job: into the set (the oldest replaced when it is full)
+			if (t_p.n < park_lines)
+			{
+				t_p.n++;
+			}
+			else
+			{
+				i = t_p.next;
+				t_p.next = (t_p.next + 1) % park_lines;
+			}
+
+			t_p.line[i] = line;
+		}
+		else if (t_p.epoch[i] != t_p.spurs_mfc && std::memcmp(t_p.snap[i], mem, 128) == 0)
+		{
+			// Read before, the SPU went round (SPURS kernel atomics since), and the line is unchanged: the idle cycle
+			if (spu.mfc_size || (spu.interrupts_enabled && spu.ch_events.load().mask))
+			{
+				t_p.c[8]++;
+				flush_park();
+			}
+			else
+			{
+				park(spu);
+			}
+		}
+
+		// The GETLLAR that follows reads the line as it is now
+		std::memcpy(t_p.snap[i], mem, 128);
+		t_p.epoch[i] = t_p.spurs_mfc;
+	}
+
+	// GETLLAR (DLYSPU or SPUPARK on): remember the line of a count read (a job take decrements the same line); SPUPARK
+	static void on_getllar(spu_thread& spu, u32 line)
+	{
+		const u32 pc = spu.pc;
+
+		if (pc < 0x4000)
+		{
+			// The SPURS kernel or its modules (the workload selection between two rounds of the idle cycle)
+			t_p.spurs_mfc++;
+			return;
+		}
+
+		if (pc != ls_load_getllar || !kernel_resident(spu))
+		{
+			// A job's atomics or the kernel's others (a pop, the mutex, the bookkeeping, a decrement): not the idle cycle
+			park_clear();
+			return;
+		}
+
+		t_s.load_line = line;
+
+		if (vd1::live(vd1::lf::SPUPARK))
+		{
+			park_at_read(spu, line);
 		}
 	}
 
@@ -3832,10 +4060,20 @@ namespace vd1_jq
 
 		// The job's own counter and the mutex's count are decremented by the same helper later: never a take
 		t_s.load_line = 0;
-		t_s.jobs++;
+
+		// SPUPARK: a job taken ends the idle cycle (the set starts again); after a park that ended at the bound it is late
+		if (vd1::live(vd1::lf::SPUPARK))
+		{
+			park_clear();
+			t_p.c[6]++;
+			t_p.c[7] += t_p.after_bound;
+			t_p.after_bound = false;
+			flush_park();
+		}
 
 		if (const u32 n = vd1::live(vd1::lf::DLYSPU))
 		{
+			t_s.jobs++;
 			const u64 want = std::min<u32>(n, 1000) * u64{10};
 			const u64 t0 = get_system_time();
 			u64 now = t0;
@@ -3849,9 +4087,8 @@ namespace vd1_jq
 			}
 
 			t_s.delay_us += now - t0;
+			flush_dly();
 		}
-
-		flush_dly();
 	}
 }
 
@@ -4812,8 +5049,8 @@ bool spu_thread::process_mfc_cmd()
 		const u32 addr = ch_mfc_cmd.eal & -128;
 		const auto& data = vm::_ref<spu_rdata_t>(addr);
 
-		// vanillad1 (X527.16): the JobQueue kernel's count reads (DLYSPU)
-		if (vd1::live(vd1::lf::DLYSPU)) [[unlikely]]
+		// vanillad1 (X527.16): the JobQueue kernel's count reads (DLYSPU) and its idle cycle's park (SPUPARK)
+		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK)) [[unlikely]]
 		{
 			vd1_jq::on_getllar(*this, addr);
 		}
@@ -5343,8 +5580,8 @@ bool spu_thread::process_mfc_cmd()
 				}
 			}
 
-			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU); the test_stopped below ends the wait state
-			if (vd1::live(vd1::lf::DLYSPU)) [[unlikely]]
+			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU, SPUPARK); the test_stopped below ends the wait state
+			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK)) [[unlikely]]
 			{
 				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128);
 			}
