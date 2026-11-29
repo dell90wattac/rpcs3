@@ -2235,6 +2235,34 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 #endif
 		// TODO: Tune for other non windows operating sytems
 
+#ifndef __linux__
+		// vanillad1 (X527.16c): SP27=n (live), the usleep's precise path ("Usleep Only" or "All Timers") made as exact as the host
+		// allows. Stock: an OS wait on whole 0.5 ms quanta (the 0.5 ms host timer can carry its wake up to a quantum past the
+		// deadline), then a yield loop (a yield that hands the core to another ready thread can come back late). SP27: the OS
+		// wait stops one quantum early (none when under two quanta remain), the loop yields as stock, and the last n us
+		// (capped at 500) are a pause spin, which never gives the core away. It only ends nearer the asked time, never before
+		// it. The spin costs a host core for those n us. SP26 counts the result (sys_timer.cpp). 0 = stock.
+		if (const u32 vd1_tail = is_usleep ? std::min<u32>(vd1::live(vd1::lf::SP27), 500) : 0;
+			vd1_tail && g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep) [[unlikely]]
+		{
+			if (remaining > 2 * host_min_quantum)
+			{
+				wait_for(remaining - remaining % host_min_quantum - host_min_quantum);
+			}
+			else if (remaining <= vd1_tail)
+			{
+				busy_wait(300);
+			}
+			else
+			{
+				std::this_thread::yield();
+			}
+
+			passed = get_system_time() - start_time;
+			continue;
+		}
+#endif
+
 		if (g_cfg.core.sleep_timers_accuracy < (is_usleep ? sleep_timers_accuracy_level::_usleep : sleep_timers_accuracy_level::_all_timers))
 		{
 			wait_for(remaining);
