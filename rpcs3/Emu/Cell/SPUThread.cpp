@@ -3671,6 +3671,85 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 	return true;
 }
 
+// vanillad1 (X527): ASRL / ASRS, the two shortcuts "Accurate SPU Reservations: false" takes in PUTLLC, each a live switch while
+// the setting stays true (the whole setting off, live: +6.3 % at the plaza on an 8-core CPU without TSX). Accurate PUTLLC takes
+// vm::writer_lock on every changing store, which parks every running PPU thread until the write is done (~5.5 % of each SPU,
+// ~20 % of PPU job #0 in check_state at the plaza). Both keep the write fault trigger and the reservation lock.
+//   ASRL=1: a store that changes one 16-byte chunk: range lock, the line compared with the reserved data, CMPXCHG16B of the chunk
+//   ASRS=1: a store to the SPURS kernel's line (spurs_addr .. +0x80): the line compared, then copied (stock off: copied unchecked)
+//   =2: the same, then the line is read again: a chunk the store did not write that no longer holds the reserved data counts as
+//       a race (a write without the reservation landed in the window: what the PPU stop rules out)
+// Counters every 10 s: "vanillad1: asr 10s" (per-thread sums, flushed every 256 stores).
+namespace vd1_asr
+{
+	struct counts
+	{
+		u64 heavy, heavy_one, heavy_spurs, light, spurs, fail, race, lock_us, n;
+	};
+
+	static thread_local counts t_c{};
+	static atomic_t<u64> s_sum[8]{};
+	static atomic_t<u64> s_last_us{0};
+
+	static void flush()
+	{
+		if (++t_c.n % 256)
+		{
+			return;
+		}
+
+		const u64 v[8]{t_c.heavy, t_c.heavy_one, t_c.heavy_spurs, t_c.light, t_c.spurs, t_c.fail, t_c.race, t_c.lock_us};
+		t_c = {};
+
+		for (usz i = 0; i < 8; i++)
+		{
+			if (v[i]) s_sum[i] += v[i];
+		}
+
+		const u64 now = get_system_time();
+		u64 last = s_last_us.load();
+
+		if (!last)
+		{
+			s_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		u64 r[8];
+
+		for (usz i = 0; i < 8; i++)
+		{
+			r[i] = s_sum[i].exchange(0);
+		}
+
+		spu_log.warning("vanillad1: asr 10s: ASRL=%u ASRS=%u heavy %llu (one chunk %llu, SPURS line %llu), %.1f ms in the writer lock; light %llu, SPURS copies %llu, failed compares %llu, races %llu (%.1f s)",
+			vd1::live(vd1::lf::ASRL), vd1::live(vd1::lf::ASRS), r[0], r[1], r[2], r[7] / 1000., r[3], r[4], r[5], r[6], (now - last) / 1e6);
+	}
+
+	// =2: the line after the write against the reserved data with the written chunk(s) taken from what was written
+	static bool raced(const spu_rdata_t& line, const spu_rdata_t& reserved, const spu_rdata_t& written, usz chunk)
+	{
+		alignas(64) spu_rdata_t want;
+		std::memcpy(want, reserved, 128);
+
+		if (chunk < 8)
+		{
+			std::memcpy(want + chunk * 16, written + chunk * 16, 16);
+		}
+		else
+		{
+			std::memcpy(want, written, 128);
+		}
+
+		return std::memcmp(want, line, 128) != 0;
+	}
+}
+
 bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 {
 	perf_meter<"PUTLLC-"_u64> perf0;
@@ -3761,6 +3840,11 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			return false;
 		}
 
+		// vanillad1 (X527): ASRL / ASRS (see vd1_asr above)
+		const bool vd1_spurs_line = addr - spurs_addr <= 0x80;
+		const u32 vd1_asrl = diff16_pos != umax ? vd1::live(vd1::lf::ASRL) : 0;
+		const u32 vd1_asrs = vd1_spurs_line ? vd1::live(vd1::lf::ASRS) : 0;
+
 		if (!g_cfg.core.spu_accurate_reservations)
 		{
 			if (addr - spurs_addr <= 0x80)
@@ -3773,22 +3857,74 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 		else
 		{
 			utils::trigger_write_page_fault(vm::base(addr));
+
+			if (vd1_asrs) [[unlikely]]
+			{
+				// ASRS: the reservation lock is held (res was rtime, nothing with a reservation can write the line)
+				auto& line = vm::_ref<spu_rdata_t>(addr);
+
+				if (!cmp_rdata(rdata, line))
+				{
+					vd1_asr::t_c.fail++;
+					res -= 64;
+					vd1_asr::flush();
+					return false;
+				}
+
+				mov_rdata(line, to_write);
+
+				if (vd1_asrs == 2 && vd1_asr::raced(line, rdata, to_write, umax))
+				{
+					vd1_asr::t_c.race++;
+				}
+
+				vd1_asr::t_c.spurs++;
+				res += 64;
+				vd1_asr::flush();
+				return true;
+			}
 		}
 
 		auto& super_data = *vm::get_super_ptr<spu_rdata_t>(addr);
 		const bool success = [&]()
 		{
-			if (!g_cfg.core.spu_accurate_reservations && diff16_pos != umax)
+			if ((!g_cfg.core.spu_accurate_reservations || vd1_asrl) && diff16_pos != umax)
 			{
 				vm::range_lock<128>(range_lock, addr, 128);
 				const bool ok = cmp_rdata(rdata, super_data) && atomic_storage<u128>::compare_exchange(*cast_as(super_data, diff16_pos), *cast_as(rdata, diff16_pos), *cast_as_const(to_write, diff16_pos));
+
+				if (vd1_asrl) [[unlikely]]
+				{
+					if (vd1_asrl == 2 && ok && vd1_asr::raced(super_data, rdata, to_write, diff16_pos))
+					{
+						vd1_asr::t_c.race++;
+					}
+
+					(ok ? vd1_asr::t_c.light : vd1_asr::t_c.fail)++;
+				}
+
 				range_lock->release(0);
+
+				if (vd1_asrl) [[unlikely]]
+				{
+					vd1_asr::flush();
+				}
+
 				return ok;
 			}
+
+			// vanillad1 (X527): the heavy path's count and its lock wait
+			vd1_asr::t_c.heavy++;
+			vd1_asr::t_c.heavy_one += diff16_pos != umax;
+			vd1_asr::t_c.heavy_spurs += vd1_spurs_line;
+			vd1_asr::flush(); // before the lock: a 10-s line is never printed with the PPU threads parked
+			const u64 vd1_t0 = get_system_time();
 
 			// Full lock (heavyweight)
 			// TODO: vm::check_addr
 			vm::writer_lock lock(addr, range_lock);
+
+			vd1_asr::t_c.lock_us += get_system_time() - vd1_t0;
 
 			if (cmp_rdata(rdata, super_data))
 			{
