@@ -2876,7 +2876,7 @@ namespace vd1_dma
 
 	struct value
 	{
-		u64 calls = 0, elems = 0, bytes = 0, ticks = 0, stalls = 0;
+		u64 calls = 0, elems = 0, bytes = 0, ticks = 0, stalls = 0, slow = 0; // slow: PUT elements whose range lock took the slow path (X527.16d)
 	};
 
 	struct table
@@ -2905,7 +2905,9 @@ namespace vd1_dma
 	static void maybe_dump(u64 now)
 	{
 		const u64 freq = utils::get_tsc_freq() ? utils::get_tsc_freq() : 1'000'000'000;
-		const u64 period = freq * s_stats_secs;
+		// vanillad1 (X527.16d): live SP29 without the boot env: a 10-s window
+		const u32 secs = s_stats_secs ? s_stats_secs : 10;
+		const u64 period = freq * secs;
 		const u64 next = s_next_dump.load();
 
 		if (!next)
@@ -2935,6 +2937,7 @@ namespace vd1_dma
 					a.bytes += v.bytes;
 					a.ticks += v.ticks;
 					a.stalls += v.stalls;
+					a.slow += v.slow;
 				}
 
 				t->map.clear();
@@ -2956,7 +2959,7 @@ namespace vd1_dma
 
 		const double ms = 1000.0 / static_cast<double>(freq);
 		spu_log.warning("vanillad1 dma: %u s: %llu lists, %llu elements, %llu KB, %.1f ms in do_list_transfer (%u shapes)",
-			s_stats_secs, tot.calls, tot.elems, tot.bytes / 1024, static_cast<double>(tot.ticks) * ms, static_cast<u32>(rows.size()));
+			secs, tot.calls, tot.elems, tot.bytes / 1024, static_cast<double>(tot.ticks) * ms, static_cast<u32>(rows.size()));
 
 		static constexpr const char* s_cmd[] = {"?", "GET", "PUT", "other"};
 		static constexpr const char* s_region[] = {"?", "main", "local", "mixed"};
@@ -2968,11 +2971,12 @@ namespace vd1_dma
 			const u64 s = k.shape;
 			const bool is_pc = !!(k.job >> 63);
 
-			spu_log.warning("vanillad1 dma: %s %s %s %s %s n<%u %s%u stride 0x%x%s: %llu lists %llu elems %llu KB %.2f ms (%.2f us/list) stalls %llu",
+			spu_log.warning("vanillad1 dma: %s %s %s %s %s n<%u %s%u stride 0x%x%s: %llu lists %llu elems %llu KB %.2f ms (%.2f us/list, %.0f ns/elem) stalls %llu slow locks %llu",
 				is_pc ? "pc" : "job", is_pc ? fmt::format("0x%05x", k.job & 0x3ffff) : fmt::format("%016x", k.job),
 				s_cmd[s & 3], s_region[(s >> 2) & 3], s_layout[(s >> 4) & 3], 1u << ((s >> 24) & 0x1f), (s >> 6) & 1 ? "size " : "max ",
 				static_cast<u32>((s >> 8) & 0xffff), static_cast<u32>(s >> 32), (s >> 7) & 1 ? " fast6" : "", v.calls, v.elems, v.bytes / 1024,
-				static_cast<double>(v.ticks) * ms, static_cast<double>(v.ticks) * ms * 1000.0 / static_cast<double>(std::max<u64>(v.calls, 1)), v.stalls);
+				static_cast<double>(v.ticks) * ms, static_cast<double>(v.ticks) * ms * 1000.0 / static_cast<double>(std::max<u64>(v.calls, 1)),
+				static_cast<double>(v.ticks) * ms * 1e6 / static_cast<double>(std::max<u64>(v.elems, 1)), v.stalls, v.slow);
 		}
 	}
 
@@ -2981,7 +2985,7 @@ namespace vd1_dma
 	struct recorder
 	{
 		key k{};
-		u64 elems = 0, bytes = 0, stalls = 0, t0 = 0;
+		u64 elems = 0, bytes = 0, stalls = 0, slow = 0, t0 = 0;
 
 		recorder(const spu_thread& spu, const spu_mfc_cmd& args)
 		{
@@ -3063,6 +3067,7 @@ namespace vd1_dma
 				v.bytes += bytes;
 				v.ticks += t1 - t0;
 				v.stalls += stalls;
+				v.slow += slow;
 			}
 
 			maybe_dump(t1);
@@ -3077,7 +3082,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 	// vanillad1 (X300.3): VANILLAD1_DMA_STATS
 	std::optional<vd1_dma::recorder> vd1_rec;
 
-	if (vd1_dma::s_stats_secs) [[unlikely]]
+	if (vd1_dma::s_stats_secs || vd1::live(vd1::lf::SP29)) [[unlikely]] // vanillad1 (X527.16d): live SP29 = the same stats
 	{
 		vd1_rec.emplace(*this, args);
 	}
@@ -3138,13 +3143,16 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			std::memcpy(&items[sizeof(v128) / sizeof(list_element) * 2], &data2, sizeof(v128));
 
 			// vanillad1 (X300.3): VANILLAD1_DMA_PREFETCH
-			if (vd1_dma::s_prefetch && optimization_compatible) [[unlikely]]
+			// vanillad1 (X527.16d): live SP28 = the distance (capped at 64) over the boot env's
+			const u32 vd1_pf = vd1::live(vd1::lf::SP28) ? std::min<u32>(vd1::live(vd1::lf::SP28), 64) : vd1_dma::s_prefetch;
+
+			if (vd1_pf && optimization_compatible) [[unlikely]]
 			{
 				const u32 left = arg_size / 8;
-				const u32 end = std::min<u32>(left, vd1_dma::s_prefetch + fetch_size);
+				const u32 end = std::min<u32>(left, vd1_pf + fetch_size);
 				const bool put = optimization_compatible == MFC_PUT_CMD;
 
-				for (u32 k = vd1_first_fetch ? 0 : vd1_dma::s_prefetch; k < end; k++)
+				for (u32 k = vd1_first_fetch ? 0 : vd1_pf; k < end; k++)
 				{
 					const u32 ea = item_ptr[k].ea;
 
@@ -3542,6 +3550,12 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			if (addr >> 28 != rsx::constants::local_mem_base >> 28)
 			{
 				rsx_lock.update_if_enabled(addr, size, range_lock);
+
+				// vanillad1 (X527.16d): SP29's count of elements whose range lock will take the slow path (a writer is active)
+				if (vd1_rec && vm::g_range_lock_bits[1]) [[unlikely]]
+				{
+					vd1_rec->slow++;
+				}
 
 				vm::range_lock(range_lock, addr & -128, utils::align<u32>(addr + size, 128) - (addr & -128));
 			}
