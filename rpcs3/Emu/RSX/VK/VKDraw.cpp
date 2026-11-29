@@ -1724,8 +1724,14 @@ void VKGSRender::end()
 
 			if (vd1_inherits)
 			{
+				// X527.14f: get_elements_count() reads get_range(), which ensures a current pass, and none has begun here (the RSX
+				// thread's fatal "Verification failed (object: 0x0)" on build 5b6caf4e); get_subranges() and pass_count() ensure
+				// too. No draw-clause count is read before emit_geometry: the slot carries the draw command instead (1 array,
+				// 2 inlined array, 3 indexed) in the "verts" field's place.
+				const u32 vd1_verts = static_cast<u32>(r.current_draw_clause.command);
+
 				const vd1_sp3_key k{ static_cast<u64>(program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(current_vertex_program)),
-					r.current_draw_clause.get_elements_count(), static_cast<u32>(r.current_draw_clause.primitive), m_draw_fbo->width(), m_draw_fbo->height() };
+					vd1_verts, static_cast<u32>(r.current_draw_clause.primitive), m_draw_fbo->width(), m_draw_fbo->height() };
 				s_sp3[k]++;
 				s_sp3_total++;
 			}
@@ -1739,7 +1745,7 @@ void VKGSRender::end()
 				for (usz i = 0; i < rows.size() && i < 12; i++)
 				{
 					const auto& [key, n] = rows[i];
-					fmt::append(top, " | vp %016llx n=%u verts %u prim %u %ux%u", key.vp, n, key.count, key.prim, key.w, key.h);
+					fmt::append(top, " | vp %016llx n=%u cmd %u prim %u %ux%u", key.vp, n, key.count, key.prim, key.w, key.h);
 				}
 				rsx_log.notice("vanillad1: SP3 10s: full-surface-state draws first using an inherited surface %u (%u kinds):%s", s_sp3_total, ::size32(rows), top);
 				s_sp3.clear();
