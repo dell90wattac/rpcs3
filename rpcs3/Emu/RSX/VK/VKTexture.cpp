@@ -13,6 +13,10 @@
 #include "../GCM.h"
 #include "../Utils/rsx_utils.h"
 #include "Utilities/deferred_op.hpp"
+#include "Emu/Cell/timers.hpp" // vanillad1: X527.14 DSHRINK
+#include "Emu/vd1_live.h"      // vanillad1: X527.14 DSHRINK
+#include <atomic>
+#include <mutex>
 
 #include "util/asm.hpp"
 
@@ -645,6 +649,206 @@ namespace vk
 		if (src != dst) dst->pop_layout(cmd);
 	}
 
+	// vanillad1: X527.14 DSHRINK (live SP1): a depth/stencil image copied scaled and NEAREST into a colour image (the readback of
+	// a resolution-scaled depth surface to guest memory: X527 census, eid 10596-10618, D32S8 2048x1248 -> buffer -> compute ->
+	// BGRA8 2048x1248 -> blit to 1024x624). Stock converts every host texel, then the NEAREST blit keeps one in four. 1 = the
+	// NEAREST blit first, depth to depth (vkCmdBlitImage, same format, the same region and filter, so the same source texels),
+	// then the per-texel conversion at the small size into the destination; 2 = check mode: stock writes the destination, and
+	// on one call in 30 the shrink-first path also runs into a check image; both are read back and compared byte for byte
+	// when the GPU is done (the destination is what the readback then writes to guest memory, unchanged). 0 = stock.
+	namespace vd1_dshrink
+	{
+		static std::atomic<u32> g_eligible{0}, g_shrunk{0}, g_noblit{0}, g_checks{0}, g_equal{0}, g_diff{0}, g_diff_bytes{0};
+		static std::atomic<u64> g_last_log{0};
+
+		struct check_t
+		{
+			std::mutex mtx;
+			std::unique_ptr<vk::image> img;     // the shrink-first path's result in check mode
+			std::unique_ptr<vk::buffer> buf;    // host-visible: [stock | shrink-first]
+			std::unique_ptr<vk::event> done;
+			u32 bytes = 0;                      // of one half
+			u32 calls = 0;
+		};
+
+		static check_t& check()
+		{
+			static check_t s;
+			return s;
+		}
+
+		static bool blit_supported(VkFormat format)
+		{
+			static std::atomic<int> s_ok[2]{ -1, -1 };
+			const int i = format == VK_FORMAT_D32_SFLOAT_S8_UINT ? 0 : format == VK_FORMAT_D24_UNORM_S8_UINT ? 1 : -1;
+			if (i < 0)
+			{
+				return false;
+			}
+
+			int v = s_ok[i].load();
+			if (v < 0)
+			{
+				VkFormatProperties props{};
+				vkGetPhysicalDeviceFormatProperties(vk::get_current_renderer()->gpu(), format, &props);
+				const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+				v = (props.optimalTilingFeatures & need) == need ? 1 : 0;
+				s_ok[i].store(v);
+				rsx_log.notice("vanillad1: DSHRINK: depth format %d blit %s", static_cast<int>(format), v ? "supported" : "not supported (stock path)");
+			}
+
+			return v == 1;
+		}
+
+		static void log()
+		{
+			const u64 now = get_system_time() / 1000;
+			u64 last = g_last_log.load();
+			if (now - last < 10'000 || !g_last_log.compare_exchange_strong(last, now))
+			{
+				return;
+			}
+
+			rsx_log.notice("vanillad1: DSHRINK 10s: SP1=%u depth->colour NEAREST shrinks %u, shrunk first %u, no depth blit on this card %u; "
+				"check: compared %u, equal %u, different %u (differing bytes in the last %u)",
+				vd1::live(vd1::lf::SP1), g_eligible.exchange(0), g_shrunk.exchange(0), g_noblit.exchange(0), g_checks.exchange(0),
+				g_equal.exchange(0), g_diff.exchange(0), g_diff_bytes.load());
+		}
+
+		// The NEAREST blit of src_rect into a same-format scratch image at the destination's size, then the stock per-texel
+		// conversion (copy_image_typeless) into out at out_rect. false = nothing recorded (the scratch image is src itself)
+		static bool shrink_first(const vk::command_buffer& cmd, vk::image* src, vk::image* out, const coord3i& src_rect, const coord3i& out_rect,
+			const rsx::image_copy_subresource_layers& mip_layers, u8 dst_mip, u8 dst_layer)
+		{
+			const s32 dw = out_rect.width, dh = out_rect.height;
+			vk::image* small = vk::get_typeless_helper(src->format(), src->format_class(), dw, dh);
+
+			if (small == src || small == out)
+			{
+				return false;
+			}
+
+			src->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			small->change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+			VkImageBlit rgn{};
+			rgn.srcSubresource = { src->aspect(), mip_layers.src_mip_level, mip_layers.src_layer, 1 };
+			rgn.dstSubresource = { small->aspect(), 0, 0, 1 };
+			rgn.srcOffsets[0] = { src_rect.x, src_rect.y, 0 };
+			rgn.srcOffsets[1] = { src_rect.x + src_rect.width, src_rect.y + src_rect.height, 1 };
+			rgn.dstOffsets[0] = { 0, 0, 0 };
+			rgn.dstOffsets[1] = { dw, dh, 1 };
+			vkCmdBlitImage(cmd, src->value, src->current_layout, small->value, small->current_layout, 1, &rgn, VK_FILTER_NEAREST);
+
+			src->pop_layout(cmd);
+
+			rsx::image_copy_subresource_layers layers{};
+			layers.dst_mip_level = dst_mip;
+			layers.dst_layer = dst_layer;
+			copy_image_typeless(cmd, small, out, { 0, 0, 0, dw, dh, 1 }, out_rect, layers);
+			return true;
+		}
+
+		// Check mode: compare a finished check, then (one call in 30, none pending) run the shrink-first path into the check
+		// image and queue both readbacks. Under check().mtx.
+		static void run_check(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect,
+			const rsx::image_copy_subresource_layers& mip_layers)
+		{
+			auto& c = check();
+			std::lock_guard lock(c.mtx);
+
+			if (c.done)
+			{
+				if (c.done->status() != VK_EVENT_SET)
+				{
+					return; // the last one is still on the GPU
+				}
+
+				const u8* p = static_cast<const u8*>(c.buf->map(0, u64{c.bytes} * 2));
+				u32 diff = 0;
+				for (u32 i = 0; i < c.bytes; i++)
+				{
+					diff += p[i] != p[c.bytes + i];
+				}
+				c.buf->unmap();
+				g_checks++;
+				(diff ? g_diff : g_equal)++;
+				g_diff_bytes.store(diff);
+				vk::get_resource_manager()->dispose(c.done);
+			}
+
+			if ((c.calls++ % 30) != 0)
+			{
+				return;
+			}
+
+			const u32 dw = static_cast<u32>(dst_rect.width), dh = static_cast<u32>(dst_rect.height);
+			const u32 texel = vk::get_format_texel_width(dst->format());
+			const u32 bytes = dw * dh * texel;
+			const auto& dev = *vk::get_current_renderer();
+
+			if (!c.img || c.img->width() < dw || c.img->height() < dh || c.img->format() != dst->format() || c.img->format_class() != dst->format_class())
+			{
+				if (c.img) vk::get_resource_manager()->dispose(c.img);
+				c.img.reset(new vk::image(dev, dev.get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+					VK_IMAGE_TYPE_2D, dst->format(), utils::align(dw, 256u), utils::align(dh, 256u), 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+					VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_SCRATCH,
+					dst->format_class()));
+				c.img->change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			}
+
+			if (!c.buf || c.buf->size() < u64{bytes} * 2)
+			{
+				if (c.buf) vk::get_resource_manager()->dispose(c.buf);
+				c.buf = std::make_unique<vk::buffer>(dev, u64{bytes} * 2, dev.get_memory_mapping().host_visible_coherent,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_UNDEFINED);
+			}
+
+			if (!shrink_first(cmd, src, c.img.get(), src_rect, { 0, 0, 0, dst_rect.width, dst_rect.height, 1 }, mip_layers, u8{0}, u8{0}))
+			{
+				return;
+			}
+
+			VkBufferImageCopy r{};
+			r.imageExtent = { dw, dh, 1 };
+
+			dst->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			r.bufferOffset = 0;
+			r.imageOffset = { dst_rect.x, dst_rect.y, 0 };
+			r.imageSubresource = { dst->aspect(), mip_layers.dst_mip_level, mip_layers.dst_layer, 1 };
+			vkCmdCopyImageToBuffer(cmd, dst->value, dst->current_layout, c.buf->value, 1, &r);
+			dst->pop_layout(cmd);
+
+			c.img->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			r.bufferOffset = bytes;
+			r.imageOffset = { 0, 0, 0 };
+			r.imageSubresource = { c.img->aspect(), 0, 0, 1 };
+			vkCmdCopyImageToBuffer(cmd, c.img->value, c.img->current_layout, c.buf->value, 1, &r);
+			c.img->pop_layout(cmd);
+
+			VkBufferMemoryBarrier2KHR barrier =
+			{
+				.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR,
+				.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+				.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+				.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT_KHR,
+				.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT_KHR,
+				.buffer = c.buf->value,
+				.offset = 0,
+				.size = u64{bytes} * 2
+			};
+
+			c.done = std::make_unique<vk::event>(dev, sync_domain::host);
+			c.done->signal(cmd,
+			{
+				.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+				.bufferMemoryBarrierCount = 1,
+				.pBufferMemoryBarriers = &barrier
+			});
+			c.bytes = bytes;
+		}
+	}
+
 	void copy_scaled_image(const vk::command_buffer& cmd,
 		vk::image* src, vk::image* dst,
 		const coord3i& src_rect, const coord3i& dst_rect,
@@ -733,6 +937,38 @@ namespace vk
 		// Most depth/stencil formats cannot be scaled using hw blit
 		if (src->format() != dst->format())
 		{
+			// vanillad1: X527.14 DSHRINK (live SP1, vd1_dshrink above): a NEAREST shrink of depth/stencil into colour
+			if (const u32 vd1_ds = vd1::live(vd1::lf::SP1); vd1_ds && filter == VK_FILTER_NEAREST &&
+				(src->aspect() & VK_IMAGE_ASPECT_DEPTH_BIT) && dst->aspect() == VK_IMAGE_ASPECT_COLOR_BIT &&
+				src_rect.x >= 0 && src_rect.y >= 0 && dst_rect.x >= 0 && dst_rect.y >= 0 &&
+				dst_rect.width > 0 && dst_rect.height > 0 && dst_rect.width <= src_rect.width && dst_rect.height <= src_rect.height &&
+				(dst_rect.width < src_rect.width || dst_rect.height < src_rect.height) &&
+				static_cast<u32>(dst_rect.x + dst_rect.width) <= dst->width() && static_cast<u32>(dst_rect.y + dst_rect.height) <= dst->height())
+			{
+				vd1_dshrink::g_eligible++;
+				vd1_dshrink::log();
+
+				if (!vd1_dshrink::blit_supported(src->format()))
+				{
+					vd1_dshrink::g_noblit++;
+				}
+				else if (vd1_ds == 1 &&
+					vd1_dshrink::shrink_first(cmd, src, dst, src_rect, dst_rect, mip_layers, mip_layers.dst_mip_level, mip_layers.dst_layer))
+				{
+					vd1_dshrink::g_shrunk++;
+					return;
+				}
+				else if (vd1_ds == 2)
+				{
+					// Stock first (into dst), then the check path into its own image
+					auto typeless = vk::get_typeless_helper(dst->format(), dst->format_class(), src_rect.abs_width(), src_rect.abs_height());
+					copy_image_typeless(cmd, src, typeless, src_rect, src_rect, mip_layers.without_dst());
+					copy_scaled_image(cmd, typeless, dst, src_rect, dst_rect, mip_layers.without_src(), true, filter);
+					vd1_dshrink::run_check(cmd, src, dst, src_rect, dst_rect, mip_layers);
+					return;
+				}
+			}
+
 			// Can happen because of depth float mismatch. Format width should be equal RSX-side
 			auto typeless = vk::get_typeless_helper(dst->format(), dst->format_class(), src_rect.abs_width(), src_rect.abs_height());
 			copy_image_typeless(cmd, src, typeless, src_rect, src_rect, mip_layers.without_dst());
