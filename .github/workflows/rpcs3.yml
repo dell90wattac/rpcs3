@@ -34,6 +34,11 @@ on:
         description: 'vanillad1 (X527.17 D1): the release holding pgo_sse2.7z / pgo_avx2.7z (rpcs3.pgd + rpcs3!*.pgc) for pgo=use'
         required: false
         default: 'vd1-pgo'
+      clang:
+        description: 'vanillad1 (X527.17 D3): also the clang build (MSYS2 clang64, CMake, LTO), artefact "RPCS3 for Windows (X64, clang)"; with avx2 also "(X64 v3, clang)"'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -390,6 +395,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      clang_matrix: ${{ steps.plan.outputs.clang_matrix }}
     steps:
       - name: Turn the dispatch inputs into the Windows build matrix
         id: plan
@@ -397,6 +403,16 @@ jobs:
           VD1_AVX2: ${{ github.event_name == 'workflow_dispatch' && inputs.avx2 || false }}
           VD1_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.pgo || 'off' }}
         run: |
+          # The clang job (Windows_Build_Clang): upstream's two entries on RPCS3/rpcs3; on the fork it runs only with
+          # clang=true, X64 only (cflags empty = upstream's x86-64 baseline), plus x86-64-v3 (AVX2, FMA, BMI2) with avx2=true.
+          c='{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64","cflags":""}'
+          if [ "${{ github.repository }}" = "RPCS3/rpcs3" ]; then
+            c="$c"',{"msys2":"clangarm64","compiler":"clang","arch":"aarch64","os":"windows-11-arm","name":"ARM64","cflags":""}'
+          elif [ "$VD1_AVX2" = "true" ]; then
+            c="$c"',{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64 v3","cflags":"-march=x86-64-v3"}'
+          fi
+          echo "clang_matrix={\"include\":[$c]}" >> "$GITHUB_OUTPUT"
+
           # pgo: "" (none), instrument or use; prof: the profile asset's name (pgo_<prof>.7z)
           m='{"id":"sse2","label":"","suffix":"","extra":"","pgo":"","prof":""}'
           if [ "$VD1_AVX2" = "true" ]; then
@@ -686,26 +702,17 @@ jobs:
 
   Windows_Build_Clang:
     # Only run push event on master branch of main repo, but run all PRs
-    needs: Clean_Code_Caches
-    # vanillad1: on the fork only the Windows MSVC build runs (GitHub disabled the fork's Actions over the full matrix's usage)
-    if: github.repository == 'RPCS3/rpcs3' && (github.event_name != 'push' || github.ref_name == 'master')
+    needs: [Clean_Code_Caches, Windows_Plan]
+    # vanillad1: on the fork only the Windows MSVC build runs (GitHub disabled the fork's Actions over the full matrix's usage);
+    # X527.17 D3: a dispatch with clang=true adds this job (X64 only; see Windows_Plan)
+    if: (github.repository == 'RPCS3/rpcs3' && (github.event_name != 'push' || github.ref_name == 'master')) || (github.event_name == 'workflow_dispatch' && inputs.clang)
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - msys2: clang64
-            compiler: clang
-            arch: x86_64
-            os: windows-2025
-            name: X64
-          - msys2: clangarm64
-            compiler: clang
-            arch: aarch64
-            os: windows-11-arm
-            name: ARM64
+      matrix: ${{ fromJSON(needs.Windows_Plan.outputs.clang_matrix) }}
     env:
       CCACHE_DIR: 'C:\ccache'
       RELEASE_MESSAGE: ../GitHubReleaseMessage.txt
+      CFLAGS: ${{ matrix.cflags }}
     name: RPCS3 Windows Clang ${{ matrix.arch }}
     runs-on: ${{ matrix.os }}
     steps:
