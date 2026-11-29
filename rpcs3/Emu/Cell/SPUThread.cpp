@@ -4023,7 +4023,222 @@ namespace vd1_jq
 		t_p.epoch[i] = t_p.spurs_mfc;
 	}
 
-	// GETLLAR (DLYSPU or SPUPARK on): remember the line of a count read (a job take decrements the same line); SPUPARK
+	// SP10 / SP11 / SP12 (X527.16b): the kernel mutex's back-off. The kernel takes its one mutex (LS 0x40bc) after every job:
+	// a CAS64 (helper 0x4f40: GETLLAR at 0x4f8c, on a failed compare an unchanged PUTLLC at 0x4fc4, else the PUTLLC of the new
+	// value at 0x4ff4) first for a recursive take (owner == self), then owner 0 -> self in a loop with delay(2400) between
+	// tries (2400 dead decrementer reads: 2400 pauses under DRDEC=2, ~25-85 us here, ~4.5 us on a PS3). The unlock writes
+	// owner = 0 with the store-doubleword helper (PUTLLC at 0x5084). The mutex's EA is the word at LS 0x3c0c (owner
+	// doubleword, count at +8). The guest loop's counter is a register (not stored at an MFC command) and the loop has no
+	// call out, so its length cannot be cut from here; instead DRDEC=1 makes it ~1 us of host time (a dead read = 0, live
+	// already) and the back-off is done on the host at the retry's GETLLAR:
+	//   SP10=n: at a retry (the third or later try of one take, after the guest delay) wait until the owner doubleword reads 0
+	//   or n us (capped at 5000) or a pause / stop / suspend flag or a mailbox / signal, then the GETLLAR runs. A try while
+	//   the owner is not 0 always fails (the compare is owner == 0), so only doomed tries are skipped: the SPU only runs
+	//   later (exact) and the wait is bounded. A parked waiter issues no GETLLAR / unchanged PUTLLC on the line, so it no
+	//   longer bumps the line's reservation time under the holder's own atomics (the unlock). Meant with DRDEC=1: under
+	//   DRDEC=2 the guest's 2400 pauses run before the hook sees the retry.
+	//   SP11=1: the counters and the 10-s line without any wait (the stock back-off measured; implied by SP10).
+	//   SP12 (bits): 1 = wait the full n us without watching the owner (a fixed host back-off, e.g. n = 5 for the PS3's length);
+	//   2 = after the first 20 us yield the host thread between checks (default: a pause spin).
+	//   10-s line "vanillad1: jqmutex 10s": takes (contended), tries per take, guest back-offs and their time, host waits
+	//   and their time by how they ended, the hold time.
+	constexpr u32 ls_cas_getllar = 0x4f8c;     // the CAS64 helper's GETLLAR
+	constexpr u32 ls_cas_putllc_miss = 0x4fc4; // its unchanged PUTLLC after a failed compare
+	constexpr u32 ls_cas_putllc_set = 0x4ff4;  // its PUTLLC of the new value
+	constexpr u32 ls_st64_putllc = 0x5084;     // the store-doubleword helper's PUTLLC (the unlock's owner = 0)
+	constexpr u32 ls_mutex_ea = 0x3c0c;        // LS word: the mutex's EA
+
+	struct mutex_state
+	{
+		u32 fails;       // failed compares in this take so far
+		bool contended;  // this take ran the back-off at least once
+		u64 t_fail;      // when the last failed compare's PUTLLC ran (0 = none pending)
+		u64 t_take;      // when this SPU took the mutex (0 = not held)
+		// takes, contended takes, tries, guest back-offs, guest us, host waits, host us, woke free, at the bound, by state, held us, releases
+		u64 c[12], n;
+	};
+
+	static thread_local mutex_state t_m{};
+	static atomic_t<u64> s_mutex[12]{};
+	static atomic_t<u64> s_mutex_last_us{0};
+
+	static void flush_mutex()
+	{
+		if (++t_m.n % 64)
+		{
+			return;
+		}
+
+		for (usz i = 0; i < 12; i++)
+		{
+			if (t_m.c[i]) s_mutex[i] += std::exchange(t_m.c[i], 0);
+		}
+
+		const u64 now = get_system_time();
+		const u64 last = s_mutex_last_us.load();
+
+		if (!last)
+		{
+			s_mutex_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_mutex_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		u64 r[12];
+
+		for (usz i = 0; i < 12; i++)
+		{
+			r[i] = s_mutex[i].exchange(0);
+		}
+
+		const double secs = (now - last) / 1e6;
+
+		spu_log.warning("vanillad1: jqmutex 10s: SP10=%u us SP11=%u SP12=%u DRDEC=%u: takes %llu (%.0f a second), contended %llu, tries %.2f per take; guest back-offs %llu, %.1f ms (%.1f us each); host waits %llu, %.1f ms (%.1f us each): free %llu, at the bound %llu, by state %llu; held %.1f ms (%.2f us a take, %llu releases) (%.1f s)",
+			vd1::live(vd1::lf::SP10), vd1::live(vd1::lf::SP11), vd1::live(vd1::lf::SP12), vd1::live(vd1::lf::DRDEC), r[0], r[0] / secs, r[1], r[0] ? 1. * r[2] / r[0] : 0.,
+			r[3], r[4] / 1000., r[3] ? 1. * r[4] / r[3] : 0., r[5], r[6] / 1000., r[5] ? 1. * r[6] / r[5] : 0., r[7], r[8], r[9], r[10] / 1000., r[11] ? 1. * r[10] / r[11] : 0., r[11], secs);
+	}
+
+	// The mutex's line and the owner doubleword's offset in it (0 = not a mapped, aligned EA)
+	static u32 mutex_line(const spu_thread& spu, u32& off)
+	{
+		const u32 ea = spu._ref<u32>(ls_mutex_ea);
+		off = ea & 0x78;
+		return ea % 8 == 0 && ea >= 0x10000 && vm::check_addr(ea & -128) ? ea & -128 : 0;
+	}
+
+	static void mutex_wait(spu_thread& spu, u32 line, u32 off)
+	{
+		const u64 bound = std::min<u32>(vd1::live(vd1::lf::SP10), 5000);
+		const u32 mode = vd1::live(vd1::lf::SP12);
+		const volatile u64* owner = static_cast<const volatile u64*>(vm::base(line + off));
+
+		const bs_t<cpu_flag> s_break = cpu_flag::stop + cpu_flag::exit + cpu_flag::pause + cpu_flag::suspend + cpu_flag::again + cpu_flag::memory +
+			cpu_flag::yield + cpu_flag::preempt + cpu_flag::req_exit + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::dbg_step;
+
+		const u64 t0 = get_system_time();
+		u64 now = t0;
+		usz why = 8; // c[] index: 7 free, 8 the bound, 9 state
+
+		spu.state += cpu_flag::wait;
+
+		while (true)
+		{
+			if (!spu.state.none_of(s_break) || spu.ch_in_mbox.get_count() || spu.ch_snr1.get_count() || spu.ch_snr2.get_count())
+			{
+				why = 9;
+				break;
+			}
+
+			if (!(mode & 1) && *owner == 0)
+			{
+				why = 7;
+				break;
+			}
+
+			now = get_system_time();
+
+			if (now - t0 >= bound)
+			{
+				break;
+			}
+
+			if ((mode & 2) && now - t0 >= 20)
+			{
+				std::this_thread::yield();
+			}
+			else
+			{
+				utils::busy_wait(300);
+			}
+		}
+
+		now = get_system_time();
+
+		// Leaves the wait state (and pauses here if asked to); the GETLLAR then runs as if issued now
+		static_cast<void>(spu.test_stopped());
+
+		t_m.c[5]++;
+		t_m.c[6] += now - t0;
+		t_m.c[why]++;
+	}
+
+	// GETLLAR at the CAS helper (kernel resident): a try on the mutex line
+	static void mutex_on_getllar(spu_thread& spu, u32 line)
+	{
+		u32 off = 0;
+
+		if (line != mutex_line(spu, off) || !line)
+		{
+			return;
+		}
+
+		t_m.c[2]++;
+
+		if (t_m.fails >= 2 && t_m.t_fail)
+		{
+			// The recursive try and at least one real try failed: the guest's delay just ran (from that PUTLLC to here)
+			t_m.c[3]++;
+			t_m.c[4] += get_system_time() - t_m.t_fail;
+			t_m.contended = true;
+
+			if (vd1::live(vd1::lf::SP10) && !(spu.interrupts_enabled && spu.ch_events.load().mask) && !spu.mfc_size)
+			{
+				mutex_wait(spu, line, off);
+			}
+		}
+
+		t_m.t_fail = 0;
+		flush_mutex();
+	}
+
+	// PUTLLC (either result) at the CAS or store-doubleword helper on the mutex line
+	static void mutex_on_putllc(spu_thread& spu, u32 line, bool ok)
+	{
+		const u32 pc = spu.pc;
+
+		if ((pc != ls_cas_putllc_miss && pc != ls_cas_putllc_set && pc != ls_st64_putllc) || !kernel_resident(spu))
+		{
+			return;
+		}
+
+		u32 off = 0;
+
+		if (line != mutex_line(spu, off) || !line)
+		{
+			return;
+		}
+
+		if (pc == ls_cas_putllc_miss)
+		{
+			t_m.fails++;
+			t_m.t_fail = get_system_time();
+		}
+		else if (pc == ls_cas_putllc_set && ok)
+		{
+			// Taken (the recursive take too)
+			t_m.c[0]++;
+			t_m.c[1] += t_m.contended;
+			t_m.fails = 0;
+			t_m.contended = false;
+			t_m.t_take = get_system_time();
+		}
+		else if (pc == ls_st64_putllc && ok && t_m.t_take)
+		{
+			// Released (owner = 0)
+			t_m.c[10] += get_system_time() - t_m.t_take;
+			t_m.c[11]++;
+			t_m.t_take = 0;
+		}
+
+		flush_mutex();
+	}
+
+	// GETLLAR (DLYSPU, SPUPARK, SP10 or SP11 on): remember the line of a count read (a job take decrements the same line);
+	// SPUPARK; the mutex's tries
 	static void on_getllar(spu_thread& spu, u32 line)
 	{
 		const u32 pc = spu.pc;
@@ -4037,6 +4252,12 @@ namespace vd1_jq
 
 		if (pc != ls_load_getllar || !kernel_resident(spu))
 		{
+			// The mutex's tries (SP10 / SP11)
+			if (pc == ls_cas_getllar && (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) && kernel_resident(spu))
+			{
+				mutex_on_getllar(spu, line);
+			}
+
 			// A job's atomics or the kernel's others (a pop, the mutex, the bookkeeping, a decrement): not the idle cycle
 			park_clear();
 			return;
@@ -5050,7 +5271,7 @@ bool spu_thread::process_mfc_cmd()
 		const auto& data = vm::_ref<spu_rdata_t>(addr);
 
 		// vanillad1 (X527.16): the JobQueue kernel's count reads (DLYSPU) and its idle cycle's park (SPUPARK)
-		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK)) [[unlikely]]
+		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) [[unlikely]]
 		{
 			vd1_jq::on_getllar(*this, addr);
 		}
@@ -5589,6 +5810,12 @@ bool spu_thread::process_mfc_cmd()
 		else
 		{
 			ch_atomic_stat.set_value(MFC_PUTLLC_FAILURE);
+		}
+
+		// vanillad1 (X527.16b): the JobQueue kernel mutex's tries and releases (SP10, SP11), either result
+		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) [[unlikely]]
+		{
+			vd1_jq::mutex_on_putllc(*this, ch_mfc_cmd.eal & -128, ch_atomic_stat.get_value() == MFC_PUTLLC_SUCCESS);
 		}
 
 		if (dump)
