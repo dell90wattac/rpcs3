@@ -14,6 +14,7 @@
 #include "vd1_texrepl.h" // vanillad1: X515.1 texture replacement
 
 #include <unordered_map>
+#include <array> // vanillad1: X527.15 SP5
 #include <atomic> // vanillad1: X301 counters
 #include <cstdlib> // vanillad1: WCB only range (P5)
 #include <utility>
@@ -2285,6 +2286,7 @@ namespace rsx
 			// Nuke the permanent storage pool
 			m_storage.clear();
 			m_predictor.clear();
+			m_vd1_tsm.fill({}); // vanillad1: X527.15 SP5: the memo's section pointers go with the storage
 		}
 
 		virtual void on_frame_end()
@@ -3343,8 +3345,139 @@ namespace rsx
 			}
 		}
 
+		// vanillad1: X527.15 SP5 (live, the texture lookup memo): fast_texture_search is 2.2-2.5 % of the RSX thread at the plaza
+		// and in the fight (X527). Most calls end at a cached section found by a walk: the block's sections (compressed formats)
+		// or the sections in the range (find_texture_from_range, others). A hit of either walk is remembered by its key while
+		// the cache's update tag stays the same (any section created, invalidated or flushed moves it), and the next call with
+		// that key takes the section again after the checks the walk made on it (not dirty, the same address, format and size,
+		// the same swizzle for the range walk, the protection synced). The ROP-bound (cyclic) check runs first as before; a
+		// lookup that prefers the surface cache is never remembered. SP5=1 on; =2 runs stock and counts a different section.
+		struct vd1_tsm_entry_t
+		{
+			u64 tag = 0; // m_cache_update_tag when stored; 0 = empty
+			u32 address = 0, format = 0, pitch = 0, range_len = 0, bits = 0;
+			u16 width = 0, height = 0, depth = 0;
+			section_storage_type* sec = nullptr;
+		};
+		std::array<vd1_tsm_entry_t, 512> m_vd1_tsm{};
+		section_storage_type* m_vd1_tsm_last = nullptr; // the section the stock search returned directly (local hit), or null
+		struct vd1_tsm_stats_t
+		{
+			u32 calls = 0, eligible = 0, hits = 0, stored = 0, old_tag = 0, failed_check = 0, compared = 0, different = 0;
+			u64 last_ms = 0;
+		} m_vd1_tsm_stats{};
+
 		template <typename SurfaceStoreType, typename... Args>
 		sampled_image_descriptor fast_texture_search(
+			commandbuffer_type& cmd,
+			const image_section_attributes_t& attr,
+			const size3f& scale,
+			const texture_channel_remap_t& remap,
+			const texture_cache_search_options& options,
+			const utils::address_range32& memory_range,
+			rsx::texture_dimension_extended extended_dimension,
+			SurfaceStoreType& m_rtts, Args&&... extras)
+		{
+			const u32 vd1_mode = vd1::live(vd1::lf::SP5);
+			if (!vd1_mode) [[likely]]
+			{
+				return vd1_fts_stock(cmd, attr, scale, remap, options, memory_range, extended_dimension, m_rtts, std::forward<Args>(extras)...);
+			}
+
+			auto& st = m_vd1_tsm_stats;
+			st.calls++;
+			if (!(st.calls & 255))
+			{
+				const u64 now = get_system_time() / 1000;
+				if (!st.last_ms)
+				{
+					st.last_ms = now;
+				}
+				else if (now - st.last_ms >= 10'000)
+				{
+					rsx_log.notice("vanillad1: tsmemo 10s: SP5=%u lookups %u, could be remembered %u, taken from the memo %u, stored %u, "
+						"cache changed since %u, failed the checks %u; =2 compared %u, different %u",
+						vd1_mode, st.calls, st.eligible, st.hits, st.stored, st.old_tag, st.failed_check, st.compared, st.different);
+					st = {};
+					st.last_ms = now;
+				}
+			}
+
+			// Only the two direct section hits are remembered: a compressed format's block walk, or the range walk with no
+			// surface preference. The cyclic (ROP-bound) check comes first in stock for non-compressed formats: kept live
+			const bool vd1_compressed = options.is_compressed_format;
+			const bool vd1_eligible = vd1_compressed || (!options.prefer_surface_cache && !m_rtts.address_is_bound(attr.address));
+			if (!vd1_eligible)
+			{
+				return vd1_fts_stock(cmd, attr, scale, remap, options, memory_range, extended_dimension, m_rtts, std::forward<Args>(extras)...);
+			}
+			st.eligible++;
+
+			const u32 vd1_bits = (vd1_compressed ? 1u : 0u) | (attr.swizzled ? 2u : 0u) | ((options.lookup_mask & 0xffu) << 8) |
+				(static_cast<u32>(extended_dimension) << 16);
+			const u32 vd1_len = memory_range.length();
+			auto& e = m_vd1_tsm[((attr.address >> 4) ^ (attr.address >> 13) ^ attr.gcm_format ^ (u32{attr.width} << 3)) & 511u];
+			const u64 vd1_tag = m_cache_update_tag.load();
+			const bool vd1_key_same = e.tag && e.address == attr.address && e.format == attr.gcm_format && e.pitch == attr.pitch &&
+				e.range_len == vd1_len && e.bits == vd1_bits && e.width == attr.width && e.height == attr.height && e.depth == attr.depth;
+
+			section_storage_type* vd1_sec = nullptr;
+			if (vd1_key_same)
+			{
+				if (e.tag != vd1_tag)
+				{
+					st.old_tag++;
+				}
+				else if (!e.sec->is_dirty() && e.sec->matches(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth, 0) &&
+					(vd1_compressed || e.sec->is_swizzled() == attr.swizzled) && e.sec->sync_protection())
+				{
+					vd1_sec = e.sec;
+				}
+				else
+				{
+					st.failed_check++;
+				}
+			}
+
+			if (vd1_sec && vd1_mode == 1)
+			{
+				st.hits++;
+				return
+				{
+					vd1_sec->get_view(remap),
+					vd1_sec->get_context(),
+					vd1_sec->get_format_class(),
+					scale,
+					vd1_sec->get_image_type(),
+					vd1_sec->get_section_base()
+				};
+			}
+
+			m_vd1_tsm_last = nullptr;
+			auto vd1_result = vd1_fts_stock(cmd, attr, scale, remap, options, memory_range, extended_dimension, m_rtts, std::forward<Args>(extras)...);
+
+			if (vd1_sec)
+			{
+				st.compared++;
+				if (m_vd1_tsm_last != vd1_sec) st.different++;
+			}
+
+			if (m_vd1_tsm_last && m_cache_update_tag.load() == vd1_tag)
+			{
+				e = { vd1_tag, attr.address, attr.gcm_format, attr.pitch, vd1_len, vd1_bits, attr.width, attr.height, attr.depth, m_vd1_tsm_last };
+				st.stored++;
+			}
+			else if (vd1_key_same)
+			{
+				e.tag = 0;
+			}
+
+			m_vd1_tsm_last = nullptr;
+			return vd1_result;
+		}
+
+		template <typename SurfaceStoreType, typename... Args>
+		sampled_image_descriptor vd1_fts_stock(
 			commandbuffer_type& cmd,
 			const image_section_attributes_t& attr,
 			const size3f& scale,
@@ -3359,6 +3492,7 @@ namespace rsx
 				// Most mesh textures are stored as compressed to make the most of the limited memory
 				if (auto cached_texture = find_texture_from_dimensions(attr.address, attr.gcm_format, attr.width, attr.height, attr.depth))
 				{
+					m_vd1_tsm_last = cached_texture; // vanillad1: X527.15 SP5
 					return
 					{
 						cached_texture->get_view(remap),
@@ -3472,6 +3606,7 @@ namespace rsx
 						break;
 					}
 
+					m_vd1_tsm_last = cached_texture; // vanillad1: X527.15 SP5
 					return
 					{
 						cached_texture->get_view(remap),
