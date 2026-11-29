@@ -24,4 +24,44 @@
       <ForcedIncludeFiles>$(MSBuildThisFileDirectory)vd1_isa_avx2.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
     </ClCompile>
   </ItemDefinitionGroup>
+  <!-- vanillad1 (X527.17 D1): profile-guided optimisation of rpcs3.exe, msbuild /p:VD1_PGO=instrument or /p:VD1_PGO=use.
+       The compile is the same /GL compile as always (so ccache still answers); only the rpcs3 exe's LTCG link changes, and
+       every /GL object it links (emucore, the renderers, asmjit, zlib, zstd, ...) takes part. Not reached: the cmake-built
+       3rdparty libs, the prebuilt LLVM libs, Qt.
+       instrument: /GENPROFILE, writes bin\rpcs3.pgd; pgort140.dll (the runtime the instrumented exe needs beside it),
+         pgosweep.exe and pgomgr.exe are copied into bin, and bin\pgo_build.txt records the toolset.
+       use: bin\rpcs3.pgd (+ any bin\rpcs3!*.pgc, merged here with pgomgr first and moved to build\pgo_merged) feeds /USEPROFILE.
+       Unset (the default) = nothing here changes. -->
+  <PropertyGroup Condition="'$(VD1_PGO)'!='' and '$(MSBuildProjectName)'=='rpcs3'">
+    <VD1PgoTools>$(VCToolsInstallDir)bin\Hostx64\x64\</VD1PgoTools>
+    <VD1Pgd>$(OutDir)rpcs3.pgd</VD1Pgd>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(VD1_PGO)'=='instrument' and '$(MSBuildProjectName)'=='rpcs3'">
+    <Link>
+      <ProfileGuidedDatabase>$(VD1Pgd)</ProfileGuidedDatabase>
+      <AdditionalOptions>/GENPROFILE:PGD="$(VD1Pgd)" %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(VD1_PGO)'=='use' and '$(MSBuildProjectName)'=='rpcs3'">
+    <Link>
+      <ProfileGuidedDatabase>$(VD1Pgd)</ProfileGuidedDatabase>
+      <AdditionalOptions>/USEPROFILE:PGD="$(VD1Pgd)" %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="VD1PgoMerge" BeforeTargets="Link" Condition="'$(VD1_PGO)'=='use' and '$(MSBuildProjectName)'=='rpcs3'">
+    <Error Condition="!Exists('$(VD1Pgd)')" Text="vanillad1: VD1_PGO=use but $(VD1Pgd) is missing (the workflow fetches it from the PGO release asset)" />
+    <ItemGroup>
+      <VD1Pgc Include="$(OutDir)rpcs3!*.pgc" />
+    </ItemGroup>
+    <Exec Condition="'@(VD1Pgc)'!=''" Command="&quot;$(VD1PgoTools)pgomgr.exe&quot; /merge &quot;$(VD1Pgd)&quot;" />
+    <MakeDir Directories="$(SolutionDir)build\pgo_merged" />
+    <Move Condition="'@(VD1Pgc)'!=''" SourceFiles="@(VD1Pgc)" DestinationFolder="$(SolutionDir)build\pgo_merged" />
+    <Exec Command="&quot;$(VD1PgoTools)pgomgr.exe&quot; /summary &quot;$(VD1Pgd)&quot; &gt; &quot;$(SolutionDir)build\pgo_summary.txt&quot; 2&gt;&amp;1" ContinueOnError="true" />
+    <WriteLinesToFile File="$(SolutionDir)build\pgo_toolset_now.txt" Lines="toolset=$(VCToolsVersion)" Overwrite="true" />
+  </Target>
+  <Target Name="VD1PgoRuntime" AfterTargets="Build" Condition="'$(VD1_PGO)'=='instrument' and '$(MSBuildProjectName)'=='rpcs3'">
+    <Copy SourceFiles="$(VD1PgoTools)pgort140.dll" DestinationFolder="$(OutDir)" />
+    <Copy SourceFiles="$(VD1PgoTools)pgosweep.exe;$(VD1PgoTools)pgomgr.exe" DestinationFolder="$(OutDir)" ContinueOnError="true" />
+    <WriteLinesToFile File="$(OutDir)pgo_build.txt" Lines="toolset=$(VCToolsVersion)" Overwrite="true" />
+  </Target>
 </Project>

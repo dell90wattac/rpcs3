@@ -21,6 +21,19 @@ on:
         type: boolean
         required: false
         default: false
+      pgo:
+        description: 'vanillad1 (X527.17 D1): off; instrument = also the PGO-instrumented exe (training build); use = also the exe optimised with the profile in release pgo_tag'
+        type: choice
+        options:
+          - 'off'
+          - instrument
+          - use
+        required: false
+        default: 'off'
+      pgo_tag:
+        description: 'vanillad1 (X527.17 D1): the release holding pgo_sse2.7z / pgo_avx2.7z (rpcs3.pgd + rpcs3!*.pgc) for pgo=use'
+        required: false
+        default: 'vd1-pgo'
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -382,10 +395,23 @@ jobs:
         id: plan
         env:
           VD1_AVX2: ${{ github.event_name == 'workflow_dispatch' && inputs.avx2 || false }}
+          VD1_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.pgo || 'off' }}
         run: |
-          m='{"id":"sse2","label":"","suffix":"","extra":""}'
+          # pgo: "" (none), instrument or use; prof: the profile asset's name (pgo_<prof>.7z)
+          m='{"id":"sse2","label":"","suffix":"","extra":"","pgo":"","prof":""}'
           if [ "$VD1_AVX2" = "true" ]; then
-            m="$m"',{"id":"avx2","label":", AVX2","suffix":"_avx2","extra":"/p:VD1_ARCH=AVX2"}'
+            m="$m"',{"id":"avx2","label":", AVX2","suffix":"_avx2","extra":"/p:VD1_ARCH=AVX2","pgo":"","prof":""}'
+          fi
+          if [ "$VD1_PGO" = "instrument" ]; then
+            m="$m"',{"id":"sse2-pgoi","label":", PGO instrumented","suffix":"_pgoi","extra":"/p:VD1_PGO=instrument -fl -flp:Verbosity=normal","pgo":"instrument","prof":"sse2"}'
+            if [ "$VD1_AVX2" = "true" ]; then
+              m="$m"',{"id":"avx2-pgoi","label":", AVX2, PGO instrumented","suffix":"_avx2_pgoi","extra":"/p:VD1_ARCH=AVX2 /p:VD1_PGO=instrument -fl -flp:Verbosity=normal","pgo":"instrument","prof":"avx2"}'
+            fi
+          elif [ "$VD1_PGO" = "use" ]; then
+            m="$m"',{"id":"sse2-pgo","label":", PGO","suffix":"_pgo","extra":"/p:VD1_PGO=use -fl -flp:Verbosity=normal","pgo":"use","prof":"sse2"}'
+            if [ "$VD1_AVX2" = "true" ]; then
+              m="$m"',{"id":"avx2-pgo","label":", AVX2, PGO","suffix":"_avx2_pgo","extra":"/p:VD1_ARCH=AVX2 /p:VD1_PGO=use -fl -flp:Verbosity=normal","pgo":"use","prof":"avx2"}'
+            fi
           fi
           echo "matrix={\"include\":[$m]}" >> "$GITHUB_OUTPUT"
           echo "Windows builds: [$m]" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -477,9 +503,56 @@ jobs:
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@main
 
+      # vanillad1 (X527.17 D1): pgo=use takes the training profile from the release asset pgo_<prof>.7z (or .zip) of
+      # inputs.pgo_tag; it must hold rpcs3.pgd (from the instrumented artefact) and the rpcs3!*.pgc files of the training
+      # runs (or a pgd already merged). Missing asset = this entry fails (never a silent build without the profile).
+      - name: Fetch the PGO profile (vanillad1)
+        if: matrix.pgo == 'use'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VD1_TAG: ${{ inputs.pgo_tag }}
+          VD1_PROF: ${{ matrix.prof }}
+        run: |
+          set -e
+          mkdir -p pgo_in/x bin
+          gh release download "$VD1_TAG" -R "${{ github.repository }}" -p "pgo_${VD1_PROF}.*" -D pgo_in
+          ls -l pgo_in
+          7z x -y pgo_in/pgo_${VD1_PROF}.* -opgo_in/x > /dev/null
+          pgd=$(find pgo_in/x -iname 'rpcs3.pgd' | head -1)
+          [ -n "$pgd" ] || { echo "::error::no rpcs3.pgd in pgo_${VD1_PROF} of release $VD1_TAG"; exit 1; }
+          d=$(dirname "$pgd")
+          cp "$pgd" bin/rpcs3.pgd
+          find "$d" -maxdepth 1 -iname 'rpcs3!*.pgc' -exec cp {} bin/ \;
+          {
+            echo "PGO profile: release $VD1_TAG, pgo_${VD1_PROF}: $(ls bin/*.pgc 2>/dev/null | wc -l) pgc file(s), pgd $(stat -c %s bin/rpcs3.pgd) bytes"
+            [ -f "$d/pgo_build.txt" ] && { echo "trained on:"; sed 's/^/    /' "$d/pgo_build.txt"; }
+            echo "this build: commit $(git rev-parse HEAD)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Compile RPCS3
         shell: pwsh
         run: msbuild rpcs3.sln /p:Configuration=Release /v:minimal /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:CLToolPath=${{ env.CCACHE_BIN_DIR }} /p:UseMultiToolTask=true /p:CustomAfterMicrosoftCommonTargets="${{ github.workspace }}\buildfiles\msvc\ci_only.targets" ${{ matrix.extra }}
+
+      # vanillad1 (X527.17 D1): the linker's PGO lines into the run summary; the instrumented package records its commit;
+      # the optimised package leaves the (large) profile out.
+      - name: PGO report (vanillad1)
+        if: always() && matrix.pgo != ''
+        run: |
+          {
+            echo "### PGO ${{ matrix.pgo }} (${{ matrix.id }})"
+            echo '```'
+            [ -f build/pgo_toolset_now.txt ] && cat build/pgo_toolset_now.txt
+            [ -f msbuild.log ] && grep -aiE 'pgc|pgd|profiled functions|profile data|stale|C496[0-9]|LNK1266|LNK1268|LNK4' msbuild.log | sed 's/^[[:space:]]*//' | sort | uniq | head -60
+            [ -f build/pgo_summary.txt ] && head -30 build/pgo_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ matrix.pgo }}" = "instrument" ] && [ -f bin/pgo_build.txt ]; then
+            { echo "commit=$(git rev-parse HEAD)"; echo "variant=${{ matrix.prof }}"; } >> bin/pgo_build.txt
+            ls -l bin/rpcs3.pgd bin/pgort140.dll bin/pgo_build.txt || true
+          fi
+          if [ "${{ matrix.pgo }}" = "use" ]; then
+            rm -f bin/rpcs3.pgd bin/*.pgc
+          fi
 
       - name: Pack up build artifacts
         run: |
