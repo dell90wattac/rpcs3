@@ -16,6 +16,11 @@ on:
         description: 'vanillad1: the commit the last build was made from (the precheck compiles what changed since); empty = no precheck'
         required: false
         default: ''
+      avx2:
+        description: 'vanillad1 (X527.17 D2): also build the AVX2 exe, artefact "RPCS3 for Windows (MSVC, AVX2)" (the play exe stays SSE2)'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -364,11 +369,35 @@ jobs:
           }
           exit $fail
 
+  # vanillad1 (X527.17): the dispatch inputs as the Windows build's matrix. The first entry is always today's build exactly
+  # (artefact "RPCS3 for Windows (MSVC)", no extra msbuild arguments); each option adds a parallel entry with its own
+  # artefact. Fields: id, label (job and artefact name suffix), suffix (7z name suffix), extra (msbuild arguments).
+  Windows_Plan:
+    name: RPCS3 Windows plan
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Turn the dispatch inputs into the Windows build matrix
+        id: plan
+        env:
+          VD1_AVX2: ${{ github.event_name == 'workflow_dispatch' && inputs.avx2 || false }}
+        run: |
+          m='{"id":"sse2","label":"","suffix":"","extra":""}'
+          if [ "$VD1_AVX2" = "true" ]; then
+            m="$m"',{"id":"avx2","label":", AVX2","suffix":"_avx2","extra":"/p:VD1_ARCH=AVX2"}'
+          fi
+          echo "matrix={\"include\":[$m]}" >> "$GITHUB_OUTPUT"
+          echo "Windows builds: [$m]" | tee -a "$GITHUB_STEP_SUMMARY"
+
   Windows_Build:
     # Only run push event on master branch of main repo, but run all PRs
-    needs: Clean_Code_Caches
+    needs: [Clean_Code_Caches, Windows_Plan]
     if: github.event_name != 'push' || startsWith(github.ref_name, 'p18-') || startsWith(github.ref_name, 'p19-') || (github.repository == 'RPCS3/rpcs3' && github.ref_name == 'master')
-    name: RPCS3 Windows
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.Windows_Plan.outputs.matrix) }}
+    name: RPCS3 Windows${{ matrix.label }}
     runs-on: windows-2025-vs2026
     env:
       COMPILER: msvc
@@ -431,7 +460,7 @@ jobs:
       - name: Download and unpack dependencies
         run: |
           .ci/setup-windows.sh
-          .ci/setup-windows-ci-vars.sh win64 msvc
+          .ci/setup-windows-ci-vars.sh win64 msvc${{ matrix.suffix }}
 
       - name: Export Variables
         run: |
@@ -450,7 +479,7 @@ jobs:
 
       - name: Compile RPCS3
         shell: pwsh
-        run: msbuild rpcs3.sln /p:Configuration=Release /v:minimal /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:CLToolPath=${{ env.CCACHE_BIN_DIR }} /p:UseMultiToolTask=true /p:CustomAfterMicrosoftCommonTargets="${{ github.workspace }}\buildfiles\msvc\ci_only.targets"
+        run: msbuild rpcs3.sln /p:Configuration=Release /v:minimal /p:Platform=x64 /p:PreferredToolArchitecture=x64 /p:CLToolPath=${{ env.CCACHE_BIN_DIR }} /p:UseMultiToolTask=true /p:CustomAfterMicrosoftCommonTargets="${{ github.workspace }}\buildfiles\msvc\ci_only.targets" ${{ matrix.extra }}
 
       - name: Pack up build artifacts
         run: |
@@ -460,7 +489,7 @@ jobs:
       - name: Upload artifacts (7z)
         uses: actions/upload-artifact@main
         with:
-          name: RPCS3 for Windows (MSVC)
+          name: RPCS3 for Windows (MSVC${{ matrix.label }})
           path: ${{ env.BUILD_ARTIFACTSTAGINGDIRECTORY }}
           compression-level: 0
           if-no-files-found: error

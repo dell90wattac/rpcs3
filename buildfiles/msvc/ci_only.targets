@@ -9,4 +9,19 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
     </Link>
   </ItemDefinitionGroup>
+  <!-- vanillad1 (X527.17 D2): msbuild /p:VD1_ARCH=AVX2 builds the AVX2 exe (a second artefact; the play exe stays SSE2).
+       /arch:AVX2 on every project msbuild compiles here (the cmake-built 3rdparty libs and the prebuilt LLVM libs are not
+       touched); the forced include adds the older feature macros MSVC does not define, in RPCS3's own projects only
+       (the folder that holds emucore.vcxproj: rpcs3, emucore, VKGSRender, GLGSRender, XAudio, Cubeb).
+       Unset (the default) = nothing here changes. -->
+  <ItemDefinitionGroup Condition="'$(VD1_ARCH)'=='AVX2'">
+    <ClCompile>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(VD1_ARCH)'=='AVX2' and Exists('$(MSBuildProjectDirectory)\emucore.vcxproj')">
+    <ClCompile>
+      <ForcedIncludeFiles>$(MSBuildThisFileDirectory)vd1_isa_avx2.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+    </ClCompile>
+  </ItemDefinitionGroup>
 </Project>
