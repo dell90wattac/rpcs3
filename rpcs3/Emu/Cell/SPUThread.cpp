@@ -3861,7 +3861,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			if (vd1_asrs) [[unlikely]]
 			{
 				// ASRS: the reservation lock is held (res was rtime, nothing with a reservation can write the line)
-				auto& line = vm::_ref<spu_rdata_t>(addr);
+				auto& line = *vm::_ptr<spu_rdata_t>(addr);
 
 				if (!cmp_rdata(rdata, line))
 				{
