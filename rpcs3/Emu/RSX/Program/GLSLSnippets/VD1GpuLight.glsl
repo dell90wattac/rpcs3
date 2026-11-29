@@ -13,6 +13,10 @@ R"(
 #define VD1_VK %vk
 #define VD1_SCALED %scaled
 #define VD1_IMG %img
+// X527.18 SP16: VD1_STORE 1 = the light target and G-buffer A's pair stored straight into their surfaces (binding 5: an
+// R32_UINT view of G-buffer A, 6: an R32G32_UINT view of the light target; surfaces made with STORAGE usage and a mutable
+// format under VANILLAD1_GPU_LIGHT_STORE=1) instead of into the buffer for a copy out
+#define VD1_STORE %store
 // X527.18 GL2: VD1_POWLUT 1 = c and d (spu_pow of the 8-bit buffer's byte, squared) from a 256 x 2 table at o_lut that this
 // shader fills itself in a one-group dispatch with flags bit 4 (the same code on the same 256 inputs: bit-equal); 0 = per pixel
 #define VD1_POWLUT %powlut
@@ -76,6 +80,15 @@ layout(binding = 2) uniform sampler2D img_g;
 layout(binding = 3) uniform sampler2D img_x;
 #if VD1_IMG == 2
 layout(binding = 4) uniform sampler2D img_l;
+#endif
+#endif
+#if VD1_STORE   // (only with VD1_IMG: the host makes it VD1_IMG 1)
+#if VD1_VK
+layout(set = 0, binding = 5, r32ui) uniform writeonly uimage2D img_go;
+layout(set = 0, binding = 6, rg32ui) uniform writeonly uimage2D img_lo;
+#else
+layout(binding = 5, r32ui) uniform writeonly uimage2D img_go;
+layout(binding = 6, rg32ui) uniform writeonly uimage2D img_lo;
 #endif
 #endif
 // a B8G8R8A8_UNORM texel as the host word a copy to a buffer gives (bytes B, G, R, A)
@@ -341,8 +354,8 @@ void main()
 	const float zmin = uintBitsToFloat(s_zmin), zmax = uintBitsToFloat(s_zmax);
 	if (!(55188.0 > zmin))   // 0x0571c: the job leaves a far tile alone (the whole group returns)
 	{
-#if VD1_IMG
-		// X527.18 GL1: no copy in: the far tile's words go into the buffer the copy out reads
+#if VD1_IMG && !VD1_STORE
+		// X527.18 GL1: no copy in: the far tile's words go into the buffer the copy out reads (SP16: the surface keeps them)
 #if VD1_SCALED
 		if (inb)
 #endif
@@ -606,6 +619,13 @@ void main()
 #if VD1_SCALED
 	if (!inb) return;
 #endif
+#if VD1_STORE
+	// X527.18 SP16: straight into the two surfaces (uint views of their texels: the same bits a copy of the words gives);
+	// a far tile and anything not written keep the surface's own content, so neither needs a copy in or out
+	if ((flags & 1u) != 0u)
+		imageStore(img_lo, ivec2(g), uvec4(packHalf2x16(vec2(acc.r * 0.25, acc.g * 0.25)), packHalf2x16(vec2(acc.b * 0.25, acc.a * 0.75)), 0u, 0u));
+	if ((flags & 2u) != 0u) imageStore(img_go, ivec2(g), uvec4(packHalf2x16(vec2(lo, hi)), 0u, 0u, 0u));
+#else
 	if ((flags & 1u) != 0u)
 	{
 		data[o_l + pix * 2u] = packHalf2x16(vec2(acc.r * 0.25, acc.g * 0.25));
@@ -615,6 +635,7 @@ void main()
 	if ((flags & 2u) != 0u) data[o_g + pix] = packHalf2x16(vec2(lo, hi));
 #if VD1_IMG
 	else data[o_g + pix] = gw;
+#endif
 #endif
 }
 )"

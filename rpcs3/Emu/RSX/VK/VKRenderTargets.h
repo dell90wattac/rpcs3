@@ -297,6 +297,15 @@ namespace vk
 				usage_flags |= VK_IMAGE_USAGE_STORAGE_BIT;
 			}
 
+			// vanillad1: X527.18 round 2: the GPU lighting pass's two output surfaces take its stores (VANILLAD1_GPU_LIGHT_STORE):
+			// uint views of their texels (R32_UINT, R32G32_UINT), so a mutable format, and extended usage (the base format need
+			// not support storage)
+			if (samples == 1 && rsx::vd1_gpu_light_store_surface(address))
+			{
+				usage_flags |= VK_IMAGE_USAGE_STORAGE_BIT;
+				create_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+			}
+
 			std::unique_ptr<vk::render_target> rtt;
 			const auto [width_, height_] = rsx::apply_resolution_scale<true>(resolution_scaling_config, static_cast<u16>(width), static_cast<u16>(height));
 

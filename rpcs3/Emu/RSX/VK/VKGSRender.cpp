@@ -4179,6 +4179,8 @@ namespace vk
 		u32 m_img = 0;             // vanillad1: X527.18 GL1: the sampled images bound at 1..3 (1) or 1..4 (2)
 		std::array<const vk::image_view*, 4> m_views{};
 		std::unique_ptr<vk::sampler> m_sampler;
+		bool m_store = false;      // vanillad1: X527.18 SP16: the two output surfaces as storage images at 5 (G-buffer A) and 6 (light)
+		std::array<const vk::image_view*, 2> m_store_views{};
 
 		std::vector<glsl::program_input> get_inputs() override
 		{
@@ -4188,6 +4190,11 @@ namespace vk
 			{
 				result.push_back(glsl::program_input::make(::glsl::glsl_compute_program, "vd1_img" + std::to_string(i),
 					vk::glsl::input_type_texture, 0, i + 1));
+			}
+			for (u32 i = 0; m_store && i < 2; i++)
+			{
+				result.push_back(glsl::program_input::make(::glsl::glsl_compute_program, "vd1_out" + std::to_string(i),
+					vk::glsl::input_type_storage_texture, 0, i + 5));
 			}
 			return result;
 		}
@@ -4211,6 +4218,10 @@ namespace vk
 					m_program->bind_uniform({ *m_views[i], sampler }, 0, i + 1);   // the image in SHADER_READ_ONLY_OPTIMAL now
 				}
 			}
+			for (u32 i = 0; m_store && i < 2; i++)
+			{
+				m_program->bind_uniform({ *m_store_views[i] }, 0, i + 5);   // vanillad1: X527.18 SP16: the surface in GENERAL now
+			}
 		}
 	};
 
@@ -4221,6 +4232,7 @@ namespace vk
 		cs_vd1_gpu_light_v(bool scaled, u32 variant)
 		{
 			m_img = variant & 3u;
+			m_store = (variant & 128u) != 0; // vanillad1: X527.18 SP16
 			ssbo_count = 1;
 			use_push_constants = true;
 			push_constants_size = 48;
@@ -4248,7 +4260,8 @@ namespace vk
 					((variant & 8u) == 0 || text.find("VD1_QUAD") != umax) &&
 					((variant & 16u) == 0 || text.find("VD1_LSH") != umax) &&
 					((variant & 32u) == 0 || text.find("VD1_SPLIT") != umax) &&
-					((variant & 64u) == 0 || text.find("VD1_EARLY") != umax);
+					((variant & 64u) == 0 || text.find("VD1_EARLY") != umax) &&
+					((variant & 128u) == 0 || text.find("VD1_STORE") != umax);
 				m_src = std::move(text);
 			}
 
@@ -4262,6 +4275,7 @@ namespace vk
 				{ "%lsh", (variant & 16u) ? "1" : "0" }, // vanillad1: X527.18 SP13
 				{ "%split", (variant & 32u) ? "1" : "0" }, // vanillad1: X527.18 SP14
 				{ "%early", (variant & 64u) ? "1" : "0" }, // vanillad1: X527.18 SP15
+				{ "%store", (variant & 128u) ? "1" : "0" }, // vanillad1: X527.18 SP16
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
@@ -4403,6 +4417,7 @@ namespace
 		u32 zsame = 0, zreload = 0;   // vanillad1: X515.6 p30: lit frames with a stale "same" depth hand-off; reloads VANILLAD1_GPU_LIGHT_ZRELOAD forced
 		u32 gl_img = 0, gl_imgx = 0, gl_lut = 0, gl_quad = 0, gl_noquad = 0, gl_override = 0;   // vanillad1: X527.18: passes per step, declines
 		u32 gl_lsh = 0, gl_split = 0, gl_early = 0;   // vanillad1: X527.18 round 2: passes with SP13 / SP14 / SP15
+		u32 gl_store = 0, gl_nostore = 0;              // vanillad1: X527.18 SP16: passes storing into the surfaces; declined
 		u64 last_ms = 0;
 	} s_vd1_gl;
 
@@ -4423,9 +4438,11 @@ namespace
 			rsx_log.notice("vanillad1: gpu light steps 10s: GL1=%u GL2=%u GL3=%u; passes: images=%u (8-bit byte from the image %u) table=%u quad=%u; "
 				"declined: quad (no subgroup clustered ops)=%u, override shader without the macros=%u",
 				vd1::live(vd1::lf::GL1), vd1::live(vd1::lf::GL2), vd1::live(vd1::lf::GL3), c.gl_img, c.gl_imgx, c.gl_lut, c.gl_quad, c.gl_noquad, c.gl_override);
-		if (vd1::live(vd1::lf::SP13) || vd1::live(vd1::lf::SP14) || vd1::live(vd1::lf::SP15) || c.gl_lsh || c.gl_split) // vanillad1: X527.18 round 2
-			rsx_log.notice("vanillad1: gpu light steps 2 10s: SP13 (light list)=%u SP14 (split tiles)=%u SP15 (unreached lights out)=%u; passes: list=%u split=%u early=%u",
-				vd1::live(vd1::lf::SP13), vd1::live(vd1::lf::SP14), vd1::live(vd1::lf::SP15), c.gl_lsh, c.gl_split, c.gl_early);
+		if (vd1::live(vd1::lf::SP13) || vd1::live(vd1::lf::SP14) || vd1::live(vd1::lf::SP15) || vd1::live(vd1::lf::SP16) || c.gl_lsh || c.gl_split) // vanillad1: X527.18 round 2
+			rsx_log.notice("vanillad1: gpu light steps 2 10s: SP13 (light list)=%u SP14 (split tiles)=%u SP15 (unreached lights out)=%u SP16 (stores)=%u; "
+				"passes: list=%u split=%u early=%u stores=%u; stores declined (shadow, dump or surfaces without storage)=%u",
+				vd1::live(vd1::lf::SP13), vd1::live(vd1::lf::SP14), vd1::live(vd1::lf::SP15), vd1::live(vd1::lf::SP16), c.gl_lsh, c.gl_split, c.gl_early,
+				c.gl_store, c.gl_nostore);
 		c = {}; c.last_ms = now;
 		released = 0;
 	}
@@ -4620,6 +4637,18 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	if (vd1::live(vd1::lf::SP13) || vd1::live(vd1::lf::SP15)) gl_variant |= 16u;
 	if (vd1::live(vd1::lf::SP14)) gl_variant |= 32u;
 	if (vd1::live(vd1::lf::SP15)) gl_variant |= 64u;
+	// vanillad1: X527.18 SP16 (live; the surfaces need VANILLAD1_GPU_LIGHT_STORE=1 at boot): the pass stores into G-buffer A and
+	// the light target itself, on a swap frame (never shadow: it must not touch the surfaces) that is not a dump (the file
+	// takes the buffer's words), when both surfaces were made for it; GL1 then reads its inputs from the images (GL1=1)
+	if (vd1::live(vd1::lf::SP16))
+	{
+		auto storable = [](const vk::render_target* s)
+		{
+			return (s->info.usage & VK_IMAGE_USAGE_STORAGE_BIT) && (s->info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+		};
+		if (swap && storable(gs) && storable(ls)) gl_variant = (gl_variant & ~3u) | 1u | 128u;
+		else c.gl_nostore++;
+	}
 	vk::cs_vd1_gpu_light_base* job = vk::vd1_gpu_light_task(host_scaled, gl_variant);
 	if (gl_variant && !job->m_variant_ok)
 	{
@@ -4634,6 +4663,8 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	if (gl_variant & 16u) c.gl_lsh++;
 	if (gl_variant & 32u) c.gl_split++;
 	if (gl_variant & 64u) c.gl_early++;
+	const bool gl_store = (gl_variant & 128u) != 0;   // SP16: no copy of the light target in, nor of either surface out
+	if (gl_store) c.gl_store++;
 	// GL1: depth and G-buffer A are read from their surfaces (a dump frame still copies them out for the file); the NV0039
 	// source too, except in a gather-check frame (its copy and the gather run as before); at 2, the light target's copy in goes
 	const bool img_x = gl_img && xs && !gb_check;
@@ -4713,7 +4744,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 			if (!dump) continue;
 			to = O_G0;
 		}
-		if (gl_img >= 2 && s == ls) continue;
+		if ((gl_img >= 2 || gl_store) && s == ls) continue;
 		s->push_layout(*cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		vk::copy_image_to_buffer(*cmd, s, sb, region(s, to));
 		s->pop_layout(*cmd);
@@ -4821,15 +4852,33 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 
 	// vanillad1: X527.18 GL1: the surfaces the pass samples, in SHADER_READ_ONLY_OPTIMAL for the dispatch (that layout's own
 	// barrier waits for the fragment / vertex stages only: the global barriers bring the compute stage in, as vd1_area_shrink.h)
-	vk::render_target* sampled[4] = { zs, gs, img_x ? xs : nullptr, gl_img >= 2 ? ls : nullptr };
+	// vanillad1: X527.18 SP16: with the stores, G-buffer A is read and written by the dispatch and the light target written:
+	// every surface it touches in GENERAL (a sampled image may use it), the two outputs re-intersected first as the copy out
+	// does, and their uint views (identity swizzle) made for this dispatch only
+	vk::render_target* sampled[4] = { zs, gs, img_x ? xs : nullptr, (gl_img >= 2 || gl_store) ? ls : nullptr };
+	std::unique_ptr<vk::image_view> store_views[2];
+	if (gl_store)
+	{
+		m_rtts.prepare_transfer_target(*cmd, gs, rsx::surface_access::transfer_write);
+		m_rtts.prepare_transfer_target(*cmd, ls, rsx::surface_access::transfer_write);
+	}
 	if (gl_img)
 	{
+		const VkImageLayout gl_layout = gl_store ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		for (vk::render_target* s : sampled)
 		{
-			if (s) s->push_layout(*cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			if (s) s->push_layout(*cmd, gl_layout);
 		}
 		vk::insert_global_memory_barrier(*cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+			VK_ACCESS_MEMORY_WRITE_BIT, gl_store ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : VK_ACCESS_SHADER_READ_BIT);
+		if (gl_store)
+		{
+			const VkComponentMapping identity = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+			const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+			store_views[0] = std::make_unique<vk::image_view>(*m_device, gs, VK_FORMAT_R32_UINT, VK_IMAGE_VIEW_TYPE_2D, identity, range);
+			store_views[1] = std::make_unique<vk::image_view>(*m_device, ls, VK_FORMAT_R32G32_UINT, VK_IMAGE_VIEW_TYPE_2D, identity, range);
+			job->m_store_views = { store_views[0].get(), store_views[1].get() };
+		}
 		for (u32 i = 0; i < 4; i++)
 		{
 			// binding 3 without the NV0039 source: G-buffer A as a stand-in (flags bit 2 off: the shader reads o_m)
@@ -4873,12 +4922,25 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	}
 	if (gl_img)
 	{
-		// vanillad1: X527.18 GL1: the reads end before the surfaces go back (that transition waits for fragment / vertex only)
-		vk::insert_global_memory_barrier(*cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0);
+		// vanillad1: X527.18 GL1: the reads end before the surfaces go back (that transition waits for fragment / vertex only);
+		// SP16: the stores are visible to everything after (draws, samplers, copies, the next frame's pass)
+		if (gl_store)
+		{
+			vk::insert_global_memory_barrier(*cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+		}
+		else
+		{
+			vk::insert_global_memory_barrier(*cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 0);
+		}
 		for (int i = 3; i >= 0; i--)
 		{
 			if (sampled[i]) sampled[i]->pop_layout(*cmd);
 		}
+	}
+	for (auto& v : store_views)
+	{
+		if (v) vk::get_resource_manager()->dispose(v);   // vanillad1: X527.18 SP16: freed once this command buffer is done
 	}
 	vk::insert_buffer_memory_barrier(*cmd, sb->value, 0, total, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
@@ -4888,10 +4950,13 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 		// The results into the surfaces themselves; marked current so the texture cache samples them with no reload
 		for (auto [s, off] : { std::pair{ gs, O_G }, std::pair{ ls, O_L } })
 		{
-			m_rtts.prepare_transfer_target(*cmd, s, rsx::surface_access::transfer_write);
-			s->push_layout(*cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-			vk::copy_buffer_to_image(*cmd, sb, s, region(s, off));
-			s->pop_layout(*cmd);
+			if (!gl_store) // vanillad1: X527.18 SP16: the dispatch wrote them
+			{
+				m_rtts.prepare_transfer_target(*cmd, s, rsx::surface_access::transfer_write);
+				s->push_layout(*cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+				vk::copy_buffer_to_image(*cmd, sb, s, region(s, off));
+				s->pop_layout(*cmd);
+			}
 			s->on_write(rsx::get_shared_tag());
 			m_texture_cache.notify_surface_changed(s->get_memory_range());
 			m_texture_cache.vd1_drop_copies(s->get_memory_range()); // vanillad1: fault fast path (X300.3): an eager copy is stale now

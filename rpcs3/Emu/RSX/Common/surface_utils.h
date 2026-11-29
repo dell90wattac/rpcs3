@@ -31,6 +31,21 @@ namespace rsx
 		return s_on && range.overlaps(rsx::address_range32::start_length(0x44813A80u, 4096u * 624u));
 	}
 
+	// vanillad1: X527.18 round 2: VANILLAD1_GPU_LIGHT_STORE=1 (read once, with VANILLAD1_GPU_LIGHT on): the two surfaces the GPU
+	// lighting pass writes, G-buffer A (0x44813A80) and the light target (0xCEB60000), are made with STORAGE usage and a
+	// mutable format (VKRenderTargets.h), so the pass can store into them (live SP16) instead of copying its buffer out.
+	// Unset / 0 = the surfaces as before.
+	inline bool vd1_gpu_light_store_surface(u32 address)
+	{
+		static const bool s_on = []()
+		{
+			const char* gl = std::getenv("VANILLAD1_GPU_LIGHT");
+			const char* env = std::getenv("VANILLAD1_GPU_LIGHT_STORE");
+			return gl && *gl && std::strcmp(gl, "0") != 0 && env && *env && std::strcmp(env, "0") != 0;
+		}();
+		return s_on && (address == 0x44813A80u || address == 0xCEB60000u);
+	}
+
 	inline bool vd1_rcb_covers(const rsx::address_range32& range)
 	{
 		static const std::vector<std::pair<u32, u32>> s_ranges = []()
