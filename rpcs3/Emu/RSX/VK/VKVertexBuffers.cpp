@@ -6,6 +6,7 @@
 #include "../rsx_methods.h"
 #include "vkutils/buffer_object.h"
 #include "util/asm.hpp" // vanillad1: X527.15 SP22: utils::get_tsc, get_tsc_freq
+#include "Emu/system_config.h" // vanillad1: X527.15 SP23: g_cfg.video.multithreaded_rsx (the check mode)
 
 #include <span>
 #include <bit> // vanillad1: X301 p24: std::rotl
@@ -88,6 +89,7 @@ namespace
 		u64 persistent_bytes = 0, volatile_bytes = 0, copies = 0, copy_ticks = 0;
 		u64 idx_draws = 0, idx_hits = 0, idx_uploads = 0, idx_bytes = 0, idx_ticks = 0, idx_restart = 0;
 		u64 emu_draws = 0, emu_made = 0, emu_reused = 0, emu_bytes = 0, emu_prefix = 0;
+		u64 emu_compared = 0, emu_different = 0; // X527.15 SP23=2
 		u64 blocks[5] = {}; // draws by interleaved block count 0, 1, 2, 3, 4+
 	};
 	vd1_vx_stats_t g_vd1_vx{};
@@ -109,6 +111,69 @@ namespace
 		const u32 vd1_cnt = vd1::live(vd1::lf::SP22);
 		if (vd1_cnt) g_vd1_vx.emu_draws++;
 
+		// vanillad1: X527.15 SP23 (live): quads, triangle fans and polygons expand to lists in which the list for n vertices is the
+		// first entries of the list for any larger count (quad k: 4k 4k+1 4k+2 4k+2 4k+3 4k; fan triangle i: 0 i+1 i+2), so one
+		// list per primitive and frame, made for the next power of two of the largest count seen, serves every draw of that
+		// primitive: the same index values, drawn from its first index_count entries. A line loop (its closing 0 is last) keeps
+		// EIDX's per-count rule. The list lives in the index ring for the frame, purged with EIDX's (vd1_purge_upload_caches).
+		// Quads only in whole quads (stock writes count/4 quads but draws 6*count/4 indices: a partial quad's tail is not written).
+		// =2 check mode: every draw gets its own list as without SP23 (EIDX's rule applies); the shared list is still kept and its
+		// first entries are compared with that draw's list (a CPU copy), counted in "vxstats 10s" as SP23 compared / different.
+		const u32 vd1_sp23 = vd1::live(vd1::lf::SP23);
+		const bool vd1_prefix = vd1_sp23 && vertex_count >= 3 && vertex_count <= 0x10000 &&
+			((clause.primitive == rsx::primitive_type::quads && (vertex_count % 4) == 0) ||
+			 clause.primitive == rsx::primitive_type::triangle_fan || clause.primitive == rsx::primitive_type::polygon);
+		const u32 vd1_gen_count = vertex_count; // the per-draw list's count (SP23 makes its shared list separately)
+		if (vd1_prefix)
+		{
+			const auto vd1_prim = clause.primitive == rsx::primitive_type::quads ? rsx::primitive_type::quads : rsx::primitive_type::triangle_fan;
+			const u64 vd1_pkey = (u64{static_cast<u32>(vd1_prim)} << 32) | (1ull << 63); // one entry a primitive (fan and polygon share it)
+			const u32 vd1_pcount = std::max<u32>(std::bit_ceil(vertex_count), 4u);
+			VkDeviceSize vd1_poffset = umax;
+
+			if (const auto found = g_vd1_emu_index_cache.find(vd1_pkey); found != g_vd1_emu_index_cache.end() &&
+				(found->second >> 48) >= (vd1_pcount >> 2))
+			{
+				vd1_poffset = found->second & 0xffff'ffff'ffffull;
+				if (vd1_sp23 == 1)
+				{
+					g_vd1_emu_index_hits++;
+					if (vd1_cnt) g_vd1_vx.emu_reused++, g_vd1_vx.emu_prefix++;
+					return std::make_tuple(index_count, std::make_tuple(vd1_poffset, VK_INDEX_TYPE_UINT16));
+				}
+			}
+			else
+			{
+				// The shared list, made at the next power of two of this count
+				const u32 vd1_psize = get_index_count(vd1_prim, vd1_pcount) * sizeof(u16);
+				vd1_poffset = m_index_buffer_ring_info.alloc<256>(vd1_psize);
+				vd1_idx_advance(vd1_poffset, vd1_psize, m_index_buffer_ring_info.size());
+				void* pbuf = m_index_buffer_ring_info.map(vd1_poffset, vd1_psize);
+				g_fxo->get<rsx::dma_manager>().emulate_as_indexed(pbuf, vd1_prim, vd1_pcount);
+				m_index_buffer_ring_info.unmap();
+				g_vd1_emu_index_made++;
+				if (vd1_cnt) g_vd1_vx.emu_made++, g_vd1_vx.emu_bytes += vd1_psize;
+				// the offset (under 2^48) and the count it was made for, over 4 (at most 2^14, in the bits above 48)
+				g_vd1_emu_index_cache[vd1_pkey] = vd1_poffset | (u64{vd1_pcount >> 2} << 48);
+
+				if (vd1_sp23 == 1)
+				{
+					return std::make_tuple(index_count, std::make_tuple(vd1_poffset, VK_INDEX_TYPE_UINT16));
+				}
+			}
+
+			// =2: this draw's own list, compared with the shared list's first entries
+			if (!g_cfg.video.multithreaded_rsx)
+			{
+				std::vector<u16> vd1_own(index_count + 1);
+				write_index_array_for_non_indexed_non_native_primitive_to_buffer(reinterpret_cast<char*>(vd1_own.data()), clause.primitive, vertex_count);
+				const void* shared = m_index_buffer_ring_info.map(vd1_poffset, upload_size);
+				g_vd1_vx.emu_compared++;
+				if (std::memcmp(shared, vd1_own.data(), upload_size) != 0) g_vd1_vx.emu_different++;
+				m_index_buffer_ring_info.unmap();
+			}
+		}
+
 		if (vd1_eidx)
 		{
 			if (const auto found = g_vd1_emu_index_cache.find(vd1_key); found != g_vd1_emu_index_cache.end())
@@ -124,7 +189,7 @@ namespace
 		void* buf = m_index_buffer_ring_info.map(offset_in_index_buffer, upload_size);
 
 		const u64 vd1_t0 = vd1_vx_tsc(vd1_cnt);
-		g_fxo->get<rsx::dma_manager>().emulate_as_indexed(buf, clause.primitive, vertex_count);
+		g_fxo->get<rsx::dma_manager>().emulate_as_indexed(buf, clause.primitive, vd1_gen_count);
 		if (vd1_cnt) g_vd1_vx.idx_ticks += vd1_vx_tsc(vd1_cnt) - vd1_t0, g_vd1_vx.emu_made++, g_vd1_vx.emu_bytes += upload_size;
 
 		m_index_buffer_ring_info.unmap();
@@ -526,12 +591,13 @@ void vd1_purge_upload_caches()
 				rsx_log.notice("vanillad1: vxstats 10s: SP22=%u frames %u; a frame: draws %.0f (no vertex data %.0f; blocks 0/1/2/3/4+: %.0f/%.0f/%.0f/%.0f/%.0f); "
 					"vertex: stock cache hits %.0f misses %.0f, multi-block hits %.0f misses %.0f, not cacheable %.0f; copied %.0f KB persistent, %.0f KB volatile "
 					"in %.0f copies, %.0f us; index: indexed draws %.0f, cache hits %.0f, uploads %.0f (%.0f KB, restart %.0f), %.0f us with the emulated lists; "
-					"emulated: draws %.0f, made %.0f (%.0f KB), reused %.0f (SP23 prefix %.0f)",
+					"emulated: draws %.0f, made %.0f (%.0f KB), reused %.0f (SP23 prefix %.0f); SP23=%u compared %llu, different %llu (10 s)",
 					vd1_cnt, s_frames, v.draws / f, v.vx_none / f, v.blocks[0] / f, v.blocks[1] / f, v.blocks[2] / f, v.blocks[3] / f, v.blocks[4] / f,
 					v.stock_hits / f, v.stock_misses / f, v.multi_hits / f, v.multi_misses / f, v.uncached / f,
 					v.persistent_bytes / 1024. / f, v.volatile_bytes / 1024. / f, v.copies / f, v.copy_ticks * us_per_tick / f,
 					v.idx_draws / f, v.idx_hits / f, v.idx_uploads / f, v.idx_bytes / 1024. / f, v.idx_restart / f, v.idx_ticks * us_per_tick / f,
-					v.emu_draws / f, v.emu_made / f, v.emu_bytes / 1024. / f, v.emu_reused / f, v.emu_prefix / f);
+					v.emu_draws / f, v.emu_made / f, v.emu_bytes / 1024. / f, v.emu_reused / f, v.emu_prefix / f,
+					vd1::live(vd1::lf::SP23), v.emu_compared, v.emu_different);
 			}
 			g_vd1_vx = {};
 			if (s_frames)
