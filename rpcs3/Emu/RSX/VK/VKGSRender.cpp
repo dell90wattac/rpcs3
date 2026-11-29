@@ -4168,7 +4168,8 @@ namespace vk
 				rsx_log.success("vanillad1: gpu light: the shader from %svd1_gpu_light.glsl (%u bytes)", dir, ::size32(text));
 				m_scaled_ok = text.find("VD1_SCALED") != umax; // vanillad1: X467.2 p28 (b)
 				// vanillad1: X527.18: a variant needs its macros in the file (else its bindings and the host's copies disagree)
-				m_variant_ok = ((Variant & 3u) == 0 || text.find("VD1_IMG") != umax);
+				m_variant_ok = ((Variant & 3u) == 0 || text.find("VD1_IMG") != umax) &&
+					((Variant & 4u) == 0 || text.find("VD1_POWLUT") != umax);
 				m_src = std::move(text);
 			}
 
@@ -4177,6 +4178,7 @@ namespace vk
 				{ "%vk", "1" },
 				{ "%scaled", Scaled ? "1" : "0" }, // vanillad1: X467.2 p28 (b)
 				{ "%img", std::to_string(Variant & 3u) }, // vanillad1: X527.18 GL1
+				{ "%powlut", (Variant & 4u) ? "1" : "0" }, // vanillad1: X527.18 GL2
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
@@ -4192,6 +4194,9 @@ namespace vk
 		{
 		case 1: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 1>>();
 		case 2: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 2>>();
+		case 4: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 4>>();
+		case 5: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 5>>();
+		case 6: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 6>>();
 		default: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 0>>();
 		}
 	}
@@ -4497,7 +4502,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 
 	// vanillad1: X527.18: this frame's variant of the pass (live GL1 / GL2 / GL3; 0 = stock). An override shader without the
 	// variant's macros keeps the stock pass.
-	u32 gl_variant = std::min<u32>(vd1::live(vd1::lf::GL1), 2u);
+	u32 gl_variant = std::min<u32>(vd1::live(vd1::lf::GL1), 2u) | (vd1::live(vd1::lf::GL2) ? 4u : 0u);
 	vk::cs_vd1_gpu_light_base* job = host_scaled ? vk::vd1_gpu_light_task<true>(gl_variant) : vk::vd1_gpu_light_task<false>(gl_variant);
 	if (gl_variant && !job->m_variant_ok)
 	{
@@ -4506,6 +4511,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 		job = host_scaled ? vk::vd1_gpu_light_task<true>(0) : vk::vd1_gpu_light_task<false>(0);
 	}
 	const u32 gl_img = gl_variant & 3u;
+	const bool gl_lut = (gl_variant & 4u) != 0;   // GL2: c, d from the table the pass fills on the card (the CPU's table unused)
 	// GL1: depth and G-buffer A are read from their surfaces (a dump frame still copies them out for the file); the NV0039
 	// source too, except in a gather-check frame (its copy and the gather run as before); at 2, the light target's copy in goes
 	const bool img_x = gl_img && xs && !gb_check;
@@ -4620,6 +4626,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	}
 	swap_words(U_LT, lights_ea, n * 240);
 	swap_words(U_T, tab_ea, 0x9350);
+	if (!gl_lut) // vanillad1: X527.18 GL2: the pass fills its own table on the card (512 pow calls a frame less here)
 	{
 		const auto* pf = vm::get_super_ptr<f32>(P);
 		const f32 p16c = pf[0x16c / 4], p1cc = pf[0x1cc / 4];
@@ -4715,6 +4722,16 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 
 	job->m_buf = sb;
 	job->m_len = O_G0;
+	if (gl_lut)
+	{
+		// vanillad1: X527.18 GL2: the table pass: one group of the same shader (flags bit 4) writes c, d for the 256 bytes at
+		// O_LUT (after the upload barrier above: it orders the CPU table's copy before these writes)
+		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, gl_flags | 16u, O_LUT / 4, 0u, 0u };
+		job->run(*cmd, 1, 1, 1);
+		vk::insert_buffer_memory_barrier(*cmd, sb->value, O_LUT, 2048, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+		c.gl_lut++;
+	}
 	if (!host_scaled)
 	{
 		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, gl_flags, O_LUT / 4, 0u, 0u };

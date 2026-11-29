@@ -13,6 +13,9 @@ R"(
 #define VD1_VK %vk
 #define VD1_SCALED %scaled
 #define VD1_IMG %img
+// X527.18 GL2: VD1_POWLUT 1 = c and d (spu_pow of the 8-bit buffer's byte, squared) from a 256 x 2 table at o_lut that this
+// shader fills itself in a one-group dispatch with flags bit 4 (the same code on the same 256 inputs: bit-equal); 0 = per pixel
+#define VD1_POWLUT %powlut
 layout(local_size_x = 32, local_size_y = 24, local_size_z = 1) in;
 #if VD1_VK
 layout(set = 0, binding = 0, std430) buffer ssbo0 { uint data[]; };
@@ -171,6 +174,21 @@ bool handled(uint t) { return t <= 5u || t == 8u || t == 9u; }
 
 void main()
 {
+#if VD1_POWLUT
+	if ((flags & 16u) != 0u)
+	{
+		// X527.18 GL2: the table pass (one group): entry i = the per-pixel code's c, d for the byte i
+		const uint i = gl_LocalInvocationIndex;
+		if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u && i < 256u)
+		{
+			const float sm = (float(i) / 255.0) * (float(i) / 255.0);
+			const float c = spu_pow(sm, P(0x1ccu)), d = spu_pow(sm, P(0x16cu));
+			data[o_lut + i * 2u] = floatBitsToUint(c);
+			data[o_lut + i * 2u + 1u] = floatBitsToUint(d);
+		}
+		return;
+	}
+#endif
 	const uint w = floatBitsToUint(P(0x64u)), hh = floatBitsToUint(P(0x68u));
 	const uvec2 g = gl_GlobalInvocationID.xy;
 	const uint li = gl_LocalInvocationIndex, lane = g.x & 3u;
@@ -195,7 +213,6 @@ void main()
 	barrier();
 #if VD1_IMG
 	const uint zw = word8888(texelFetch(img_z, tc, 0));
-	const uint gw = word8888(texelFetch(img_g, tc, 0));
 #else
 	const uint zw = data[o_z + pix];
 #endif
@@ -219,7 +236,7 @@ void main()
 		if (inb)
 #endif
 		{
-			data[o_g + pix] = gw;
+			data[o_g + pix] = word8888(texelFetch(img_g, tc, 0));
 #if VD1_IMG == 2
 			const vec4 lv = texelFetch(img_l, tc, 0);
 			data[o_l + pix * 2u] = packHalf2x16(lv.rg);
@@ -255,7 +272,9 @@ void main()
 	const vec3 cam = P3(0x110u);
 	const vec3 ray = (P3(0xc0u) * (1.0 - u) + P3(0xd0u) * u) * (1.0 - v) + (P3(0xe0u) * (1.0 - u) + P3(0xf0u) * u) * v;
 	const vec3 pos = cam + depth * ray;
-#if !VD1_IMG
+#if VD1_IMG
+	const uint gw = word8888(texelFetch(img_g, tc, 0));   // here, not before the light list: one register less across it
+#else
 	const uint gw = data[o_g + pix];
 #endif
 	const vec3 rawn = vec3((gw >> 16) & 255u, (gw >> 8) & 255u, gw & 255u) * (2.0 / 255.0) - 1.0;
@@ -275,8 +294,12 @@ void main()
 #else
 	const uint mk = (data[o_m + (pix >> 2)] >> (8u * (pix & 3u))) & 255u;
 #endif
+#if VD1_POWLUT
+	const float c = uintBitsToFloat(data[o_lut + mk * 2u]), d = uintBitsToFloat(data[o_lut + mk * 2u + 1u]);   // X527.18 GL2
+#else
 	const float sm = (float(mk) / 255.0) * (float(mk) / 255.0);
 	const float c = spu_pow(sm, P(0x1ccu)), d = spu_pow(sm, P(0x16cu));   // (o_lut, the CPU's table: no longer read)
+#endif
 
 	// ---- hemisphere ambient (0x08410) and the sun pair's quad gate
 	const vec3 D = P3(0x1c0u);
