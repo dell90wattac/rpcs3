@@ -793,8 +793,16 @@ namespace
 		for (u32 b = 0; b < want.n; b++)
 		{
 			if (!want.size[b]) continue;
-			for (u32 c = want.src[b] & ~(vd1_vx_chunk_size - 1); c <= ((want.src[b] + want.size[b] - 1) & ~(vd1_vx_chunk_size - 1)); c += vd1_vx_chunk_size)
+			const u64 first = want.src[b] & ~u64{vd1_vx_chunk_size - 1};
+			const u64 last = (u64{want.src[b]} + want.size[b] - 1) & ~u64{vd1_vx_chunk_size - 1};
+			if (last >= 0x1'0000'0000ull)
 			{
+				g_vd1_vxr.uncacheable++;
+				return umax;
+			}
+			for (u64 c64 = first; c64 <= last; c64 += vd1_vx_chunk_size)
+			{
+				const u32 c = static_cast<u32>(c64);
 				if (std::find(chunks, chunks + nc, c) != chunks + nc) continue;
 				if (nc == vd1_vx_max_entry_chunks)
 				{
@@ -802,7 +810,6 @@ namespace
 					return umax;
 				}
 				chunks[nc++] = c;
-				if (c + vd1_vx_chunk_size == 0) break; // the top of the address space
 			}
 		}
 
