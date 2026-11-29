@@ -378,8 +378,45 @@ static std::array<vd1_texture_memo_slot, rsx::limits::fragment_textures_count>& 
 	return *s_memo;
 }
 
+// vanillad1: X527.14e TEXU (live SP31, counts only): the fragment units' work in load_texture_env. RSX thread only.
+namespace vd1_texu
+{
+	enum : u32
+	{
+		draws, units, skipped, by_samplers, by_regs, by_expired, uploads, memo_hits, same_image, same_sampler, same_both,
+		sampler_kept, sampler_matched, sampler_looked_up, count
+	};
+
+	static u64 g[count]{};
+	static u64 s_last_us = 0;
+
+	static void tick()
+	{
+		const u64 now = get_system_time();
+		if (now - s_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		s_last_us = now;
+		rsx_log.notice("vanillad1: TEXU 10s: SP31=%u draws %llu, referenced units %llu: unchanged (stock skip) %llu; resolved again %llu "
+			"(samplers dirty %llu, registers written %llu, descriptor expired %llu): texture cache lookups %llu, bind memo hits %llu; "
+			"ended on the same image %llu, the same sampler %llu, both %llu; sampler: kept as is %llu, matched %llu, looked up %llu",
+			vd1::live(vd1::lf::SP31), g[draws], g[units], g[skipped], g[by_samplers] + g[by_regs] + g[by_expired], g[by_samplers], g[by_regs],
+			g[by_expired], g[uploads], g[memo_hits], g[same_image], g[same_sampler], g[same_both], g[sampler_kept], g[sampler_matched],
+			g[sampler_looked_up]);
+		for (auto& v : g) v = 0;
+	}
+}
+
 void VKGSRender::load_texture_env()
 {
+	if (vd1::live(vd1::lf::SP31)) // vanillad1: X527.14e TEXU
+	{
+		vd1_texu::g[vd1_texu::draws]++;
+		vd1_texu::tick();
+	}
+
 	// vanillad1: texture bind memo (X302)
 	const bool vd1_memo_on = vd1::live(vd1::lf::E6) != 0;
 	auto& vd1_memo = vd1_texture_memo();
@@ -440,11 +477,46 @@ void VKGSRender::load_texture_env()
 		const auto& tex = rsx::method_registers.fragment_textures[i];
 		const auto previous_format_class = fs_sampler_state[i]->format_class;
 
+		// vanillad1: X527.14e TEXU (live SP31, counts only): why each referenced unit is resolved again, and whether the
+		// resolve ended where it started (the same image view, address, context and sampler object: work that changed nothing)
+		const bool vd1_tu = vd1::live(vd1::lf::SP31) != 0;
+		const bool vd1_tu_samplers = vd1_tu && m_samplers_dirty;
+		const bool vd1_tu_regs = vd1_tu && m_textures_dirty[i];
+		if (vd1_tu) vd1_texu::g[vd1_texu::units]++;
+
 		if (!m_samplers_dirty &&
 			!m_textures_dirty[i] &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
+			if (vd1_tu) vd1_texu::g[vd1_texu::skipped]++;
 			continue;
+		}
+
+		struct vd1_tu_scope_t
+		{
+			bool on;
+			const vk::texture_cache::sampled_image_descriptor* desc;
+			vk::sampler* const* handle;
+			vk::image_view* img;
+			u32 ref;
+			u32 ctx;
+			const vk::sampler* smp;
+
+			~vd1_tu_scope_t()
+			{
+				if (!on) return;
+				const bool same_img = desc->image_handle == img && desc->ref_address == ref && static_cast<u32>(desc->upload_context) == ctx;
+				const bool same_smp = *handle == smp;
+				if (same_img) vd1_texu::g[vd1_texu::same_image]++;
+				if (same_smp) vd1_texu::g[vd1_texu::same_sampler]++;
+				if (same_img && same_smp) vd1_texu::g[vd1_texu::same_both]++;
+			}
+		} vd1_tu_scope{ vd1_tu, sampler_state, &fs_sampler_handles[i], sampler_state->image_handle, sampler_state->ref_address,
+			static_cast<u32>(sampler_state->upload_context), fs_sampler_handles[i] };
+
+		if (vd1_tu)
+		{
+			vd1_texu::g[vd1_tu_samplers ? vd1_texu::by_samplers : vd1_tu_regs ? vd1_texu::by_regs : vd1_texu::by_expired]++;
 		}
 
 		const bool is_sampler_dirty = m_textures_dirty[i];
@@ -471,6 +543,7 @@ void VKGSRender::load_texture_env()
 				{
 					*sampler_state = slot.entries[n].desc;
 					vd1_memo_hit = true;
+					if (vd1_tu) vd1_texu::g[vd1_texu::memo_hits]++; // vanillad1: X527.14e TEXU
 					break;
 				}
 			}
@@ -479,6 +552,7 @@ void VKGSRender::load_texture_env()
 		if (!vd1_memo_hit)
 		{
 			*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
+			if (vd1_tu) vd1_texu::g[vd1_texu::uploads]++; // vanillad1: X527.14e TEXU
 
 			// vanillad1: X527.14 TINYTEX (not 2): a hash-guarded texture is never memoised (a CPU write to it marks nothing dirty)
 			if (vd1_memo_on && sampler_state->image_handle && !sampler_state->is_cyclic_reference &&
@@ -527,6 +601,7 @@ void VKGSRender::load_texture_env()
 			if (sampler_state->format_ex && !vd1_shift_changed)
 			{
 				// Nothing to change, use cached sampler
+				if (vd1_tu) vd1_texu::g[vd1_texu::sampler_kept]++; // vanillad1: X527.14e TEXU
 				continue;
 			}
 		}
@@ -724,9 +799,11 @@ void VKGSRender::load_texture_env()
 			fs_sampler_handles[i]->matches(wrap_s, wrap_t, wrap_r, false, lod_bias, vd1_af_level, min_lod, max_lod,
 				min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
 		{
+			if (vd1_tu) vd1_texu::g[vd1_texu::sampler_matched]++; // vanillad1: X527.14e TEXU
 			continue;
 		}
 
+		if (vd1_tu) vd1_texu::g[vd1_texu::sampler_looked_up]++; // vanillad1: X527.14e TEXU
 		fs_sampler_handles[i] = vk::get_resource_manager()->get_sampler(
 			*m_device,
 			fs_sampler_handles[i],
