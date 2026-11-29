@@ -2874,6 +2874,21 @@ bool VKGSRender::load_program()
 
 		vd1_prog_note(m_vertex_prog, m_fragment_prog); // vanillad1: X527 FPMRU / VPHINT: what the lookup found
 
+		// vanillad1: X527.14d PWIDE (live SP4): its 10-s line (program_state_cache::m_vd1_pw_stats)
+		if (const u32 vd1_pw = vd1::live(vd1::lf::SP4))
+		{
+			static u64 s_pw_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_pw_last_us >= 10'000'000)
+			{
+				s_pw_last_us = now;
+				auto& st = m_prog_buffer->m_vd1_pw_stats;
+				rsx_log.notice("vanillad1: PWIDE 10s: SP4=%u pipeline lookups with both programs known %u, memo hits %u, misses %u, "
+					"check mismatches %u, same key as the previous lookup %u",
+					vd1_pw, st[0], st[1], st[2], st[3], st[4]);
+				for (auto& v : st) v = 0;
+			}
+		}
+
 		vk::leave_uninterruptible();
 
 		if (m_prog_buffer->check_cache_missed())

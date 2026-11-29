@@ -11,6 +11,8 @@
 #include "Emu/vd1_live.h"
 
 #include <array>
+#include <cstring> // vanillad1: X527.14d PWIDE
+#include <memory>  // vanillad1: X527.14d PWIDE
 
 #include <span>
 #include <unordered_map>
@@ -245,8 +247,42 @@ protected:
 	std::array<vd1_pmemo_t, 4> m_vd1_pmemo{};
 	u32 m_vd1_pmemo_next = 0;
 
+	// vanillad1: X527.14d PWIDE (live SP4): PMEMO's exact memo, wide: 256 entries direct-mapped by a cheap index over the
+	// two program ids and eight words of the properties, each entry the full key (pre-validate properties, compared whole).
+	// Stock's lookup hashes the whole key (FNV over ~450 bytes) and walks a large unordered_map, whose nodes and the key
+	// compare's 7 cache lines miss: X527 plaza at 100 %, get_graphics_pipeline's own time 6.5 % of the RSX thread. A hit
+	// costs the index, one compare in a 120 KB table and validate_pipeline_properties (stock's side effect). Entries are
+	// non-null pipelines only, which m_storage never replaces until clear() (PMEMO's reasoning). SP4=1: hits returned;
+	// SP4=2: check mode (the memo looked up, stock used, a different answer counted). Counters also count the calls whose key
+	// equals the previous call's (the ceiling of a "same as the last draw" early-out).
+	struct vd1_pwide_t
+	{
+		u32 vp_id = umax;
+		u32 fp_id = umax;
+		pipeline_type* pipe = nullptr;
+		pipeline_properties props{};
+	};
+	std::unique_ptr<std::array<vd1_pwide_t, 256>> m_vd1_pwide;
+	u32 m_vd1_pw_last_vp = umax, m_vd1_pw_last_fp = umax;
+	pipeline_properties m_vd1_pw_last_props{};
+
+	static u32 vd1_pwide_index(u32 vp_id, u32 fp_id, const pipeline_properties& props)
+	{
+		constexpr usz words = sizeof(pipeline_properties) / sizeof(u64);
+		const u8* bits = reinterpret_cast<const u8*>(&props);
+		u64 h = (u64{vp_id} * 0x9E3779B97F4A7C15ull) ^ (u64{fp_id} * 0xC2B2AE3D27D4EB4Full);
+		for (usz n = 0; n < 8; n++)
+		{
+			u64 v = 0;
+			std::memcpy(&v, bits + ((n * words) / 8) * sizeof(u64), sizeof(u64));
+			h = (h ^ v) * 0x100000001B3ull;
+		}
+		return static_cast<u32>((h ^ (h >> 29) ^ (h >> 47)) & 255);
+	}
+
 public:
 	u32 m_vd1_pmemo_stats[3]{}; // hits, misses, check-mode mismatches (read and cleared by the backend's 10-s line)
+	u32 m_vd1_pw_stats[5]{};    // vanillad1: X527.14d PWIDE: calls, hits, misses, check-mode mismatches, same key as the previous call
 
 protected:
 
@@ -397,6 +433,45 @@ public:
 		const vertex_program_type& vertex_program = std::get<0>(vp_search);
 		const fragment_program_type& fragment_program = std::get<0>(fp_search);
 
+		// vanillad1: X527.14d PWIDE (SP4, above): before PMEMO and the key's copy, its hash and the map search
+		const u32 vd1_pw = cache_hint ? vd1::live(vd1::lf::SP4) : 0;
+		vd1_pwide_t* vd1_pw_slot = nullptr;
+		pipeline_type* vd1_pw_hit = nullptr;
+		if (vd1_pw && already_existing_vertex_program && already_existing_fragment_program)
+		{
+			m_vd1_pw_stats[0]++;
+			if (m_vd1_pw_last_vp == vertex_program.id && m_vd1_pw_last_fp == fragment_program.id && m_vd1_pw_last_props == pipeline_properties)
+			{
+				m_vd1_pw_stats[4]++;
+			}
+			else
+			{
+				m_vd1_pw_last_vp = vertex_program.id;
+				m_vd1_pw_last_fp = fragment_program.id;
+				m_vd1_pw_last_props = pipeline_properties;
+			}
+
+			if (!m_vd1_pwide)
+			{
+				m_vd1_pwide = std::make_unique<std::array<vd1_pwide_t, 256>>();
+			}
+
+			vd1_pw_slot = &(*m_vd1_pwide)[vd1_pwide_index(vertex_program.id, fragment_program.id, pipeline_properties)];
+			if (vd1_pw_slot->pipe && vd1_pw_slot->vp_id == vertex_program.id && vd1_pw_slot->fp_id == fragment_program.id &&
+				vd1_pw_slot->props == pipeline_properties)
+			{
+				vd1_pw_hit = vd1_pw_slot->pipe;
+			}
+			m_vd1_pw_stats[vd1_pw_hit ? 1 : 2]++;
+
+			if (vd1_pw_hit && vd1_pw == 1)
+			{
+				backend_traits::validate_pipeline_properties(vertex_program, fragment_program, pipeline_properties); // stock's side effect
+				m_cache_miss_flag = false;
+				return { vd1_pw_hit, &vertex_program, &fragment_program };
+			}
+		}
+
 		// vanillad1: X527 PMEMO: before the key's copy, its hash and the map search
 		const u32 vd1_pm = cache_hint ? vd1::live(vd1::lf::PMEMO) : 0;
 		pipeline_type* vd1_hit = nullptr;
@@ -432,6 +507,17 @@ public:
 			if (const auto I = m_storage.find(key); I != m_storage.end())
 			{
 				m_cache_miss_flag = (I->second == __null_pipeline_handle);
+				if (vd1_pw_slot && I->second) // vanillad1: X527.14d PWIDE: remember it (the pre-validate key), or check it
+				{
+					if (vd1_pw_hit && vd1_pw_hit != I->second.get()) m_vd1_pw_stats[3]++;
+					if (!vd1_pw_hit)
+					{
+						vd1_pw_slot->vp_id = key.vertex_program_id;
+						vd1_pw_slot->fp_id = key.fragment_program_id;
+						vd1_pw_slot->props = key.properties;
+						vd1_pw_slot->pipe = I->second.get();
+					}
+				}
 				if (vd1_pm && I->second) // vanillad1: X527 PMEMO: remember it (the pre-validate key, as stored)
 				{
 					if (vd1_hit && vd1_hit != I->second.get()) m_vd1_pmemo_stats[2]++;
@@ -533,5 +619,7 @@ public:
 		m_vertex_shader_cache.clear();
 		m_storage.clear();
 		for (auto& m : m_vd1_pmemo) m.pipe = nullptr; // vanillad1: X527 PMEMO
+		m_vd1_pwide.reset(); // vanillad1: X527.14d PWIDE
+		m_vd1_pw_last_vp = m_vd1_pw_last_fp = umax;
 	}
 };
