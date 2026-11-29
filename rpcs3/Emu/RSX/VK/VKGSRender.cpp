@@ -4211,7 +4211,8 @@ namespace vk
 				m_scaled_ok = text.find("VD1_SCALED") != umax; // vanillad1: X467.2 p28 (b)
 				// vanillad1: X527.18: a variant needs its macros in the file (else its bindings and the host's copies disagree)
 				m_variant_ok = ((Variant & 3u) == 0 || text.find("VD1_IMG") != umax) &&
-					((Variant & 4u) == 0 || text.find("VD1_POWLUT") != umax);
+					((Variant & 4u) == 0 || text.find("VD1_POWLUT") != umax) &&
+					((Variant & 8u) == 0 || text.find("VD1_QUAD") != umax);
 				m_src = std::move(text);
 			}
 
@@ -4221,6 +4222,7 @@ namespace vk
 				{ "%scaled", Scaled ? "1" : "0" }, // vanillad1: X467.2 p28 (b)
 				{ "%img", std::to_string(Variant & 3u) }, // vanillad1: X527.18 GL1
 				{ "%powlut", (Variant & 4u) ? "1" : "0" }, // vanillad1: X527.18 GL2
+				{ "%quad", (Variant & 8u) ? "1" : "0" }, // vanillad1: X527.18 GL3
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
@@ -4239,6 +4241,12 @@ namespace vk
 		case 4: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 4>>();
 		case 5: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 5>>();
 		case 6: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 6>>();
+		case 8: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 8>>();
+		case 9: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 9>>();
+		case 10: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 10>>();
+		case 12: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 12>>();
+		case 13: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 13>>();
+		case 14: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 14>>();
 		default: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 0>>();
 		}
 	}
@@ -4332,6 +4340,29 @@ namespace
 			return on;
 		}();
 		return s_on;
+	}
+
+	// vanillad1: X527.18 GL3: the quad gate needs clustered subgroup ops in compute and a subgroup of 4 or more (read once,
+	// logged once); without them GL3 is declined (counted) and the pass keeps its barrier
+	bool vd1_gl_quad_ok()
+	{
+		static const bool s_ok = []()
+		{
+			VkPhysicalDeviceSubgroupProperties sg{};
+			sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+			VkPhysicalDeviceProperties2 p2{};
+			p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			p2.pNext = &sg;
+			const VkPhysicalDevice dev = vk::get_current_renderer()->gpu();
+			vkGetPhysicalDeviceProperties2(dev, &p2);
+			const bool compute = (sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+			const bool clustered = (sg.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) != 0;
+			const bool ok = sg.subgroupSize >= 4 && compute && clustered;
+			rsx_log.notice("vanillad1: gpu light GL3: subgroup size %u, compute stage %d, clustered ops %d: the quad gate %s",
+				sg.subgroupSize, compute, clustered, ok ? "available" : "not available (GL3 declined)");
+			return ok;
+		}();
+		return s_ok;
 	}
 
 	struct vd1_gl_counters
@@ -4545,6 +4576,11 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	// vanillad1: X527.18: this frame's variant of the pass (live GL1 / GL2 / GL3; 0 = stock). An override shader without the
 	// variant's macros keeps the stock pass.
 	u32 gl_variant = std::min<u32>(vd1::live(vd1::lf::GL1), 2u) | (vd1::live(vd1::lf::GL2) ? 4u : 0u);
+	if (vd1::live(vd1::lf::GL3))
+	{
+		if (vd1_gl_quad_ok()) gl_variant |= 8u;
+		else c.gl_noquad++;
+	}
 	vk::cs_vd1_gpu_light_base* job = host_scaled ? vk::vd1_gpu_light_task<true>(gl_variant) : vk::vd1_gpu_light_task<false>(gl_variant);
 	if (gl_variant && !job->m_variant_ok)
 	{
@@ -4554,6 +4590,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	}
 	const u32 gl_img = gl_variant & 3u;
 	const bool gl_lut = (gl_variant & 4u) != 0;   // GL2: c, d from the table the pass fills on the card (the CPU's table unused)
+	if (gl_variant & 8u) c.gl_quad++;              // GL3: the quad gate by subgroup ops (the shader's own fallback is per tile)
 	// GL1: depth and G-buffer A are read from their surfaces (a dump frame still copies them out for the file); the NV0039
 	// source too, except in a gather-check frame (its copy and the gather run as before); at 2, the light target's copy in goes
 	const bool img_x = gl_img && xs && !gb_check;

@@ -16,6 +16,14 @@ R"(
 // X527.18 GL2: VD1_POWLUT 1 = c and d (spu_pow of the 8-bit buffer's byte, squared) from a 256 x 2 table at o_lut that this
 // shader fills itself in a one-group dispatch with flags bit 4 (the same code on the same 256 inputs: bit-equal); 0 = per pixel
 #define VD1_POWLUT %powlut
+// X527.18 GL3: VD1_QUAD 1 = each light's quad gate (the 4 pixels of a row group OR their two bits, the SPU's 4-lane rule)
+// by subgroupClusteredOr(bits, 4) instead of a shared word and a tile-wide barrier at every light. Exact when the quad is one
+// cluster of its subgroup: each tile checks that once (clustered min / max of the invocation index) and takes the barrier
+// path otherwise. The host picks it only with clustered subgroup ops in compute and a subgroup of 4 or more.
+#define VD1_QUAD %quad
+#if VD1_QUAD
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
 layout(local_size_x = 32, local_size_y = 24, local_size_z = 1) in;
 #if VD1_VK
 layout(set = 0, binding = 0, std430) buffer ssbo0 { uint data[]; };
@@ -67,6 +75,9 @@ shared uint s_zmin, s_zmax;
 shared uint s_vis[8];
 shared uint s_qa[192];
 shared uint s_q[3][192];
+#if VD1_QUAD
+shared uint s_qbad;   // X527.18 GL3: a quad of this tile is not one cluster of 4: the barrier path
+#endif
 
 float P(uint off) { return uintBitsToFloat(data[o_p + (off >> 2)]); }
 vec3 P3(uint off) { return vec3(P(off), P(off + 4u), P(off + 8u)); }
@@ -210,7 +221,14 @@ void main()
 	if (li == 0u) { s_zmin = 0xffffffffu; s_zmax = 0u; }
 	if (li < 8u) s_vis[li] = 0u;
 	if (li < 192u) { s_qa[li] = 0u; s_q[0][li] = 0u; s_q[1][li] = 0u; s_q[2][li] = 0u; }
+#if VD1_QUAD
+	if (li == 0u) s_qbad = 0u;
+#endif
 	barrier();
+#if VD1_QUAD
+	// every invocation active here: the cluster of 4 holding li must be li's quad (li 4k .. 4k + 3, k = li >> 2)
+	if (subgroupClusteredMin(li, 4u) != (li & ~3u) || subgroupClusteredMax(li, 4u) != (li | 3u)) atomicOr(s_qbad, 1u);
+#endif
 #if VD1_IMG
 	const uint zw = word8888(texelFetch(img_z, tc, 0));
 #else
@@ -246,6 +264,9 @@ void main()
 #endif
 		return;
 	}
+#if VD1_QUAD
+	const bool qfast = s_qbad == 0u;   // the same for the whole tile (written before the barrier above)
+#endif
 
 	// ---- the tile's light list (0x0a150), one light per invocation
 	if (li < n_lights)
@@ -382,6 +403,32 @@ void main()
 		if (!((bit5 != lo_m) || hi_m)) att = 0.0;
 		const float ndl = dot3(N, Lv);
 		const uint bits = (att > 0.0 ? 1u : 0u) | (ndl > 0.0 ? 2u : 0u);
+#if VD1_QUAD
+		uint qb;
+		if (qfast)
+		{
+			// X527.18 GL3: the quad's OR from its own cluster: no shared word, no wait for the tile (a quad's four pixels take
+			// the same branches around here: its qb decides them)
+#if VD1_SCALED
+			qb = subgroupClusteredOr(inb ? bits : 0u, 4u);
+#else
+			qb = subgroupClusteredOr(bits, 4u);
+#endif
+		}
+		else
+		{
+			// the stock gate below, for a tile whose quads are not clusters
+			const uint q = k % 3u; k++;
+#if VD1_SCALED
+			if (bits != 0u && inb) atomicOr(s_q[q][qi], bits);
+#else
+			if (bits != 0u) atomicOr(s_q[q][qi], bits);
+#endif
+			barrier();
+			qb = s_q[q][qi];
+			if (li < 192u) s_q[(q + 2u) % 3u][li] = 0u;
+		}
+#else
 		const uint q = k % 3u; k++;
 #if VD1_SCALED
 		if (bits != 0u && inb) atomicOr(s_q[q][qi], bits);
@@ -391,6 +438,7 @@ void main()
 		barrier();
 		const uint qb = s_q[q][qi];
 		if (li < 192u) s_q[(q + 2u) % 3u][li] = 0u;   // read last round, written again two rounds on
+#endif
 		if ((qb & 1u) == 0u) continue;
 		const float kx = LF(l, 48u), ky = LF(l, 49u);
 		// +0xcf bit 0 (0x05bd4): no N.L gate, back-facing quads still get the +0x30 term
