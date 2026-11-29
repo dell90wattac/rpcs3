@@ -160,6 +160,20 @@ namespace vk
 			std::vector<bool> m_descriptors_dirty;
 			bool m_any_descriptors_dirty = false;
 
+			// vanillad1: X527.17 DSMRU (live SP17): the last sets this table wrote, with the slots they were written from
+			struct vd1_mru_entry_t
+			{
+				VkDescriptorSet set = VK_NULL_HANDLE;
+				u64 generation = 0;
+				u64 hash = 0;
+				std::vector<descriptor_slot_t> slots;
+			};
+			static constexpr u32 vd1_mru_size = 8;
+			std::array<vd1_mru_entry_t, vd1_mru_size> m_vd1_mru{};
+			u32 m_vd1_mru_next = 0;
+			VkDescriptorSet vd1_mru_lookup(u32 mode, u64& hash, bool& cacheable);
+			void vd1_mru_record(u64 hash);
+
 			void init(VkDevice dev);
 			void destroy();
 
@@ -234,5 +248,10 @@ namespace vk
 			inline VkPipelineLayout layout() const { return m_pipeline_layout; }
 			inline VkPipeline value() const { return m_pipeline; }
 		};
+
+		// vanillad1: X527.17 DSMRU counters (all tables; read and zeroed by the RSX thread's 10-s line):
+		// commits that needed a set, hits (reused, or would-be under SP17=2), misses, an equal set of a retired subpool, uncacheable
+		enum vd1_dsmru_stat : u32 { dsmru_commits, dsmru_hits, dsmru_misses, dsmru_stale, dsmru_uncacheable, dsmru_count };
+		extern u64 g_vd1_dsmru[dsmru_count];
 	}
 }

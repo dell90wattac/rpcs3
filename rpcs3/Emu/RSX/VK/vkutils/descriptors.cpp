@@ -239,6 +239,8 @@ namespace vk
 
 	void descriptor_pool::next_subpool()
 	{
+		m_vd1_generation++; // vanillad1: X527.17 DSMRU: sets of the subpool left here are never reused
+
 		if (m_current_subpool_index != umax)
 		{
 			// Enqueue release using gc

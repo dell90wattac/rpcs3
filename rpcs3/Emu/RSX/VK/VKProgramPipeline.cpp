@@ -7,6 +7,7 @@
 #include "vkutils/sampler.h"
 
 #include "../Program/SPIRVCommon.h"
+#include "Emu/vd1_live.h" // vanillad1: X527.17 DSMRU (SP17)
 
 namespace vk
 {
@@ -589,6 +590,132 @@ namespace vk
 			m_descriptor_template_cache_id = m_descriptor_set.cache_id();
 		}
 
+		// vanillad1: X527.17 DSMRU (live SP17). Each commit with a changed slot allocates a new set and writes every slot into it
+		// (the template carries them all); the set is never written again. So a set this table wrote earlier from the same slot
+		// values holds exactly what a new one would, and binding it again is the same draw, without vkAllocateDescriptorSets
+		// and vkUpdateDescriptorSets (~6 % of the RSX thread at the plaza, X527.17 rsx_mining.md). Only a set of the pool's
+		// current subpool is taken (same generation): a retired subpool is reset by the GC once the GPU is done with it, and
+		// a set of it is never bound again. Content compared by every field (resourceId, handle, layout / offset, range);
+		// a table with an image array (the shader interpreter) is not cached. 1 = reuse, 2 = check (count only, stock sets).
+		u64 g_vd1_dsmru[dsmru_count]{};
+
+		static bool vd1_slot_equal(const descriptor_slot_t& a, const descriptor_slot_t& b)
+		{
+			if (a.index() != b.index())
+			{
+				return false;
+			}
+
+			if (const auto pi = std::get_if<VkDescriptorImageInfoEx>(&a))
+			{
+				const auto qi = std::get_if<VkDescriptorImageInfoEx>(&b);
+				return qi && pi->resourceId == qi->resourceId && pi->imageView == qi->imageView && pi->sampler == qi->sampler && pi->imageLayout == qi->imageLayout;
+			}
+
+			if (const auto pb = std::get_if<VkDescriptorBufferInfoEx>(&a))
+			{
+				const auto qb = std::get_if<VkDescriptorBufferInfoEx>(&b);
+				return qb && pb->resourceId == qb->resourceId && pb->buffer == qb->buffer && pb->offset == qb->offset && pb->range == qb->range;
+			}
+
+			if (const auto pv = std::get_if<VkDescriptorBufferViewEx>(&a))
+			{
+				const auto qv = std::get_if<VkDescriptorBufferViewEx>(&b);
+				return qv && pv->resourceId == qv->resourceId && pv->view == qv->view;
+			}
+
+			return false; // an image array: never equal here (not cached)
+		}
+
+		template <typename T>
+		static u64 vd1_handle_bits(T handle)
+		{
+			static_assert(sizeof(T) == sizeof(u64));
+			return std::bit_cast<u64>(handle);
+		}
+
+		static u64 vd1_mix(u64 h, u64 v)
+		{
+			h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+			return h;
+		}
+
+		VkDescriptorSet descriptor_table_t::vd1_mru_lookup(u32 mode, u64& hash, bool& cacheable)
+		{
+			g_vd1_dsmru[dsmru_commits]++;
+
+			u64 h = 0xcbf29ce484222325ull;
+			for (const auto& slot : m_descriptor_slots)
+			{
+				h = vd1_mix(h, static_cast<u64>(slot.index()));
+				const auto pi = std::get_if<VkDescriptorImageInfoEx>(&slot);
+				const auto pb = std::get_if<VkDescriptorBufferInfoEx>(&slot);
+				const auto pv = std::get_if<VkDescriptorBufferViewEx>(&slot);
+				if (pi)
+				{
+					h = vd1_mix(vd1_mix(vd1_mix(h, pi->resourceId), vd1_handle_bits(pi->imageView)), vd1_handle_bits(pi->sampler) ^ (u64{static_cast<u32>(pi->imageLayout)} << 56));
+				}
+				else if (pb)
+				{
+					h = vd1_mix(vd1_mix(vd1_mix(h, pb->resourceId), vd1_handle_bits(pb->buffer)), pb->offset ^ (pb->range << 20));
+				}
+				else if (pv)
+				{
+					h = vd1_mix(vd1_mix(h, pv->resourceId), vd1_handle_bits(pv->view));
+				}
+				else
+				{
+					g_vd1_dsmru[dsmru_uncacheable]++;
+					cacheable = false;
+					return VK_NULL_HANDLE;
+				}
+			}
+
+			hash = h;
+			cacheable = true;
+
+			const u64 gen = m_descriptor_pool->vd1_generation();
+			for (const auto& e : m_vd1_mru)
+			{
+				if (e.set == VK_NULL_HANDLE || e.hash != h || e.slots.size() != m_descriptor_slots.size())
+				{
+					continue;
+				}
+
+				bool same = true;
+				for (usz i = 0; i < m_descriptor_slots.size() && same; ++i)
+				{
+					same = vd1_slot_equal(e.slots[i], m_descriptor_slots[i]);
+				}
+
+				if (!same)
+				{
+					continue;
+				}
+
+				if (e.generation != gen)
+				{
+					g_vd1_dsmru[dsmru_stale]++;
+					continue;
+				}
+
+				g_vd1_dsmru[dsmru_hits]++;
+				return mode == 1 ? e.set : VK_NULL_HANDLE;
+			}
+
+			g_vd1_dsmru[dsmru_misses]++;
+			return VK_NULL_HANDLE;
+		}
+
+		void descriptor_table_t::vd1_mru_record(u64 hash)
+		{
+			auto& e = m_vd1_mru[m_vd1_mru_next++ % vd1_mru_size];
+			e.set = m_descriptor_set.value();
+			e.generation = m_descriptor_pool->vd1_generation();
+			e.hash = hash;
+			e.slots.assign(m_descriptor_slots.begin(), m_descriptor_slots.end());
+		}
+
 		VkDescriptorSet descriptor_table_t::commit()
 		{
 			if (!m_descriptor_set)
@@ -601,6 +728,21 @@ namespace vk
 			if (!m_any_descriptors_dirty)
 			{
 				return m_descriptor_set.value();
+			}
+
+			// vanillad1: X527.17 DSMRU: an earlier set written from these very slots. The per-slot dirty flags stay set, so the
+			// next real update refreshes those template entries as stock would have here.
+			u64 vd1_hash = 0;
+			bool vd1_cacheable = false;
+			if (const u32 vd1_mode = vd1::live(vd1::lf::SP17); vd1_mode && m_descriptor_pool && !m_descriptor_template.empty())
+			{
+				if (const VkDescriptorSet vd1_hit = vd1_mru_lookup(vd1_mode, vd1_hash, vd1_cacheable); vd1_hit != VK_NULL_HANDLE)
+				{
+					m_descriptor_set = vd1_hit; // init(): the same hand-over stock does to a new set
+					m_descriptor_set.on_bind();
+					m_any_descriptors_dirty = false;
+					return m_descriptor_set.value();
+				}
 			}
 
 			m_descriptor_set = allocate_descriptor_set();
@@ -618,6 +760,11 @@ namespace vk
 
 			m_descriptor_set.on_bind();
 			m_any_descriptors_dirty = false;
+
+			if (vd1_cacheable) // vanillad1: X527.17 DSMRU: this set now holds exactly the slots
+			{
+				vd1_mru_record(vd1_hash);
+			}
 
 			return m_descriptor_set.value();
 		}
