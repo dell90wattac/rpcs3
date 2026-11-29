@@ -61,6 +61,9 @@
 #include "util/sysinfo.hpp"
 #include "util/init_mutex.hpp"
 #include "util/cctype.hpp"
+#include "util/asm.hpp"
+#include "Emu/vd1_live.h" // vanillad1 (X527.16): PPUSPIN
+#include "vd1_ppuspin.h"
 
 #if defined(ARCH_X64)
 #ifdef _MSC_VER
@@ -2425,5 +2428,90 @@ void lv2_obj::notify_all() noexcept
 			vm::reservation_notifier_notify(notifies[i], notifies_time[i]);
 			vm::reservation_notifier_notify(notifies[i], notifies_time[i] - 128);
 		}
+	}
+}
+
+// vanillad1 (X527.16): PPUSPIN=n (live), plan C4. A game thread that blocks in an lv2 wait (event flag, event queue, lwcond,
+// lwmutex, cond, mutex, semaphore, rwlock) spins before its host sleep: stock 50 x busy_wait(500), about 10 us (40 for the
+// mutex), then a kernel sleep whose wake costs 5-100 us (re/notes/X527/sys_2026-11-29/wait_wake_audit.md). PPUSPIN=n spins
+// until the thread is signalled or n us have passed (capped at 2000), then sleeps as stock. The thread is already off the lv2
+// run queue while it spins (lv2_obj::sleep ran under the object's lock), so the guest sees only how soon its wake lands; the
+// host core stays busy meanwhile (the sibling thread's cost). A stop or pause ends the spin. 0 = stock.
+// 10-s line "vanillad1: ppuspin 10s": spins, of them signalled in the spin (a host sleep avoided), the time spun.
+namespace vd1
+{
+	static atomic_t<u64> s_spin[3]{}; // spins, signalled in the spin, us spun
+	static atomic_t<u64> s_spin_last_us{0};
+
+	void ppu_spin_before_sleep(ppu_thread& ppu, u32 stock_iters)
+	{
+		const u32 n = vd1::live(vd1::lf::PPUSPIN);
+
+		if (!n)
+		{
+			for (u32 i = 0; cpu_flag::signal - ppu.state && i < stock_iters; i++)
+			{
+				busy_wait(500);
+			}
+
+			return;
+		}
+
+		const u64 bound = std::min<u32>(n, 2000);
+		const u64 t0 = get_system_time();
+		u64 now = t0;
+		bool signalled = false;
+
+		while (true)
+		{
+			const auto state = +ppu.state;
+
+			if (state & cpu_flag::signal)
+			{
+				signalled = true;
+				break;
+			}
+
+			if (::is_stopped(state) || ::is_paused(state))
+			{
+				break;
+			}
+
+			now = get_system_time();
+
+			if (now - t0 >= bound)
+			{
+				break;
+			}
+
+			busy_wait(500);
+		}
+
+		now = get_system_time();
+
+		s_spin[0]++;
+		s_spin[1] += static_cast<u64>(signalled);
+		s_spin[2] += now - t0;
+
+		const u64 last = s_spin_last_us.load();
+
+		if (!last)
+		{
+			s_spin_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_spin_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		const u64 spins = s_spin[0].exchange(0);
+		const u64 sig = s_spin[1].exchange(0);
+		const u64 us = s_spin[2].exchange(0);
+		const double secs = (now - last) / 1e6;
+
+		ppu_log.warning("vanillad1: ppuspin 10s: PPUSPIN=%u us: spins %llu (%.0f a second), signalled in the spin %llu (%.1f %%), spun %.1f ms (%.2f ms a second, %.1f us a spin) (%.1f s)",
+			n, spins, spins / secs, sig, spins ? 100. * sig / spins : 0., us / 1000., us / 1000. / secs, spins ? 1. * us / spins : 0., secs);
 	}
 }

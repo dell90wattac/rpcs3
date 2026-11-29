@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "sys_semaphore.h"
+#include "vd1_ppuspin.h" // vanillad1 (X527.16): PPUSPIN
 
 #include "Emu/IdManager.h"
 
@@ -180,10 +181,8 @@ error_code sys_semaphore_wait(ppu_thread& ppu, u32 sem_id, u64 timeout)
 			break;
 		}
 
-		for (usz i = 0; cpu_flag::signal - ppu.state && i < 50; i++)
-		{
-			busy_wait(500);
-		}
+		// vanillad1 (X527.16): PPUSPIN (stock: 50 x busy_wait(500))
+		vd1::ppu_spin_before_sleep(ppu, 50);
 
 		if (ppu.state & cpu_flag::signal)
  		{
