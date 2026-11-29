@@ -463,11 +463,172 @@ namespace vk
 			tex.m_vd1_repl_bytes = 0;
 		}
 
+		// vanillad1: X527.15 TEXREUSE: an image holding a pack replacement goes into the reuse pool with its contents (the stock
+		// recycle pool erases its layout and is matched by shape only)
+		const u64 vd1_key = std::exchange(tex.m_vd1_reuse_key, 0);
+		if (vd1_key && vd1::live(vd1::lf::TEXREUSE) && tex.is_managed() && tex.exists() && tex.get_texture() && !m_cache_is_exiting)
+		{
+			vd1_reuse_put(vd1_key, tex.m_vd1_reuse_flags, tex.get_texture());
+			return;
+		}
+
 		if (tex.is_managed() && tex.exists())
 		{
 			auto disposable = vk::disposable_t::make(new cached_image_reference_t(this, tex.get_texture()));
 			vk::get_resource_manager()->dispose(disposable);
 		}
+	}
+
+	// vanillad1: X527.15 TEXREUSE: the pool, under m_cached_pool_lock (a section can be destroyed under a fault on another thread)
+	static u64 vd1_reuse_cap_bytes()
+	{
+		static const u64 s_bytes = []() -> u64
+		{
+			const char* env = std::getenv("VANILLAD1_TEXREUSE_MB");
+			const u64 mb = (env && *env) ? std::strtoull(env, nullptr, 10) : 0;
+			return (mb ? mb : 256) << 20;
+		}();
+		return s_bytes;
+	}
+
+	void texture_cache::vd1_reuse_put(u64 key, u32 flags, std::unique_ptr<vk::viewable_image>& image)
+	{
+		ensure(image);
+		std::vector<std::unique_ptr<vk::viewable_image>> gone; // disposed after the lock (the GPU may still read them)
+		{
+			std::lock_guard lock(m_cached_pool_lock);
+
+			// One image per key: an older copy of the same contents goes
+			for (auto it = m_vd1_reuse_pool.begin(); it != m_vd1_reuse_pool.end(); ++it)
+			{
+				if (it->key == key)
+				{
+					m_vd1_reuse_pool_bytes -= it->image->memory->size();
+					gone.push_back(std::move(it->image));
+					m_vd1_reuse_pool.erase(it);
+					m_vd1_reuse_stats.replaced++;
+					break;
+				}
+			}
+
+			m_vd1_reuse_pool_bytes += image->memory->size();
+			m_vd1_reuse_pool.push_front(vd1_reuse_entry_t{ key, flags, std::move(image) });
+			m_vd1_reuse_stats.put++;
+
+			while (!m_vd1_reuse_pool.empty() && (m_vd1_reuse_pool_bytes > vd1_reuse_cap_bytes() || m_vd1_reuse_pool.size() > 1024))
+			{
+				auto& last = m_vd1_reuse_pool.back();
+				m_vd1_reuse_pool_bytes -= last.image->memory->size();
+				gone.push_back(std::move(last.image));
+				m_vd1_reuse_pool.pop_back();
+				m_vd1_reuse_stats.evicted++;
+			}
+		}
+
+		auto gc = vk::get_resource_manager();
+		for (auto& img : gone)
+		{
+			gc->dispose(img);
+		}
+	}
+
+	std::unique_ptr<vk::viewable_image> texture_cache::vd1_reuse_take(u64 key, u32 flags, bool peek_only)
+	{
+		std::lock_guard lock(m_cached_pool_lock);
+
+		for (auto it = m_vd1_reuse_pool.begin(); it != m_vd1_reuse_pool.end(); ++it)
+		{
+			if (it->key == key && it->flags == flags)
+			{
+				if (peek_only)
+				{
+					// =2: a non-null answer without taking it; the caller drops the pointer it gets
+					m_vd1_reuse_stats.would_pool++;
+					return {};
+				}
+
+				auto ret = std::move(it->image);
+				m_vd1_reuse_pool_bytes -= ret->memory->size();
+				m_vd1_reuse_pool.erase(it);
+				return ret;
+			}
+		}
+
+		return {};
+	}
+
+	void texture_cache::vd1_reuse_drop_all(bool now)
+	{
+		std::vector<std::unique_ptr<vk::viewable_image>> gone;
+		{
+			std::lock_guard lock(m_cached_pool_lock);
+			for (auto& e : m_vd1_reuse_pool)
+			{
+				gone.push_back(std::move(e.image));
+			}
+			m_vd1_reuse_pool.clear();
+			m_vd1_reuse_pool_bytes = 0;
+		}
+
+		if (m_vd1_reuse_image)
+		{
+			gone.push_back(std::move(m_vd1_reuse_image));
+		}
+
+		if (now)
+		{
+			gone.clear(); // the GPU is done (the cache is closing)
+			return;
+		}
+
+		auto gc = vk::get_resource_manager();
+		for (auto& img : gone)
+		{
+			gc->dispose(img);
+		}
+	}
+
+	// RSX thread, once a frame: the pool goes when the switch is off; the 10-s line while it is on
+	void texture_cache::vd1_reuse_frame()
+	{
+		const u32 mode = vd1::live(vd1::lf::TEXREUSE);
+		if (!mode)
+		{
+			if (!m_vd1_reuse_pool.empty())
+			{
+				vd1_reuse_drop_all(false);
+			}
+			m_vd1_reuse_stats = {};
+			return;
+		}
+
+		auto& s = m_vd1_reuse_stats;
+		const u64 now = static_cast<u64>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		if (!s.last_ms)
+		{
+			s.last_ms = now;
+			return;
+		}
+		if (now - s.last_ms < 10'000)
+		{
+			return;
+		}
+
+		u32 pool_n = 0;
+		u64 pool_bytes = 0;
+		{
+			std::lock_guard lock(m_cached_pool_lock);
+			pool_n = ::size32(m_vd1_reuse_pool);
+			pool_bytes = m_vd1_reuse_pool_bytes;
+		}
+
+		rsx_log.notice("vanillad1: texreuse 10s: TEXREUSE=%u replacement uploads %u; uploads skipped: same section %u, from the pool %u (%.1f MiB not sent); "
+			"=2 would skip: same section %u, from the pool %u; stale after reuse %u; pool: put %u, replaced %u, evicted %u, returned %u, holds %u images %.1f MiB (cap %llu MiB)",
+			mode, s.asked, s.hit_same, s.hit_pool, s.skipped_bytes / 1048576.0, s.would_same, s.would_pool, s.stale, s.put, s.replaced, s.evicted, s.returned,
+			pool_n, pool_bytes / 1048576.0, vd1_reuse_cap_bytes() >> 20);
+
+		s = {};
+		s.last_ms = now;
 	}
 
 	void texture_cache::clear()
@@ -480,6 +641,7 @@ namespace vk
 
 		m_cached_images.clear();
 		m_cached_memory_size = 0;
+		vd1_reuse_drop_all(true); // vanillad1: X527.15 TEXREUSE (as the stock pool: the GPU is done here)
 	}
 
 	void texture_cache::copy_transfer_regions_impl(vk::command_buffer& cmd, vk::image* dst, const rsx::simple_array<copy_region_descriptor>& sections_to_transfer) const
@@ -1191,7 +1353,12 @@ namespace vk
 			const bool vd1_shape_differs = vd1_repl_on && image &&
 				(image->width() != vd1_img_w || image->height() != vd1_img_h || image->mipmaps() != vd1_img_mips);
 
-			if (!reusable || !image || region.get_image_type() != type || image->depth() != depth || vd1_shape_differs) // TODO
+			// vanillad1: X527.15 TEXREUSE: this section's image already holds the replacement wanted (the guest rewrote the same
+			// bytes): kept, no upload. Else a pool image with it replaces this one (the section is made anew)
+			const bool vd1_same = m_vd1_reuse_want && region.m_vd1_reuse_key == m_vd1_reuse_want && region.m_vd1_reuse_flags == m_vd1_reuse_want_flags;
+			const bool vd1_use_pool = m_vd1_reuse_image && !vd1_same;
+
+			if (!reusable || !image || region.get_image_type() != type || image->depth() != depth || vd1_shape_differs || vd1_use_pool) // TODO
 			{
 				// Incompatible view/type
 				region.destroy();
@@ -1200,6 +1367,8 @@ namespace vk
 			else
 			{
 				ensure(region.is_managed());
+				if (vd1_same) m_vd1_reuse_got = 1; // vanillad1: X527.15 TEXREUSE
+				region.m_vd1_reuse_key = 0;           // set again by upload_image_from_cpu
 
 				// Reuse
 				region.set_rsx_pitch(pitch);
@@ -1262,7 +1431,25 @@ namespace vk
 				}
 			}
 
-			if (auto found = find_cached_image(vk_format, vd1_img_w, vd1_img_h, depth, vd1_img_mips, image_type, create_flags, usage_flags, sharing_mode))
+			// vanillad1: X527.15 TEXREUSE: the pool's image of this replacement, its contents kept (checked against the shape and
+			// format this section would be made with; one that does not fit goes back)
+			if (m_vd1_reuse_image)
+			{
+				const auto& ri = m_vd1_reuse_image;
+				if (ri->format() == vk_format && ri->width() == vd1_img_w && ri->height() == vd1_img_h && ri->depth() == depth &&
+					ri->mipmaps() == vd1_img_mips && ri->info.imageType == image_type && ri->info.flags == create_flags &&
+					(ri->info.usage & usage_flags) == usage_flags && ri->info.sharingMode == sharing_mode)
+				{
+					image = m_vd1_reuse_image.release();
+					m_vd1_reuse_got = 2;
+				}
+			}
+
+			if (image)
+			{
+				// vanillad1: X527.15 TEXREUSE: taken from the reuse pool above
+			}
+			else if (auto found = find_cached_image(vk_format, vd1_img_w, vd1_img_h, depth, vd1_img_mips, image_type, create_flags, usage_flags, sharing_mode))
 			{
 				image = found.release();
 			}
@@ -1293,6 +1480,7 @@ namespace vk
 			region.set_gcm_format(gcm_format);
 			region.set_image_type(type);
 			region.create(width, height, section_depth, mipmaps, image, pitch, true, gcm_format);
+			region.m_vd1_reuse_key = 0; // vanillad1: X527.15 TEXREUSE: set again by upload_image_from_cpu
 
 			// vanillad1: X515.1 (D): a bigger replacement image joins the live count
 			if (region.m_vd1_repl_bytes)
@@ -1405,9 +1593,33 @@ namespace vk
 			}
 		}
 
+		// vanillad1: X527.15 TEXREUSE (live): a replacement whose image is still on the card (this section's, or one in the reuse
+		// pool) is not uploaded again. =2 uploads as stock and counts what =1 would have skipped. Not with async uploads (their
+		// images are not reused by stock either)
+		const u32 vd1_reuse = vd1_plan ? vd1::live(vd1::lf::TEXREUSE) : 0u;
+		const bool vd1_reuse_ok = vd1_reuse && !(create_flags & (texture_create_flags::do_not_reuse | texture_create_flags::shareable));
+		const u64 vd1_reuse_key = vd1_reuse_ok ? rsx::vd1_texrepl::reuse_key(*vd1_plan) : 0;
+		m_vd1_reuse_got = 0;
+		m_vd1_reuse_want = vd1_reuse_key;
+		m_vd1_reuse_want_flags = create_flags;
+		if (vd1_reuse_ok)
+		{
+			m_vd1_reuse_stats.asked++;
+			m_vd1_reuse_image = vd1_reuse_take(vd1_reuse_key, create_flags, vd1_reuse != 1);
+		}
+
 		auto section = create_new_texture(cmd, rsx_range, width, height, depth, mipmaps, pitch, gcm_format, context, type, swizzled,
 			rsx::component_order::default_, create_flags);
 		m_vd1_host_shape = {};
+
+		if (m_vd1_reuse_image) // vanillad1: X527.15 TEXREUSE: not used (did not fit): back to the pool
+		{
+			vd1_reuse_put(vd1_reuse_key, create_flags, m_vd1_reuse_image);
+			m_vd1_reuse_stats.put--;
+			m_vd1_reuse_stats.returned++;
+		}
+		m_vd1_reuse_want = 0;
+		const u32 vd1_reused = std::exchange(m_vd1_reuse_got, 0u);
 
 		// vanillad1: X515.1 (C): the range is protected now; the guest bytes must still have the key the replacement was
 		// picked by. If not: a same-size swap uploads the guest's bytes as stock; a bigger image is uploaded and its section
@@ -1422,8 +1634,27 @@ namespace vk
 			else
 			{
 				vd1_plan = nullptr;
+				if (vd1_reused) m_vd1_reuse_stats.stale++; // vanillad1: X527.15 TEXREUSE: the guest's bytes go over it as stock
 			}
 		}
+
+		// vanillad1: X527.15 TEXREUSE: the image holds this replacement already: no upload (=1), or count it (=2)
+		const bool vd1_skip_upload = vd1_plan && vd1_reused && vd1_reuse == 1;
+		if (vd1_plan && vd1_reused)
+		{
+			if (vd1_reuse == 1)
+			{
+				(vd1_reused == 2 ? m_vd1_reuse_stats.hit_pool : m_vd1_reuse_stats.hit_same)++;
+				m_vd1_reuse_stats.skipped_bytes += vd1_plan->image_bytes ? vd1_plan->image_bytes :
+					rsx::vd1_texrepl::chain_bytes(gcm_format, vd1_plan->w, vd1_plan->h, vd1_plan->mips);
+			}
+			else
+			{
+				m_vd1_reuse_stats.would_same++;
+			}
+		}
+		section->m_vd1_reuse_key = (vd1_plan && vd1_reuse_key) ? vd1_reuse_key : 0;
+		section->m_vd1_reuse_flags = create_flags;
 
 		auto image = section->get_raw_texture();
 		image->set_debug_name(fmt::format("Raw Texture @0x%x", rsx_range.start));
@@ -1473,7 +1704,11 @@ namespace vk
 		}
 
 		const u16 layer_count = (type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6 : 1;
-		if (vd1_plan) // vanillad1: X515.1 (B, C): the pack's bytes, host memory, every mip of the image
+		if (vd1_skip_upload)
+		{
+			// vanillad1: X527.15 TEXREUSE: the image already holds these bytes; its layout is moved on first use, as after an upload
+		}
+		else if (vd1_plan) // vanillad1: X515.1 (B, C): the pack's bytes, host memory, every mip of the image
 		{
 			vk::upload_image(cmd, image, vd1_plan->layout, gcm_format, false, 1, image->aspect(),
 				*m_texture_upload_heap, upload_heap_align_default, upload_command_flags | source_is_userptr);
@@ -1749,6 +1984,9 @@ namespace vk
 		m_cached_images.clear();
 		m_cached_memory_size = 0;
 
+		any_released |= !m_vd1_reuse_pool.empty(); // vanillad1: X527.15 TEXREUSE: memory pressure empties the reuse pool too
+		vd1_reuse_drop_all(false);
+
 		any_released |= !m_temporary_subresource_cache.empty();
 		for (auto& e : m_temporary_subresource_cache)
 		{
@@ -1762,6 +2000,8 @@ namespace vk
 
 	void texture_cache::on_frame_end()
 	{
+		vd1_reuse_frame(); // vanillad1: X527.15 TEXREUSE
+
 		trim_sections();
 
 		if (m_storage.m_unreleased_texture_objects >= m_max_zombie_objects)

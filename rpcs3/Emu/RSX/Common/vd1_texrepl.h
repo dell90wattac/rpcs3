@@ -334,6 +334,7 @@ namespace rsx::vd1_texrepl
 		u64 image_bytes = 0;
 		u32 check_index = 0;
 		u64 check_hash = 0;
+		u64 entry_offset = 0; // vanillad1: X527.15 TEXREUSE: the pack entry (its data offset names it)
 		std::vector<u128> storage;
 		std::vector<rsx::subresource_layout> layout;
 		// set by the backend when the guest bytes changed between the hash and the protect; the draw drops the section
@@ -513,8 +514,17 @@ namespace rsx::vd1_texrepl
 		pl.image_bytes = s ? e->length : 0;
 		pl.check_index = key_index;
 		pl.check_hash = key_index ? h_tail : h_own;
+		pl.entry_offset = e->offset;
 		(s ? st.hit_bigger : st.hit_same)++;
 		return true;
+	}
+
+	// vanillad1: X527.15 TEXREUSE: the key of the host image a plan fills: the entry and the image's shape and format (never 0)
+	inline u64 reuse_key(const plan_t& pl)
+	{
+		u64 k = (pl.entry_offset + 1) * 0x9e3779b97f4a7c15ull;
+		k ^= (u64{pl.w} << 48) ^ (u64{pl.h} << 32) ^ (u64{pl.mips} << 16) ^ u64{pl.gcm_format & 0xffff};
+		return k ? k : 1;
 	}
 
 	// The backend: the armed plan when it is for this upload

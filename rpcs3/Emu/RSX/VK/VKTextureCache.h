@@ -57,6 +57,10 @@ namespace vk
 		// vanillad1: X515.1 (C, D): the bytes of a bigger replacement image this section holds (0 = none), counted in
 		// rsx::vd1_texrepl::g_live_bytes until the section is destroyed
 		u64 m_vd1_repl_bytes = 0;
+		// vanillad1: X527.15 TEXREUSE: the pack replacement this section's image holds (0 = none or the guest's bytes) and the
+		// create flags it was made with; set by upload_image_from_cpu, cleared whenever the image is handed new contents
+		u64 m_vd1_reuse_key = 0;
+		u32 m_vd1_reuse_flags = 0;
 
 		using baseclass::cached_texture_section;
 
@@ -589,6 +593,32 @@ namespace vk
 			u64 bytes = 0;
 		};
 		vd1_host_shape_t m_vd1_host_shape{};
+
+		// vanillad1: X527.15 TEXREUSE (live): the images of destroyed sections that held a pack replacement, kept with their
+		// contents by the replacement's key (a bounded pool, newest first, under m_cached_pool_lock), handed back to the next
+		// upload of the same replacement instead of a new image and a new upload
+		struct vd1_reuse_entry_t
+		{
+			u64 key = 0;
+			u32 flags = 0;
+			std::unique_ptr<vk::viewable_image> image;
+		};
+		std::deque<vd1_reuse_entry_t> m_vd1_reuse_pool;
+		u64 m_vd1_reuse_pool_bytes = 0;
+		// one upload_image_from_cpu -> create_new_texture hand-off (RSX thread)
+		u64 m_vd1_reuse_want = 0;
+		u32 m_vd1_reuse_want_flags = 0;
+		std::unique_ptr<vk::viewable_image> m_vd1_reuse_image;
+		u32 m_vd1_reuse_got = 0; // 1 = this section's own image, 2 = the pool's
+		struct vd1_reuse_stats_t
+		{
+			u32 asked = 0, hit_same = 0, hit_pool = 0, would_same = 0, would_pool = 0, put = 0, replaced = 0, evicted = 0, returned = 0, stale = 0;
+			u64 skipped_bytes = 0, last_ms = 0;
+		} m_vd1_reuse_stats{};
+		void vd1_reuse_put(u64 key, u32 flags, std::unique_ptr<vk::viewable_image>& image);
+		std::unique_ptr<vk::viewable_image> vd1_reuse_take(u64 key, u32 flags, bool peek_only);
+		void vd1_reuse_drop_all(bool now);
+		void vd1_reuse_frame();
 
 		void clear();
 
