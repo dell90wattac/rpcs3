@@ -24,7 +24,22 @@ R"(
 #if VD1_QUAD
 #extension GL_KHR_shader_subgroup_clustered : require
 #endif
-layout(local_size_x = 32, local_size_y = 24, local_size_z = 1) in;
+// X527.18 SP15: VD1_EARLY 1 (with VD1_LSH) = lights that cannot reach any pixel of the group leave the list (vd1_unreached)
+#define VD1_EARLY %early
+// X527.18 SP14: VD1_SPLIT 1 = a 32 x 24 tile as three groups of 32 x 8 (the host dispatches 3 x the rows): each group takes
+// the whole tile's depth range (its own row and the two others') and so the same light list, and the quads are 4 pixels of a
+// row: the same result in groups a third the size (finer occupancy steps, a barrier waits for 8 warps, not 24)
+#define VD1_SPLIT %split
+#if VD1_SPLIT
+#define VD1_LYI 8
+#define VD1_NQ 64u
+#define VD1_NI 256u
+#else
+#define VD1_LYI 24
+#define VD1_NQ 192u
+#define VD1_NI 768u
+#endif
+layout(local_size_x = 32, local_size_y = VD1_LYI, local_size_z = 1) in;
 #if VD1_VK
 layout(set = 0, binding = 0, std430) buffer ssbo0 { uint data[]; };
 layout(push_constant) uniform push_block {
@@ -73,8 +88,8 @@ uint word8888(vec4 c)
 
 shared uint s_zmin, s_zmax;
 shared uint s_vis[8];
-shared uint s_qa[192];
-shared uint s_q[3][192];
+shared uint s_qa[VD1_NQ];
+shared uint s_q[3][VD1_NQ];
 #if VD1_QUAD
 shared uint s_qbad;   // X527.18 GL3: a quad of this tile is not one cluster of 4: the barrier path
 #endif
@@ -84,6 +99,61 @@ vec3 P3(uint off) { return vec3(P(off), P(off + 4u), P(off + 8u)); }
 float LF(uint l, uint k) { return uintBitsToFloat(data[o_lt + l * 60u + k]); }
 vec3 L3(uint l, uint k) { return vec3(LF(l, k), LF(l, k + 1u), LF(l, k + 2u)); }
 float TB(uint i) { return uintBitsToFloat(data[o_t + i]); }
+
+// X527.18 SP13: VD1_LSH 1 = the per-light loop walks the tile's visible lights as a compacted list (s_map, in light order)
+// and reads the first VD1_LSH_CAP records from shared memory, copied once a tile (the rest from the buffer): the same words,
+// so the same result; the loop no longer tests every light's bit, nor waits on dependent buffer loads at every light.
+// The loop body reads a record's word k as RX(k) (FX a float, F3X three): with VD1_LSH 0 exactly LF / L3, as before.
+#define VD1_LSH %lsh
+#if VD1_LSH
+#define VD1_LSH_CAP 64u
+shared uint s_map[200];
+shared uint s_rec[64 * 60];
+uint RS(uint ls, uint l, uint k) { return ls < VD1_LSH_CAP ? s_rec[ls * 60u + k] : data[o_lt + l * 60u + k]; }
+#define RX(k) RS(ls, l, (k))
+#else
+#define RX(k) data[o_lt + l * 60u + (k)]
+#endif
+#define FX(k) uintBitsToFloat(RX(k))
+#define F3X(k) vec3(FX(k), FX((k) + 1u), FX((k) + 2u))
+
+#if VD1_EARLY
+shared uint s_keep[8];
+// The box of every position a pixel of the group can reconstruct: pos = cam + depth * ray, ray bilinear in (u, v) over
+// the group's pixel rectangle (its extremes at the rectangle's corners) and depth in the tile's range [zmin, zmax] (the
+// words' low byte cleared: the true maximum is at most 2^-15 above), so each coordinate's extremes are among the four
+// corner rays times the two depths. Nothing per pixel is touched (the per-pixel arithmetic compiles as before).
+void vd1_group_box(float u0, float u1, float v0, float v1, float d0, float d1, out vec3 bmin, out vec3 bmax)
+{
+	const vec3 cam = P3(0x110u);
+	const vec3 A = P3(0xc0u), B = P3(0xd0u), C = P3(0xe0u), D = P3(0xf0u);
+	const vec3 r00 = (A * (1.0 - u0) + B * u0) * (1.0 - v0) + (C * (1.0 - u0) + D * u0) * v0;
+	const vec3 r10 = (A * (1.0 - u1) + B * u1) * (1.0 - v0) + (C * (1.0 - u1) + D * u1) * v0;
+	const vec3 r01 = (A * (1.0 - u0) + B * u0) * (1.0 - v1) + (C * (1.0 - u0) + D * u0) * v1;
+	const vec3 r11 = (A * (1.0 - u1) + B * u1) * (1.0 - v1) + (C * (1.0 - u1) + D * u1) * v1;
+	const vec3 rmin = min(min(r00, r10), min(r01, r11)), rmax = max(max(r00, r10), max(r01, r11));
+	bmin = cam + min(min(d0 * rmin, d0 * rmax), min(d1 * rmin, d1 * rmax));
+	bmax = cam + max(max(d0 * rmin, d0 * rmax), max(d1 * rmin, d1 * rmax));
+}
+// True only when light l gives att = 0 on every pixel of the box: att = sat(|dl| * +0x2c + +0x3c)^2 * (spot, clip and
+// lane factors, none of which can make 0 positive), and with +0x2c < 0 the falloff is 0 wherever |dl| * -k11 >= k15.
+// |dl| >= the box's distance to the light's point (LP; a capsule's point LP + Dn * t, |t| <= |hw|, inside LP +- |Dn| hw)
+// less the rounding of pos, ray and dl (m: 1e-4 of the coordinates' size, ~800 x a few ulps), and a 0.1 % margin on the
+// product. Anything not finite fails a comparison and keeps the light.
+bool vd1_unreached(uint l, vec3 bmin, vec3 bmax)
+{
+	const float k11 = LF(l, 11u), k15 = LF(l, 15u);
+	if (!(k11 < 0.0)) return false;
+	const uint t = data[o_lt + l * 60u + 51u] >> 24;
+	const vec3 LP = L3(l, 8u);
+	const vec3 e = (t >= 2u && t <= 5u) ? abs(L3(l, 52u)) * abs(LF(l, 55u)) : vec3(0.0);
+	const vec3 gap = max(max((LP - e) - bmax, bmin - (LP + e)), vec3(0.0));
+	const vec3 ab = max(abs(bmin), abs(bmax));
+	const float big = max(max(ab.x, ab.y), ab.z) + max(max(abs(LP.x), abs(LP.y)), abs(LP.z)) + max(max(e.x, e.y), e.z);
+	const float dlow = length(gap) - (1e-4 * big + 1e-6);
+	return dlow > 0.0 && (dlow * (-k11)) * 0.999 > k15 + 1e-6;
+}
+#endif
 float sat(float x) { return clamp(x, 0.0, 1.0); }
 float dot3(vec3 a, vec3 b) { return a.z * b.z + (a.y * b.y + a.x * b.x); }
 
@@ -163,10 +233,10 @@ bool visible(uint l, uint t, float X0, float X1, float Y0, float Y1, float zmin,
 }
 
 // 0x09ad8: the ambient's front lobe around the light's axis A.xyz (wrap A.w), colour B.xyz, specular weight B.w, times att
-void fill_lobe(vec3 N, vec3 V, uint mat, float a, float b, float att, uint l, uint o, float kx, float ky, inout vec4 acc)
+void fill_lobe(vec3 N, vec3 V, uint mat, float a, float b, float att, uint l, uint ls, uint o, float kx, float ky, inout vec4 acc)
 {
-	const vec3 A3 = L3(l, o), B3 = L3(l, o + 4u);
-	const float w = LF(l, o + 3u);
+	const vec3 A3 = F3X(o), B3 = F3X(o + 4u);
+	const float w = FX(o + 3u);
 	const vec4 co = lut8(w);
 	const float ndl = dot3(A3, N);
 	const float front = sat(ndl * w + (0.5 - w * 0.5));
@@ -178,7 +248,7 @@ void fill_lobe(vec3 N, vec3 V, uint mat, float a, float b, float att, uint l, ui
 	const float poly = (rr * rr * rr) * co.w + ((rr * rr) * co.z + (rr * co.y + co.x));
 	const uint idx = mat * 896u + i * 28u + uint(sat(poly) * 27.0);
 	const float T = TB(min(idx + 28u, 8959u)) * fr + TB(idx) * (1.0 - fr);
-	acc.a += ((LF(l, o + 7u) * ((T * b) * sat(ndl))) * att) * ky;
+	acc.a += ((FX(o + 7u) * ((T * b) * sat(ndl))) * att) * ky;
 }
 
 bool handled(uint t) { return t <= 5u || t == 8u || t == 9u; }
@@ -220,7 +290,10 @@ void main()
 #endif
 	if (li == 0u) { s_zmin = 0xffffffffu; s_zmax = 0u; }
 	if (li < 8u) s_vis[li] = 0u;
-	if (li < 192u) { s_qa[li] = 0u; s_q[0][li] = 0u; s_q[1][li] = 0u; s_q[2][li] = 0u; }
+#if VD1_EARLY
+	if (li < 8u) s_keep[li] = 0u;
+#endif
+	if (li < VD1_NQ) { s_qa[li] = 0u; s_q[0][li] = 0u; s_q[1][li] = 0u; s_q[2][li] = 0u; }
 #if VD1_QUAD
 	if (li == 0u) s_qbad = 0u;
 #endif
@@ -234,6 +307,25 @@ void main()
 #else
 	const uint zw = data[o_z + pix];
 #endif
+#if VD1_SPLIT
+	// X527.18 SP14: the tile's three 8-row bands: this invocation's column in each (its own word for its own band)
+	const uint trow = gl_WorkGroupID.y / 3u, band = gl_WorkGroupID.y % 3u;
+	for (uint j = 0u; j < 3u; ++j)
+	{
+		const uint yy = trow * 24u + j * 8u + gl_LocalInvocationID.y;
+#if VD1_SCALED
+		if (!(g.x < w && yy < hh)) continue;
+#endif
+#if VD1_IMG
+		const uint zj = j == band ? zw : word8888(texelFetch(img_z, ivec2(int(g.x), int(yy)), 0));
+#else
+		const uint zj = j == band ? zw : data[o_z + yy * w + g.x];
+#endif
+		atomicMin(s_zmin, zj & 0xffffff00u);
+		atomicMax(s_zmax, zj & 0xffffff00u);
+	}
+#else
+	const uint trow = gl_WorkGroupID.y;
 #if VD1_SCALED
 	if (inb)
 	{
@@ -243,6 +335,7 @@ void main()
 #else
 	atomicMin(s_zmin, zw & 0xffffff00u);
 	atomicMax(s_zmax, zw & 0xffffff00u);
+#endif
 #endif
 	barrier();
 	const float zmin = uintBitsToFloat(s_zmin), zmax = uintBitsToFloat(s_zmax);
@@ -274,9 +367,9 @@ void main()
 		const uint t = data[o_lt + li * 60u + 51u] >> 24;
 		const float sx = P(0x80u), sy = P(0x94u), ox = P(0xa0u), oy = P(0xa4u);   // + the projection's off-centre terms
 #if VD1_SCALED
-		const float c0 = float(gl_WorkGroupID.x * 32u) + bx, r0 = float(gl_WorkGroupID.y * 24u) + by;
+		const float c0 = float(gl_WorkGroupID.x * 32u) + bx, r0 = float(trow * 24u) + by;
 #else
-		const float c0 = float(gl_WorkGroupID.x * 32u), r0 = float(gl_WorkGroupID.y * 24u);
+		const float c0 = float(gl_WorkGroupID.x * 32u), r0 = float(trow * 24u);
 #endif
 		const float X0 = (((c0 / float(w)) * 2.0 - 1.0) + ox) / sx, X1 = ((((c0 + 32.0) / float(w)) * 2.0 - 1.0) + ox) / sx;
 		const float Y0 = (oy - (((r0 + 24.0) / float(hh)) * 2.0 - 1.0)) / sy, Y1 = (oy - ((r0 / float(hh)) * 2.0 - 1.0)) / sy;
@@ -335,6 +428,52 @@ void main()
 	atomicOr(s_qa[qi], (neg ? (1u << lane) : 0u) | (nds > 0.0 ? 16u : 0u));
 	barrier();
 	const uint qa = s_qa[qi];
+#if VD1_LSH
+	// X527.18 SP13: the tile's visible lights in order (s_vis is complete since the barrier above), then their records
+	uint vcnt = bitCount(s_vis[0]) + bitCount(s_vis[1]) + bitCount(s_vis[2]) + bitCount(s_vis[3]) +
+		bitCount(s_vis[4]) + bitCount(s_vis[5]) + bitCount(s_vis[6]) + bitCount(s_vis[7]);
+	if (vcnt != 0u)   // the same for the whole group: a group with no light skips the barriers
+	{
+#if VD1_EARLY
+		// X527.18 SP15: a visible light whose falloff cannot reach any position of this group's box is left out of the
+		// list: att = 0 on every pixel. Not for a depth range with a sign bit or not finite (the uint min / max of mixed signs).
+		if (li < n_lights && (s_vis[li >> 5] & (1u << (li & 31u))) != 0u)
+		{
+			bool keep = true;
+			if ((floatBitsToUint(zmax) >> 31) == 0u && zmax < 3.0e38)
+			{
+#if VD1_SCALED
+				const float ub = bx, vb = by;
+#else
+				const float ub = 0.0, vb = 0.0;
+#endif
+				const uint x0 = gl_WorkGroupID.x * 32u, y0 = gl_WorkGroupID.y * uint(VD1_LYI);
+				vec3 bmin, bmax;
+				vd1_group_box((float(x0) + ub) / float(w), (float(x0 + 31u) + ub) / float(w), (float(y0) + vb) / float(hh),
+					(float(y0 + uint(VD1_LYI) - 1u) + vb) / float(hh), zmin, zmax * 1.0001, bmin, bmax);
+				keep = !vd1_unreached(li, bmin, bmax);
+			}
+			if (keep) atomicOr(s_keep[li >> 5], 1u << (li & 31u));
+		}
+		barrier();
+		vcnt = bitCount(s_keep[0]) + bitCount(s_keep[1]) + bitCount(s_keep[2]) + bitCount(s_keep[3]) +
+			bitCount(s_keep[4]) + bitCount(s_keep[5]) + bitCount(s_keep[6]) + bitCount(s_keep[7]);
+#define VD1_LIST s_keep
+#else
+#define VD1_LIST s_vis
+#endif
+		if (li < n_lights && (VD1_LIST[li >> 5] & (1u << (li & 31u))) != 0u)
+		{
+			uint sl = bitCount(VD1_LIST[li >> 5] & ((1u << (li & 31u)) - 1u));
+			for (uint j = 0u; j < (li >> 5); ++j) sl += bitCount(VD1_LIST[j]);
+			s_map[sl] = li;
+		}
+		barrier();
+		const uint nrec = min(vcnt, VD1_LSH_CAP) * 60u;
+		for (uint i = li; i < nrec; i += VD1_NI) s_rec[i] = data[o_lt + s_map[i / 60u] * 60u + i % 60u];
+		barrier();
+	}
+#endif
 	const float front = sat(ndl0 * kF + (0.5 - kF * 0.5)), back = sat((0.5 - kB * 0.5) - ndl0 * kB);
 	const vec3 CF = P3(0x190u) * f0 + P3(0x170u), CB = P3(0x1a0u) * f0 + P3(0x180u);
 	vec4 acc;
@@ -369,16 +508,23 @@ void main()
 	if (dbg == 4u) acc = vec4(hi, lo, d, c / 3.0) * 4.0;
 	if (dbg == 3u) acc = vec4(pos / 64.0, depth / 64.0) * vec4(4.0, 4.0, 4.0, 4.0 / 3.0);
 	uint k = 0u;
+#if VD1_LSH
+	for (uint ls = 0u; ls < (dbg == 0u ? vcnt : 0u); ++ls)
+	{
+		const uint l = s_map[ls];
+#else
 	for (uint l = 0u; l < (dbg == 0u ? n_lights : 0u); ++l)
 	{
 		if ((s_vis[l >> 5] & (1u << (l & 31u))) == 0u) continue;
-		const uint tw = data[o_lt + l * 60u + 51u];
+		const uint ls = 0u;
+#endif
+		const uint tw = RX(51u);
 		const uint t = tw >> 24, ce = (tw >> 8) & 255u, cf = tw & 255u;
-		const vec3 LP = L3(l, 8u);
+		const vec3 LP = F3X(8u);
 		vec3 dl;
 		if (t >= 2u && t <= 5u)
 		{
-			const vec3 Dn = L3(l, 52u); const float hw = abs(LF(l, 55u));
+			const vec3 Dn = F3X(52u); const float hw = abs(FX(55u));
 			const float s0 = ((0.0 - LP.x * Dn.x) - LP.y * Dn.y) - LP.z * Dn.z;
 			const float tp = Dn.z * pos.z + (Dn.y * pos.y + (Dn.x * pos.x + s0));
 			dl = Dn * clamp(tp, -hw, hw) + LP - pos;
@@ -386,17 +532,17 @@ void main()
 		else dl = LP - pos;
 		const float d2 = dot3(dl, dl), rs = inversesqrt(d2);
 		const vec3 Lv = dl * rs;
-		const float fall = sat((rs * d2) * LF(l, 11u) + LF(l, 15u));
+		const float fall = sat((rs * d2) * FX(11u) + FX(15u));
 		float att = fall * fall;
 		if (t == 4u || t == 5u || t == 8u || t == 9u)
 		{
-			const vec3 E = t <= 5u ? L3(l, 56u) : L3(l, 52u);
-			att *= sat((((0.0 - E.x * Lv.x) - E.y * Lv.y) - E.z * Lv.z) * LF(l, 36u) + LF(l, 37u));
+			const vec3 E = t <= 5u ? F3X(56u) : F3X(52u);
+			att *= sat((((0.0 - E.x * Lv.x) - E.y * Lv.y) - E.z * Lv.z) * FX(36u) + FX(37u));
 		}
 		if (t == 1u || t == 3u || t == 5u || t == 9u)   // the odd types: the even type's shape and two clip planes
 		{
-			const float p1 = pos.z * LF(l, 42u) + (pos.y * LF(l, 41u) + (pos.x * LF(l, 40u) + LF(l, 43u)));
-			const float p2 = pos.z * LF(l, 46u) + (pos.y * LF(l, 45u) + (pos.x * LF(l, 44u) + LF(l, 47u)));
+			const float p1 = pos.z * FX(42u) + (pos.y * FX(41u) + (pos.x * FX(40u) + FX(43u)));
+			const float p2 = pos.z * FX(46u) + (pos.y * FX(45u) + (pos.x * FX(44u) + FX(47u)));
 			if (!(p1 > 0.0 && p2 > 0.0)) att = 0.0;
 		}
 		const bool lo_m = (((ce & 15u) >> (3u - lane)) & 1u) != 0u, hi_m = (((ce >> 4) >> (3u - lane)) & 1u) != 0u;
@@ -426,7 +572,7 @@ void main()
 #endif
 			barrier();
 			qb = s_q[q][qi];
-			if (li < 192u) s_q[(q + 2u) % 3u][li] = 0u;
+			if (li < VD1_NQ) s_q[(q + 2u) % 3u][li] = 0u;
 		}
 #else
 		const uint q = k % 3u; k++;
@@ -437,23 +583,23 @@ void main()
 #endif
 		barrier();
 		const uint qb = s_q[q][qi];
-		if (li < 192u) s_q[(q + 2u) % 3u][li] = 0u;   // read last round, written again two rounds on
+		if (li < VD1_NQ) s_q[(q + 2u) % 3u][li] = 0u;   // read last round, written again two rounds on
 #endif
 		if ((qb & 1u) == 0u) continue;
-		const float kx = LF(l, 48u), ky = LF(l, 49u);
+		const float kx = FX(48u), ky = FX(49u);
 		// +0xcf bit 0 (0x05bd4): no N.L gate, back-facing quads still get the +0x30 term
 		if ((qb & 2u) != 0u || (cf & 1u) != 0u)
 		{
 			float Cv, Tb, inv;
 			brdf(N, V, Lv, mat, a, b, Cv, Tb, inv);
 			const float sn = sat(ndl);
-			acc.rgb += ((sn * Cv * L3(l, 16u) + L3(l, 12u)) * att) * kx;
-			acc.a += ((((inv * sn) * Tb) * LF(l, 19u)) * att) * ky;
+			acc.rgb += ((sn * Cv * F3X(16u) + F3X(12u)) * att) * kx;
+			acc.a += ((((inv * sn) * Tb) * FX(19u)) * att) * ky;
 		}
 		// +0xcd bit 0 (0x05c94) / bit 1 (0x05ce0): a fill lobe (0x09ad8) around +0x50 / +0x70, colour +0x60 / +0x80
 		const uint cd = (tw >> 16) & 255u;
-		if ((cd & 1u) != 0u) fill_lobe(N, V, mat, a, b, att, l, 20u, kx, ky, acc);
-		if ((cd & 2u) != 0u) fill_lobe(N, V, mat, a, b, att, l, 28u, kx, ky, acc);
+		if ((cd & 1u) != 0u) fill_lobe(N, V, mat, a, b, att, l, ls, 20u, kx, ky, acc);
+		if ((cd & 2u) != 0u) fill_lobe(N, V, mat, a, b, att, l, ls, 28u, kx, ky, acc);
 	}
 
 	if (mat == 9u) { acc.a = 0.0; lo = 0.0; }   // material 9: no specular (every lit dump pixel: the SPU writes 0 in A and the pair's low half)

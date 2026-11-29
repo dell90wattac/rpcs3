@@ -4214,12 +4214,13 @@ namespace vk
 		}
 	};
 
-	template <bool Scaled, u32 Variant = 0>
-	struct cs_vd1_gpu_light_t : cs_vd1_gpu_light_base
+	// vanillad1: X527.18 round 2: the variant at run time (it was a template argument): bits 0-3 as above, bit 4 VD1_LSH
+	// (live SP13), bit 5 VD1_SPLIT (SP14), bit 6 VD1_EARLY (SP15, only with bit 4)
+	struct cs_vd1_gpu_light_v : cs_vd1_gpu_light_base
 	{
-		cs_vd1_gpu_light_t()
+		cs_vd1_gpu_light_v(bool scaled, u32 variant)
 		{
-			m_img = Variant & 3u;
+			m_img = variant & 3u;
 			ssbo_count = 1;
 			use_push_constants = true;
 			push_constants_size = 48;
@@ -4242,45 +4243,42 @@ namespace vk
 				rsx_log.success("vanillad1: gpu light: the shader from %svd1_gpu_light.glsl (%u bytes)", dir, ::size32(text));
 				m_scaled_ok = text.find("VD1_SCALED") != umax; // vanillad1: X467.2 p28 (b)
 				// vanillad1: X527.18: a variant needs its macros in the file (else its bindings and the host's copies disagree)
-				m_variant_ok = ((Variant & 3u) == 0 || text.find("VD1_IMG") != umax) &&
-					((Variant & 4u) == 0 || text.find("VD1_POWLUT") != umax) &&
-					((Variant & 8u) == 0 || text.find("VD1_QUAD") != umax);
+				m_variant_ok = ((variant & 3u) == 0 || text.find("VD1_IMG") != umax) &&
+					((variant & 4u) == 0 || text.find("VD1_POWLUT") != umax) &&
+					((variant & 8u) == 0 || text.find("VD1_QUAD") != umax) &&
+					((variant & 16u) == 0 || text.find("VD1_LSH") != umax) &&
+					((variant & 32u) == 0 || text.find("VD1_SPLIT") != umax) &&
+					((variant & 64u) == 0 || text.find("VD1_EARLY") != umax);
 				m_src = std::move(text);
 			}
 
 			const std::pair<std::string_view, std::string> syntax_replace[] =
 			{
 				{ "%vk", "1" },
-				{ "%scaled", Scaled ? "1" : "0" }, // vanillad1: X467.2 p28 (b)
-				{ "%img", std::to_string(Variant & 3u) }, // vanillad1: X527.18 GL1
-				{ "%powlut", (Variant & 4u) ? "1" : "0" }, // vanillad1: X527.18 GL2
-				{ "%quad", (Variant & 8u) ? "1" : "0" }, // vanillad1: X527.18 GL3
+				{ "%scaled", scaled ? "1" : "0" }, // vanillad1: X467.2 p28 (b)
+				{ "%img", std::to_string(variant & 3u) }, // vanillad1: X527.18 GL1
+				{ "%powlut", (variant & 4u) ? "1" : "0" }, // vanillad1: X527.18 GL2
+				{ "%quad", (variant & 8u) ? "1" : "0" }, // vanillad1: X527.18 GL3
+				{ "%lsh", (variant & 16u) ? "1" : "0" }, // vanillad1: X527.18 SP13
+				{ "%split", (variant & 32u) ? "1" : "0" }, // vanillad1: X527.18 SP14
+				{ "%early", (variant & 64u) ? "1" : "0" }, // vanillad1: X527.18 SP15
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
 		}
 	};
-	using cs_vd1_gpu_light = cs_vd1_gpu_light_t<false>;
-
-	// vanillad1: X527.18: the task for a variant chosen at run time (the live switches)
-	template <bool Scaled>
-	cs_vd1_gpu_light_base* vd1_gpu_light_task(u32 variant)
+	// vanillad1: X527.18: the task for (scaled, variant), made at its first use and kept in g_compute_tasks under a key of its
+	// own (0x56440000 | scaled << 8 | variant, far above the type indices) so a renderer reset destroys it with the others
+	inline cs_vd1_gpu_light_base* vd1_gpu_light_task(bool scaled, u32 variant)
 	{
-		switch (variant)
+		const u32 key = 0x56440000u | (scaled ? 0x100u : 0u) | (variant & 0xffu);
+		auto& e = g_compute_tasks[key];
+		if (!e)
 		{
-		case 1: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 1>>();
-		case 2: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 2>>();
-		case 4: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 4>>();
-		case 5: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 5>>();
-		case 6: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 6>>();
-		case 8: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 8>>();
-		case 9: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 9>>();
-		case 10: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 10>>();
-		case 12: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 12>>();
-		case 13: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 13>>();
-		case 14: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 14>>();
-		default: return get_compute_task<cs_vd1_gpu_light_t<Scaled, 0>>();
+			e = std::make_unique<cs_vd1_gpu_light_v>(scaled, variant);
+			e->create();
 		}
+		return static_cast<cs_vd1_gpu_light_base*>(e.get());
 	}
 
 	// vanillad1: G-buffer byte on the GPU (X300.7): NV0039's 4 -> 1 gather from the surface's words in scratch: one byte of
@@ -4404,6 +4402,7 @@ namespace
 		u32 sc_frames = 0, sc_mismatch = 0, sc_override = 0, sc_w = 0, sc_h = 0;   // vanillad1: X467.2 p28 (b)
 		u32 zsame = 0, zreload = 0;   // vanillad1: X515.6 p30: lit frames with a stale "same" depth hand-off; reloads VANILLAD1_GPU_LIGHT_ZRELOAD forced
 		u32 gl_img = 0, gl_imgx = 0, gl_lut = 0, gl_quad = 0, gl_noquad = 0, gl_override = 0;   // vanillad1: X527.18: passes per step, declines
+		u32 gl_lsh = 0, gl_split = 0, gl_early = 0;   // vanillad1: X527.18 round 2: passes with SP13 / SP14 / SP15
 		u64 last_ms = 0;
 	} s_vd1_gl;
 
@@ -4424,6 +4423,9 @@ namespace
 			rsx_log.notice("vanillad1: gpu light steps 10s: GL1=%u GL2=%u GL3=%u; passes: images=%u (8-bit byte from the image %u) table=%u quad=%u; "
 				"declined: quad (no subgroup clustered ops)=%u, override shader without the macros=%u",
 				vd1::live(vd1::lf::GL1), vd1::live(vd1::lf::GL2), vd1::live(vd1::lf::GL3), c.gl_img, c.gl_imgx, c.gl_lut, c.gl_quad, c.gl_noquad, c.gl_override);
+		if (vd1::live(vd1::lf::SP13) || vd1::live(vd1::lf::SP14) || vd1::live(vd1::lf::SP15) || c.gl_lsh || c.gl_split) // vanillad1: X527.18 round 2
+			rsx_log.notice("vanillad1: gpu light steps 2 10s: SP13 (light list)=%u SP14 (split tiles)=%u SP15 (unreached lights out)=%u; passes: list=%u split=%u early=%u",
+				vd1::live(vd1::lf::SP13), vd1::live(vd1::lf::SP14), vd1::live(vd1::lf::SP15), c.gl_lsh, c.gl_split, c.gl_early);
 		c = {}; c.last_ms = now;
 		released = 0;
 	}
@@ -4543,7 +4545,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	}
 	// vanillad1: X467.2 p28 (b): a scaled frame: one host size for the three, and a shader that guards a partial tile
 	const bool host_scaled = (W != w || H != h);
-	if (sizes_differ || (host_scaled && !vk::get_compute_task<vk::cs_vd1_gpu_light_t<true>>()->m_scaled_ok))
+	if (sizes_differ || (host_scaled && !vk::vd1_gpu_light_task(true, 0)->m_scaled_ok))
 	{
 		static u32 s_sc_logs = 0;
 		if (s_sc_logs++ < 10)
@@ -4613,16 +4615,25 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 		if (vd1_gl_quad_ok()) gl_variant |= 8u;
 		else c.gl_noquad++;
 	}
-	vk::cs_vd1_gpu_light_base* job = host_scaled ? vk::vd1_gpu_light_task<true>(gl_variant) : vk::vd1_gpu_light_task<false>(gl_variant);
+	// vanillad1: X527.18 round 2 (live): SP13 the tile's visible lights as a list with their records in shared memory; SP14 a
+	// tile as three 32 x 8 groups; SP15 the lights that cannot reach a group left out of its list (it needs the list: SP13 on)
+	if (vd1::live(vd1::lf::SP13) || vd1::live(vd1::lf::SP15)) gl_variant |= 16u;
+	if (vd1::live(vd1::lf::SP14)) gl_variant |= 32u;
+	if (vd1::live(vd1::lf::SP15)) gl_variant |= 64u;
+	vk::cs_vd1_gpu_light_base* job = vk::vd1_gpu_light_task(host_scaled, gl_variant);
 	if (gl_variant && !job->m_variant_ok)
 	{
 		c.gl_override++;
 		gl_variant = 0;
-		job = host_scaled ? vk::vd1_gpu_light_task<true>(0) : vk::vd1_gpu_light_task<false>(0);
+		job = vk::vd1_gpu_light_task(host_scaled, 0);
 	}
 	const u32 gl_img = gl_variant & 3u;
 	const bool gl_lut = (gl_variant & 4u) != 0;   // GL2: c, d from the table the pass fills on the card (the CPU's table unused)
 	if (gl_variant & 8u) c.gl_quad++;              // GL3: the quad gate by subgroup ops (the shader's own fallback is per tile)
+	const u32 gl_rows = (gl_variant & 32u) ? 3u : 1u;   // SP14: three groups a tile row
+	if (gl_variant & 16u) c.gl_lsh++;
+	if (gl_variant & 32u) c.gl_split++;
+	if (gl_variant & 64u) c.gl_early++;
 	// GL1: depth and G-buffer A are read from their surfaces (a dump frame still copies them out for the file); the NV0039
 	// source too, except in a gather-check frame (its copy and the gather run as before); at 2, the light target's copy in goes
 	const bool img_x = gl_img && xs && !gb_check;
@@ -4846,7 +4857,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 	if (!host_scaled)
 	{
 		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, gl_flags, O_LUT / 4, 0u, 0u };
-		job->run(*cmd, w / 32, h / 24, 1);
+		job->run(*cmd, w / 32, (h / 24) * gl_rows, 1);
 	}
 	else
 	{
@@ -4855,7 +4866,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 		// u = (k + 0.5 - 0.5 s) / W, s = W / w (VD1GpuLight.glsl bias_x / bias_y)
 		const f32 bias_x = 0.5f - 0.5f * (static_cast<f32>(W) / static_cast<f32>(w)), bias_y = 0.5f - 0.5f * (static_cast<f32>(H) / static_cast<f32>(h));
 		job->m_pc = { O_Z / 4, O_G / 4, O_M / 4, O_L / 4, O_P / 4, O_LT / 4, O_T / 4, n, gl_flags, O_LUT / 4, std::bit_cast<u32>(bias_x), std::bit_cast<u32>(bias_y) };
-		job->run(*cmd, (W + 31) / 32, (H + 23) / 24, 1);
+		job->run(*cmd, (W + 31) / 32, ((H + 23) / 24) * gl_rows, 1);
 		c.sc_frames++;
 		c.sc_w = W;
 		c.sc_h = H;
