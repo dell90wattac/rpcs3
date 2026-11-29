@@ -203,6 +203,10 @@ namespace vk
 				m_buffer_view_pool.size() >= m_cache_size;
 		}
 
+		// vanillad1: X527.17c DYNUBO: this set's layout has no update-after-bind binding, so its writes are never deferred
+		// past a bind (init() keeps the device's mask out); set before the set's first use
+		void vd1_no_update_after_bind() { m_vd1_no_uab = true; m_update_after_bind_mask = 0; }
+
 		// Temporary storage accessors
 		const rsx::simple_array<WriteDescriptorSetT> peek() const { return m_pending_writes; }
 		u64 cache_id() const { return m_storage_cache_id; }
@@ -216,6 +220,7 @@ namespace vk
 		u64 m_update_after_bind_mask = 0;
 		u64 m_push_type_mask = 0;
 		bool m_in_use = false;
+		bool m_vd1_no_uab = false;  // vanillad1: X527.17c DYNUBO
 		u32 m_cache_size = static_cast<u32>(max_cache_size); // flush threshold; init() lowers it
 
 		shared_mutex m_storage_lock;
@@ -236,6 +241,8 @@ namespace vk
 		void flush();
 		void destroy();
 
-		VkDescriptorSetLayout create_layout(const rsx::simple_array<VkDescriptorSetLayoutBinding>& bindings);
+		// vanillad1: X527.17c DYNUBO: no_update_after_bind = no binding updatable after bind and no UPDATE_AFTER_BIND_POOL
+		// layout flag (a layout with that flag may hold no *_DYNAMIC binding: VkDescriptorSetLayoutCreateInfo's rule)
+		VkDescriptorSetLayout create_layout(const rsx::simple_array<VkDescriptorSetLayoutBinding>& bindings, bool no_update_after_bind = false);
 	}
 }

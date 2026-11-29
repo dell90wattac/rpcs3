@@ -72,7 +72,7 @@ namespace vk
 			g_fxo->get<dispatch_manager>().destroy();
 		}
 
-		VkDescriptorSetLayout create_layout(const rsx::simple_array<VkDescriptorSetLayoutBinding>& bindings)
+		VkDescriptorSetLayout create_layout(const rsx::simple_array<VkDescriptorSetLayoutBinding>& bindings, bool no_update_after_bind)
 		{
 			VkDescriptorSetLayoutCreateInfo infos = {};
 			infos.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -83,7 +83,7 @@ namespace vk
 			rsx::simple_array<VkDescriptorBindingFlags> binding_flags;
 			VkFlags layout_flags = 0;
 
-			const auto deferred_mask = g_render_device->get_descriptor_update_after_bind_support();
+			const auto deferred_mask = no_update_after_bind ? u64{0} : g_render_device->get_descriptor_update_after_bind_support();
 			binding_flags.resize(::size32(bindings));
 
 			for (u32 i = 0; i < binding_flags.size(); ++i)
@@ -372,7 +372,7 @@ namespace vk
 			m_buffer_info_pool.reserve(m_cache_size + max_overflow_size);
 
 			m_in_use = true;
-			m_update_after_bind_mask = g_render_device->get_descriptor_update_after_bind_support();
+			m_update_after_bind_mask = m_vd1_no_uab ? u64{0} : g_render_device->get_descriptor_update_after_bind_support();
 		}
 		else if (m_push_type_mask & ~m_update_after_bind_mask)
 		{

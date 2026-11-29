@@ -174,6 +174,17 @@ namespace vk
 			VkDescriptorSet vd1_mru_lookup(u32 mode, u64& hash, bool& cacheable);
 			void vd1_mru_record(u64 hash);
 
+			// vanillad1: X527.17c, SP17=2's miss reasons: the slots of the last set this table committed or reused
+			std::vector<descriptor_slot_t> m_vd1_prev_slots;
+			void vd1_why(u64 gen);
+			std::string_view vd1_slot_name(u32 slot) const;
+
+			// vanillad1: X527.17c DYNUBO (SP19, read when the program's layout is made): the uniform buffers as
+			// UNIFORM_BUFFER_DYNAMIC, a bind's buffer offset passed at vkCmdBindDescriptorSets instead of written in the set
+			bool m_vd1_dyn = false;
+			std::vector<s32> m_vd1_dyn_index;       // binding -> its place among the dynamic offsets; -1: not dynamic
+			std::vector<u32> m_vd1_dyn_offsets;     // the offsets, in binding order (Vulkan's order within the set)
+
 			void init(VkDevice dev);
 			void destroy();
 
@@ -239,6 +250,8 @@ namespace vk
 			bool has_uniform(program_input_type type, std::string_view uniform_name);
 			std::pair<u32, u32> get_uniform_location(::glsl::program_domain domain, program_input_type type, std::string_view uniform_name);
 
+			void vd1_dynubo_decide(); // vanillad1: X527.17c DYNUBO (SP19): this program's uniform buffers dynamic or not
+
 			void bind_uniform(const VkDescriptorImageInfoEx& image_descriptor, u32 set_id, u32 binding_point);
 			void bind_uniform(const VkDescriptorBufferInfoEx& buffer_descriptor, u32 set_id, u32 binding_point);
 			void bind_uniform(const VkDescriptorBufferViewEx& buffer_view, u32 set_id, u32 binding_point);
@@ -253,5 +266,9 @@ namespace vk
 		// commits that needed a set, hits (reused, or would-be under SP17=2), misses, an equal set of a retired subpool, uncacheable
 		enum vd1_dsmru_stat : u32 { dsmru_commits, dsmru_hits, dsmru_misses, dsmru_stale, dsmru_uncacheable, dsmru_count };
 		extern u64 g_vd1_dsmru[dsmru_count];
+
+		// vanillad1: X527.17c: SP17=2's miss reasons and DYNUBO's counters, as the 10-s lines' text (read and zeroed)
+		std::string vd1_dsmru_why_take();
+		std::string vd1_dynubo_take();
 	}
 }

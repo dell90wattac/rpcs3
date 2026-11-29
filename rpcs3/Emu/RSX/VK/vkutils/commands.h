@@ -74,6 +74,8 @@ namespace vk
 
 		// State cache
 		mutable std::array<VkDescriptorSet, 2> m_bound_descriptor_sets {{ VK_NULL_HANDLE }};
+		mutable std::array<u32, 16> m_vd1_bound_offsets{};  // vanillad1: X527.17c DYNUBO: the last bind's dynamic offsets
+		mutable u32 m_vd1_bound_offsets_n = 0;
 		mutable std::array<VkPipeline, 2> m_bound_pipelines{{ VK_NULL_HANDLE }};
 
 		void clear_state_cache();

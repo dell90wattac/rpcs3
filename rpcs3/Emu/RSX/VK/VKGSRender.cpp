@@ -3405,8 +3405,19 @@ void VKGSRender::vd1_subn_on_submit()
 		rsx_log.notice("vanillad1: DSMRU 10s: SP17=%u commits %llu hits %llu (%.1f %%) misses %llu stale-gen %llu uncacheable %llu",
 			vd1_ds, commits, d[g::dsmru_hits], commits ? 100.0 * static_cast<double>(d[g::dsmru_hits]) / static_cast<double>(commits) : 0.0,
 			d[g::dsmru_misses], d[g::dsmru_stale], d[g::dsmru_uncacheable]);
+		if (vd1_ds == 2) // vanillad1: X527.17c: why each commit was needed (VKProgramPipeline.cpp vd1_why)
+		{
+			if (const std::string why = g::vd1_dsmru_why_take(); !why.empty())
+			{
+				rsx_log.notice("vanillad1: DSMRU why 10s: %s", why);
+			}
+		}
 	}
 	std::fill(std::begin(vk::glsl::g_vd1_dsmru), std::end(vk::glsl::g_vd1_dsmru), u64{0});
+	if (const u32 vd1_du = vd1::live(vd1::lf::SP19)) // vanillad1: X527.17c DYNUBO (VKProgramPipeline.cpp)
+	{
+		rsx_log.notice("vanillad1: DYNUBO 10s: SP19=%u %s", vd1_du, vk::glsl::vd1_dynubo_take());
+	}
 
 	s = {};
 	s.last_ms = now;
