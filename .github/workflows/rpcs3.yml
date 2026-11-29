@@ -328,7 +328,7 @@ jobs:
             srcs="$srcs"$'\n'"$(grep -rl --include=*.cpp -F "$(basename "$h")\"" rpcs3 | head -4 || true)"
           done
           : > precheck.txt
-          for f in $(echo "$srcs" | grep . | sort -u | head -16); do
+          for f in $(echo "$srcs" | grep . | sort -u | head -48); do
             rel=${f#rpcs3/}
             win=$(echo "$rel" | tr '/' '\\')
             proj=$(grep -l -F "Include=\"$win\"" rpcs3/*.vcxproj | head -1 || true)
