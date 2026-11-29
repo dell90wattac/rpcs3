@@ -3750,6 +3750,111 @@ namespace vd1_asr
 	}
 }
 
+// vanillad1 (X527.16): the game's SPU JobQueue kernel (`jobqueue_kernel_spuimage`, EBOOT 0x01475c00, 0x25b0 bytes, run at
+// LS 0x4000; re/notes/X527.16/idle_loop.md, local). It reads each queue's job count with an atomic-load helper (a GETLLAR
+// issued at LS 0x4e84, then an unchanged PUTLLC at 0x4ea4) and, after a successful pop, takes the job by decrementing that
+// count with an atomic-decrement helper (a PUTLLC issued at LS 0x4e18) on the same line. Only pc and the line are used: the
+// recompiler stores pc before an atomic MFC command but not the registers. The kernel is resident when three of its code
+// words match (a job image can be loaded over LS 0x4000).
+//   DLYSPU=n: each job the kernel takes is lengthened by n x 10 us of busy-wait, right after the take (before the job runs,
+//   outside every lock), so the frame rate's fall per ms added says what a ms of SPU job time is worth. 0 = stock; n is
+//   capped at 1000 (10 ms). The SPU is marked waiting while it waits (it touches no memory), so a suspend never waits for it.
+//   10-s line "vanillad1: dlyspu 10s": jobs taken (all SPUs), the time added.
+namespace vd1_jq
+{
+	constexpr u32 ls_load_getllar = 0x4e84; // the atomic-load helper's GETLLAR (its MFC_Cmd write)
+	constexpr u32 ls_load_putllc = 0x4ea4;  // the same helper's unchanged PUTLLC
+	constexpr u32 ls_dec_putllc = 0x4e18;   // the atomic-decrement helper's PUTLLC
+
+	static bool kernel_resident(const spu_thread& spu)
+	{
+		// The delay function's count 2400 (LS 0x4074) and the two helpers' MFC_Cmd writes
+		return spu._ref<u32>(0x4074) == 0x4084b004u && spu._ref<u32>(ls_dec_putllc) == 0x21a00a8du && spu._ref<u32>(ls_load_getllar) == 0x21a00a8cu;
+	}
+
+	struct thread_state
+	{
+		u32 load_line; // the line of this SPU's last count read since its last job taken (0 = none)
+		u64 jobs, delay_us, n;
+	};
+
+	static thread_local thread_state t_s{};
+	static atomic_t<u64> s_jobs{0}, s_delay_us{0}, s_last_us{0};
+
+	static void flush_dly()
+	{
+		if (++t_s.n % 64)
+		{
+			return;
+		}
+
+		s_jobs += std::exchange(t_s.jobs, 0);
+		s_delay_us += std::exchange(t_s.delay_us, 0);
+
+		const u64 now = get_system_time();
+		const u64 last = s_last_us.load();
+
+		if (!last)
+		{
+			s_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		const u64 jobs = s_jobs.exchange(0);
+		const u64 us = s_delay_us.exchange(0);
+		const double secs = (now - last) / 1e6;
+
+		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u (%u us a job), jobs taken %llu (%.0f a second), added %.1f ms (%.2f ms a second, %.1f us a job) (%.1f s)",
+			vd1::live(vd1::lf::DLYSPU), std::min<u32>(vd1::live(vd1::lf::DLYSPU), 1000) * 10, jobs, jobs / secs, us / 1000., us / 1000. / secs, jobs ? 1. * us / jobs : 0., secs);
+	}
+
+	// GETLLAR: remember the line of a count read (a job take decrements the same line)
+	static void on_getllar(const spu_thread& spu, u32 line)
+	{
+		if (spu.pc == ls_load_getllar && kernel_resident(spu))
+		{
+			t_s.load_line = line;
+		}
+	}
+
+	// A PUTLLC that succeeded: a job take when it is the decrement of the line the last count read was on
+	static void on_putllc_ok(spu_thread& spu, u32 line)
+	{
+		if (spu.pc != ls_dec_putllc || !t_s.load_line || line != t_s.load_line || !kernel_resident(spu))
+		{
+			return;
+		}
+
+		// The job's own counter and the mutex's count are decremented by the same helper later: never a take
+		t_s.load_line = 0;
+		t_s.jobs++;
+
+		if (const u32 n = vd1::live(vd1::lf::DLYSPU))
+		{
+			const u64 want = std::min<u32>(n, 1000) * u64{10};
+			const u64 t0 = get_system_time();
+			u64 now = t0;
+
+			spu.state += cpu_flag::wait;
+
+			while (now - t0 < want && !spu.is_stopped())
+			{
+				utils::busy_wait(300);
+				now = get_system_time();
+			}
+
+			t_s.delay_us += now - t0;
+		}
+
+		flush_dly();
+	}
+}
+
 bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 {
 	perf_meter<"PUTLLC-"_u64> perf0;
@@ -4707,6 +4812,12 @@ bool spu_thread::process_mfc_cmd()
 		const u32 addr = ch_mfc_cmd.eal & -128;
 		const auto& data = vm::_ref<spu_rdata_t>(addr);
 
+		// vanillad1 (X527.16): the JobQueue kernel's count reads (DLYSPU)
+		if (vd1::live(vd1::lf::DLYSPU)) [[unlikely]]
+		{
+			vd1_jq::on_getllar(*this, addr);
+		}
+
 		if (addr == last_faddr)
 		{
 			// TODO: make this configurable and possible to disable
@@ -5230,6 +5341,12 @@ bool spu_thread::process_mfc_cmd()
 					spurs_waited = false;
 					spurs_entered_wait = false;
 				}
+			}
+
+			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU); the test_stopped below ends the wait state
+			if (vd1::live(vd1::lf::DLYSPU)) [[unlikely]]
+			{
+				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128);
 			}
 		}
 		else
