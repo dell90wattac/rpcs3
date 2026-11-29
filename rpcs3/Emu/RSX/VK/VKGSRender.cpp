@@ -2188,6 +2188,44 @@ static void vd1_lbar_log()
 	vd1_lbar_stats::dup_flushes = 0;
 }
 
+// vanillad1: X527 LBLD (live): counters, RSX thread only; one "vanillad1: lbld 10s" line every 10 s while the switch is on
+namespace vd1_lbld_stats
+{
+	static u32 done = 0, would = 0, routed = 0, drains = 0;
+	static u64 drain_us = 0, last_ms = 0;
+}
+
+// The decision of one release (log line every 10 s), or with is_drain the time a drain =1 would have skipped took
+static void vd1_lbld_note(u32 mode, bool is_done, bool is_would, bool is_routed, u64 waited_us, bool is_drain = false)
+{
+	namespace s = vd1_lbld_stats;
+
+	if (is_drain)
+	{
+		s::drains++;
+		s::drain_us += waited_us;
+		return;
+	}
+
+	if (is_done) s::done++;
+	if (is_would) s::would++;
+	if (is_routed) s::routed++;
+
+	const u64 now = get_system_time() / 1000;
+	if (!s::last_ms)
+	{
+		s::last_ms = now;
+	}
+	else if (now - s::last_ms >= 10'000)
+	{
+		rsx_log.notice("vanillad1: lbld 10s: LBLD=%u texture-read releases with the loads done %u, older labels still on the card %u, "
+			"routed into a batch %u; drains timed %u, %.1f ms", mode, s::done, s::would, s::routed, s::drains, s::drain_us / 1000.);
+		s::done = s::would = s::routed = s::drains = 0;
+		s::drain_us = 0;
+		s::last_ms = now;
+	}
+}
+
 bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
 {
 	if (!backend_config.supports_host_gpu_labels)
@@ -2211,14 +2249,30 @@ bool VKGSRender::release_GCM_label(u32 type, u32 address, u32 args)
 	}
 	const u32 vd1_n = vd1_unbatched ? 0u : vd1_label_batch_n();
 	m_vd1_label_n = vd1_label_batch_n();
-	const bool vd1_texread_batched = vd1_n && m_vd1_label_cb && type == NV4097_TEXTURE_READ_SEMAPHORE_RELEASE && host_ctx->texture_loads_completed();
+
+	// vanillad1: X527 LBLD (live): a texture-read release with every texture load done but older host labels still on the card
+	// (stock: spin in drain_label_queue until the card reaches them, then the CPU writes this one: 3.1 % of the RSX thread in the
+	// fight, X527) goes into a label batch instead (batching on only, VANILLAD1_LABEL_BATCH / LABEL): its write lands behind those
+	// labels in queue order, as the drain's order promises, and the thread does not wait. =2 runs stock and counts the releases
+	// =1 would route, with the time their drain took.
+	const u32 vd1_lbld = vd1::live(vd1::lf::LBLD);
+	const bool vd1_texread_done = type == NV4097_TEXTURE_READ_SEMAPHORE_RELEASE && host_ctx->texture_loads_completed();
+	const bool vd1_lbld_would = vd1_lbld && vd1_texread_done && vd1_n && !m_vd1_label_cb && !host_ctx->in_flight_commands_completed();
+	const bool vd1_lbld_route = vd1_lbld_would && vd1_lbld == 1;
+	const bool vd1_texread_batched = (vd1_n && m_vd1_label_cb && vd1_texread_done) || vd1_lbld_route;
+	if (vd1_lbld)
+	{
+		vd1_lbld_note(vd1_lbld, vd1_texread_done, vd1_lbld_would, vd1_lbld_route, 0);
+	}
 
 	if (type == NV4097_TEXTURE_READ_SEMAPHORE_RELEASE && host_ctx->texture_loads_completed() && !vd1_texread_batched)
 	{
 		// All texture loads already seen by the host GPU
 		// Wait for all previously submitted labels to be flushed
 		vk::vd1_cs_help_drain(); // vanillad1: X527 C1 (CSUB): the labels' command buffers reach the queue first
+		const u64 vd1_d0 = vd1_lbld_would ? get_system_time() : 0; // vanillad1: X527 LBLD=2: the wait =1 would skip
 		{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_drain); m_host_dma_ctrl->drain_label_queue(); } // vanillad1: RSX timers (P3)
+		if (vd1_lbld_would) vd1_lbld_note(vd1_lbld, false, false, false, get_system_time() - vd1_d0, true);
 		if (m_vd1_ltrace) [[unlikely]] vd1_ltrace('C', type, address, args); // vanillad1: label safety (X421)
 		return false;
 	}
