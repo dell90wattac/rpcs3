@@ -39,6 +39,10 @@ on:
         type: boolean
         required: false
         default: false
+      extra_cl:
+        description: 'vanillad1 (X527.17): extra cl options (e.g. "/GS- /Ob3") for one more exe, artefact "RPCS3 for Windows (MSVC, exp)" (rpcs3, emucore, VKGSRender only); empty = no such job'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -402,6 +406,7 @@ jobs:
         env:
           VD1_AVX2: ${{ github.event_name == 'workflow_dispatch' && inputs.avx2 || false }}
           VD1_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.pgo || 'off' }}
+          VD1_EXTRA_CL: ${{ github.event_name == 'workflow_dispatch' && inputs.extra_cl || '' }}
         run: |
           # The clang job (Windows_Build_Clang): upstream's two entries on RPCS3/rpcs3; on the fork it runs only with
           # clang=true, X64 only (cflags empty = upstream's x86-64 baseline), plus x86-64-v3 (AVX2, FMA, BMI2) with avx2=true.
@@ -429,6 +434,11 @@ jobs:
               m="$m"',{"id":"avx2-pgo","label":", AVX2, PGO","suffix":"_avx2_pgo","extra":"/p:VD1_ARCH=AVX2 /p:VD1_PGO=use -fl -flp:Verbosity=normal","pgo":"use","prof":"avx2"}'
             fi
           fi
+          # extra_cl: one more exe with those cl options appended in rpcs3, emucore and VKGSRender (ci_only.targets reads
+          # the job's VD1_EXTRA_CL environment variable as an msbuild property; jq quotes whatever the input holds)
+          if [ -n "$VD1_EXTRA_CL" ]; then
+            m="$m,$(jq -cn --arg x "$VD1_EXTRA_CL" '{id:"exp",label:", exp",suffix:"_exp",extra:"",pgo:"",prof:"",extra_cl:$x}')"
+          fi
           echo "matrix={\"include\":[$m]}" >> "$GITHUB_OUTPUT"
           echo "Windows builds: [$m]" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -442,6 +452,7 @@ jobs:
     name: RPCS3 Windows${{ matrix.label }}
     runs-on: windows-2025-vs2026
     env:
+      VD1_EXTRA_CL: ${{ matrix.extra_cl }}
       COMPILER: msvc
       QT_VER_MAIN: '6'
       QT_VER: '6.11.2'

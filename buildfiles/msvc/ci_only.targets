@@ -24,6 +24,14 @@
       <ForcedIncludeFiles>$(MSBuildThisFileDirectory)vd1_isa_avx2.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
     </ClCompile>
   </ItemDefinitionGroup>
+  <!-- vanillad1 (X527.17): VD1_EXTRA_CL (the workflow input extra_cl, as an environment variable of the "exp" job only):
+       cl options appended last, so they win over the defaults (e.g. /GS- /Ob3), in rpcs3, emucore and VKGSRender (the RSX
+       thread's draw path). Empty (every other job) = nothing here changes. -->
+  <ItemDefinitionGroup Condition="'$(VD1_EXTRA_CL)'!='' and ('$(MSBuildProjectName)'=='rpcs3' or '$(MSBuildProjectName)'=='emucore' or '$(MSBuildProjectName)'=='VKGSRender')">
+    <ClCompile>
+      <AdditionalOptions>%(AdditionalOptions) $(VD1_EXTRA_CL)</AdditionalOptions>
+    </ClCompile>
+  </ItemDefinitionGroup>
   <!-- vanillad1 (X527.17 D1): profile-guided optimisation of rpcs3.exe, msbuild /p:VD1_PGO=instrument or /p:VD1_PGO=use.
        The compile is the same /GL compile as always (so ccache still answers); only the rpcs3 exe's LTCG link changes, and
        every /GL object it links (emucore, the renderers, asmjit, zlib, zstd, ...) takes part. Not reached: the cmake-built
