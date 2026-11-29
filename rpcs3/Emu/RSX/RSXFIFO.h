@@ -189,6 +189,22 @@ namespace rsx
 			void read(register_pair& data);
 			inline bool read_unsafe(register_pair& data);
 			bool skip_methods(u32 count);
+
+			// vanillad1: X527.17 FCHAIN (live SP18): the next packet's header read the way read() reads a plain method packet,
+			// only when it is one (no flow control, no NOP, no memwatch) and every word of it lies before put. 0 = taken (commit:
+			// the state read() leaves; else only data and *count, nothing changed), else the reason it is left to read()
+			enum vd1_chain_reason : u32
+			{
+				vd1_chain_ok = 0,
+				vd1_chain_memwatch,
+				vd1_chain_empty,
+				vd1_chain_unmapped,
+				vd1_chain_flow,
+				vd1_chain_nop,
+				vd1_chain_bounds,
+				vd1_chain_reasons
+			};
+			u32 vd1_chain(register_pair& data, bool commit, u32& count);
 		};
 	}
 }

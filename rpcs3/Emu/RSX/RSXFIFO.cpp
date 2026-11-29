@@ -518,6 +518,80 @@ namespace rsx
 			data.set(m_cmd & 0xfffc, vm::read32(m_args_ptr));
 		}
 
+		// vanillad1: X527.17 FCHAIN (live SP18): read()'s path for a plain method packet in Fast mode (the caller checks the mode),
+		// step for step: the same put read (read_put<true>, which also clears put's low bits as read() does), the same
+		// translations and loads. Called only with no packet open (m_remaining_commands == 0, get at the next header). Every
+		// case read() treats otherwise is declined, and so is a packet whose words reach put (read() would wait in inc_get
+		// or stop inside the packet): put - get > 4 * count is exactly "no word of it is at put" (put is 4-aligned).
+		u32 FIFO_control::vd1_chain(register_pair& data, bool commit, u32& count)
+		{
+			if (m_memwatch_addr)
+			{
+				return vd1_chain_memwatch;
+			}
+
+			const u32 put = read_put();
+
+			if (put == m_internal_get)
+			{
+				return vd1_chain_empty;
+			}
+
+			const u32 addr = m_iotable->get_addr(m_internal_get);
+
+			if (addr == umax)
+			{
+				return vd1_chain_unmapped;
+			}
+
+			const u32 cmd = vm::read32(addr);
+
+			if (cmd & RSX_METHOD_NON_METHOD_CMD_MASK)
+			{
+				return vd1_chain_flow;
+			}
+
+			count = (cmd >> 18) & 0x7ff;
+
+			if (!count)
+			{
+				return vd1_chain_nop;
+			}
+
+			if (put - m_internal_get <= 4 * count)
+			{
+				return vd1_chain_bounds;
+			}
+
+			const u32 args = m_iotable->get_addr(m_internal_get + 4);
+
+			if (args == umax)
+			{
+				return vd1_chain_unmapped;
+			}
+
+			if (!commit)
+			{
+				data.set(cmd & 0xfffc, vm::read32(args));
+				return vd1_chain_ok;
+			}
+
+			// What read() leaves: m_cmd, the readback parameters when count > 1, get past the header, the args pointer
+			m_cmd = cmd;
+
+			if (count > 1)
+			{
+				m_command_reg = m_cmd & 0xfffc;
+				m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
+				m_remaining_commands = count - 1;
+			}
+
+			m_internal_get += 4;
+			m_args_ptr = args;
+			data.set(m_cmd & 0xfffc, vm::read32(m_args_ptr));
+			return vd1_chain_ok;
+		}
+
 		// vanillad1: flatten repeat draws (P8): VANILLAD1_FLATTEN=1 keeps the flattener open across the game's constant
 		// uploads between two draws of one mesh (the game instances by hand)
 		bool vd1_flatten_enabled()
@@ -783,6 +857,66 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X527.17 FCHAIN (live SP18). Between two plain method packets stock returns from run_FIFO to on_task's loop and
+	// comes back through run_FIFO's preamble and FIFO_control::read() (together ~6 % of the RSX thread at the plaza and the gate,
+	// spread over ~60 instructions each: X527.17 rsx_mining.md / fifo note). SP18=1: at a packet's end, when on_task's next
+	// iteration would do nothing but call run_FIFO again (no stop or pause flag, no sync point request, not the 64th cycle's
+	// local task, no engine interrupt, the profiler off, the puller running, Fast mode, B7 unchanged), get is released as stock
+	// releases it, the cycle counter steps as on_task steps it, and the next header is read by vd1_chain (read()'s steps for a
+	// plain packet, declined for anything else); the same loop body then runs the same handlers in the same order with the
+	// same arguments. SP18=2 = check: stock runs, and at each packet end the shadow decode's prediction is compared with what
+	// read() reads next. 0 = stock (one live-flag load a packet end).
+	namespace
+	{
+		struct vd1_fchain_stats
+		{
+			u64 points = 0;   // packet ends seen with the switch on
+			u64 taken = 0;
+			u64 mid = 0;      // read_unsafe stopped inside a packet (put reached)
+			u64 thread = 0;   // on_task would do more than call run_FIFO (flags, sync point, 64th cycle, interrupt, profiler, mode)
+			u64 why[FIFO::FIFO_control::vd1_chain_reasons] = {};
+			u64 compared = 0; // SP18=2
+			u64 differ = 0;
+			u64 last_us = 0;
+
+			bool shadow_valid = false;
+			FIFO::register_pair shadow{};
+			u32 shadow_count = 0;
+			u32 shadow_get = 0;
+		};
+
+		vd1_fchain_stats s_vd1_fc;
+
+		void vd1_fchain_log(u32 mode)
+		{
+			auto& s = s_vd1_fc;
+			const u64 now = get_system_time();
+			if (!s.last_us)
+			{
+				s.last_us = now;
+				return;
+			}
+			if (now - s.last_us < 10'000'000)
+			{
+				return;
+			}
+			using F = FIFO::FIFO_control;
+			rsx_log.notice("vanillad1: FCHAIN 10s: SP18=%u packet ends %llu, chained %llu; declined: inside a packet %llu, loop work %llu, memwatch %llu, "
+				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu",
+				mode, s.points, s.taken, s.mid, s.thread, s.why[F::vd1_chain_memwatch], s.why[F::vd1_chain_empty], s.why[F::vd1_chain_unmapped],
+				s.why[F::vd1_chain_flow], s.why[F::vd1_chain_nop], s.why[F::vd1_chain_bounds], s.compared, s.differ);
+			const bool keep_shadow = s.shadow_valid;
+			const auto shadow = s.shadow;
+			const u32 shadow_count = s.shadow_count, shadow_get = s.shadow_get;
+			s = {};
+			s.last_us = now;
+			s.shadow_valid = keep_shadow;
+			s.shadow = shadow;
+			s.shadow_count = shadow_count;
+			s.shadow_get = shadow_get;
+		}
+	}
+
 	void thread::run_FIFO()
 	{
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
@@ -800,6 +934,24 @@ namespace rsx
 		FIFO::register_pair command;
 		fifo_ctrl->read(command);
 		const auto cmd = command.reg;
+
+		// vanillad1: X527.17 FCHAIN check mode (SP18=2): the packet the shadow decode predicted at the last packet's end must be the
+		// one read() just read (method, first argument, word count, position)
+		if (s_vd1_fc.shadow_valid) [[unlikely]]
+		{
+			s_vd1_fc.shadow_valid = false;
+			s_vd1_fc.compared++;
+			const u32 count = (cmd & (0xffff0000 | RSX_METHOD_NON_METHOD_CMD_MASK)) ? 0u : fifo_ctrl->get_remaining_args_count() + 1;
+			if (cmd != s_vd1_fc.shadow.reg || command.value != s_vd1_fc.shadow.value || count != s_vd1_fc.shadow_count ||
+				fifo_ctrl->get_pos() != s_vd1_fc.shadow_get + 4)
+			{
+				if (s_vd1_fc.differ++ < 8)
+				{
+					rsx_log.error("vanillad1: FCHAIN check: at io 0x%x read() gave reg 0x%x value 0x%x count %u, the shadow reg 0x%x value 0x%x count %u",
+						s_vd1_fc.shadow_get, cmd, command.value, count, s_vd1_fc.shadow.reg, s_vd1_fc.shadow.value, s_vd1_fc.shadow_count);
+				}
+			}
+		}
 
 		// vanillad1: flatten repeat draws (P8): the draw words after the BEGIN just read, merged the way draw_clause::append does: one range
 		// (first << 32 | count), or 0 if there is anything else, a gap, more than 256 packets, or FIFO data not yet put
@@ -1067,6 +1219,69 @@ namespace rsx
 			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
 		}
 
+		// vanillad1: X527.17 FCHAIN (live SP18): at a packet's end (read_unsafe gave nothing), the next plain packet without leaving
+		// run_FIFO; see vd1_fchain_stats above for what makes it the same as stock's way round
+		auto vd1_fchain_next = [&](FIFO::register_pair& next) -> bool
+		{
+			const u32 mode = vd1::live(vd1::lf::SP18);
+			if (!mode)
+			{
+				return false;
+			}
+
+			auto& s = s_vd1_fc;
+			if ((++s.points & 4095) == 0)
+			{
+				vd1_fchain_log(mode);
+			}
+
+			if (fifo_ctrl->get_remaining_args_count())
+			{
+				s.mid++;
+				return false;
+			}
+
+			// on_task's next iteration must be nothing but the call (test_stopped, the pause lock, the sync point, the local task
+			// on every 64th cycle or an engine interrupt, the profiler's timer); run_FIFO's preamble nothing (B7, Fast mode); the
+			// puller running (else run_FIFO would book idle time first)
+			if (state || external_interrupt_lock || sync_point_request || (m_cycles_counter & 63) == 0 || m_eng_interrupt_mask ||
+				m_profiler.enabled || performance_counters.state != FIFO::state::running || g_cfg.core.rsx_fifo_accuracy ||
+				vd1::live(vd1::lf::B7) != s_vd1_fifo_live)
+			{
+				s.thread++;
+				return false;
+			}
+
+			u32 count = 0;
+
+			if (mode == 2)
+			{
+				FIFO::register_pair shadow{};
+				if (const u32 why = fifo_ctrl->vd1_chain(shadow, false, count))
+				{
+					s.why[why]++;
+					return false;
+				}
+				s.shadow_valid = true;
+				s.shadow = shadow;
+				s.shadow_count = count;
+				s.shadow_get = fifo_ctrl->get_pos();
+				return false; // stock goes round as always
+			}
+
+			// Stock's order: get released after the packet, on_task's cycle step, then read()
+			fifo_ctrl->sync_get();
+			if (const u32 why = fifo_ctrl->vd1_chain(next, true, count))
+			{
+				s.why[why]++;
+				return false; // nothing changed; the release is stock's own (run_FIFO's end repeats it)
+			}
+
+			m_cycles_counter++;
+			s.taken++;
+			return true;
+		};
+
 		do
 		{
 			if (capture_current_frame) [[unlikely]]
@@ -1210,7 +1425,7 @@ namespace rsx
 				m_graphics_state |= state_signals[reg];
 			}
 		}
-		while (fifo_ctrl->read_unsafe(command));
+		while (fifo_ctrl->read_unsafe(command) || vd1_fchain_next(command)); // vanillad1: X527.17 FCHAIN (SP18)
 
 		fifo_ctrl->sync_get();
 	}
