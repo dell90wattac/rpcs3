@@ -1511,6 +1511,22 @@ namespace rsx
 
 
 		//Invalidate range base implementation
+		// vanillad1: X527.15 SP24: the invalidation running on this thread, for the vertex watches' dirty counters
+		static u32 vd1_vx_cause_of(const invalidation_cause& c)
+		{
+			if (!c.valid()) return 5;
+			if (c == invalidation_cause::committed_as_fbo || c == invalidation_cause::superseded_by_fbo) return 3;
+			if (c == invalidation_cause::unmap) return 4;
+			return c.is_read() ? 2 : 1;
+		}
+
+		struct vd1_vx_cause_scope
+		{
+			u32 saved;
+			explicit vd1_vx_cause_scope(u32 c) : saved(rsx::g_vd1_vx_cause) { rsx::g_vd1_vx_cause = c; }
+			~vd1_vx_cause_scope() { rsx::g_vd1_vx_cause = saved; }
+		};
+
 		template <typename ...Args>
 		thrashed_set invalidate_range_impl_base(
 			commandbuffer_type& cmd,
@@ -1519,6 +1535,7 @@ namespace rsx
 			std::function<void()> on_data_transfer_completed = {},
 			Args&&... extras)
 		{
+			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(cause)); // vanillad1: X527.15 SP24
 #ifdef TEXTURE_CACHE_DEBUG
 			// Check that the cache has the correct protections
 			tex_cache_checker.verify();
@@ -2376,6 +2393,11 @@ namespace rsx
 			// Try to find match in block
 			for (auto &tex : block)
 			{
+				if (tex.get_context() == texture_upload_context::vd1_vertex) [[unlikely]]
+				{
+					continue; // vanillad1: X527.15 SP24: the vertex watches are never handed out as textures or surfaces
+				}
+
 				if (tex.matches(range))
 				{
 					// We must validate
@@ -2638,6 +2660,7 @@ namespace rsx
 		{
 			vd1_wait_cache_mutex(true);
 			std::lock_guard lock(m_cache_mutex);
+			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(data.cause)); // vanillad1: X527.15 SP24
 
 			AUDIT(data.cause.deferred_flush());
 			AUDIT(!data.flushed);
@@ -3213,6 +3236,74 @@ namespace rsx
 					mip_h = std::max<u16>(mip_h / 2, 1);
 				}
 			}
+		}
+
+		// vanillad1: X527.15 SP24 (live): the vertex reuse's watches (VKVertexBuffers.cpp; re/notes/X527.15/vertex_reuse.md).
+		// A 64 KiB range under a section of context vd1_vertex (no image, never looked up), protected read-only by the cache
+		// itself, counted in read_only_range so the cache's fault handler owns writes there: a write fault, a surface committed
+		// over it or a write-back beside it discard it like any read-only section. Refused (nullptr): pages not all mapped and
+		// writable (another section already guards them), or a locked no-access section in the range (read-only would loosen it).
+		section_storage_type* vd1_vx_arm(u32 base, u32 length, u32& conflicts)
+		{
+			const auto range = address_range32::start_length(base, length);
+			if (!vm::check_addr(base, static_cast<u8>(vm::page_readable | vm::page_writable), length))
+			{
+				conflicts++;
+				return nullptr;
+			}
+
+			vd1_wait_cache_mutex(true);
+			std::lock_guard lock(m_cache_mutex);
+
+			for (auto It = m_storage.range_begin(range, rsx::section_bounds::locked_range, true); It != m_storage.range_end(); It++)
+			{
+				if ((*It).get_protection() == utils::protection::no)
+				{
+					conflicts++;
+					return nullptr;
+				}
+			}
+
+			auto& block = m_storage.block_for(range);
+			section_storage_type* sec = nullptr;
+			for (auto& tex : block)
+			{
+				if (tex.get_context() == texture_upload_context::vd1_vertex && !tex.is_locked() && tex.get_section_range() == range)
+				{
+					sec = &tex;
+					break;
+				}
+			}
+
+			if (!sec)
+			{
+				update_cache_tag(4);
+				sec = &block.create_section();
+			}
+
+			sec->reset(range);
+			sec->set_context(texture_upload_context::vd1_vertex);
+			sec->protect(utils::protection::ro);
+			sec->set_dirty(false);
+			read_only_range = sec->get_min_max(read_only_range, rsx::section_bounds::locked_range);
+			update_cache_tag(0);
+			return sec;
+		}
+
+		// Still ours, armed and unwritten (the caller holds vd1_vx_lock())
+		static bool vd1_vx_clean(const section_storage_type* sec, u32 base, u32 length)
+		{
+			return sec && sec->get_context() == texture_upload_context::vd1_vertex && sec->is_locked() && !sec->is_dirty() &&
+				sec->get_section_base() == base && sec->get_section_size() == length;
+		}
+
+		// A reader lock on the cache for a run of vd1_vx_clean calls
+		template <typename F>
+		void vd1_vx_locked(F&& f)
+		{
+			vd1_wait_cache_mutex(false);
+			reader_lock lock(m_cache_mutex);
+			f();
 		}
 
 		// vanillad1: X527.15 SP6 / SP7 / SP8 (live, the conversion memo): a view made from one surface by a copy or a blit

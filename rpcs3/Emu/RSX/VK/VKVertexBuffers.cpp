@@ -9,6 +9,7 @@
 #include "Emu/system_config.h" // vanillad1: X527.15 SP23: g_cfg.video.multithreaded_rsx (the check mode)
 
 #include <span>
+#include <map> // vanillad1: X527.15 SP24: the slot free list
 #include <bit> // vanillad1: X301 p24: std::rotl
 #include <algorithm>
 #include <cstring>
@@ -533,6 +534,349 @@ namespace
 // vanillad1: X301: attribute views made, logged every 10 s with the other upload counters
 u32 g_vd1_view_remakes = 0;
 
+// vanillad1: X527.15 SP24 (live): exact reuse of an unchanged vertex block's uploaded bytes across draws and frames
+// (re/notes/X527.15/vertex_reuse.md). An entry: the exact (guest address, size) list write_vertex_data_to_memory copies for a
+// draw's persistent blocks, its bytes in a slot of our own 64 MiB buffer (filled by the same call), and the generation of each
+// 64 KiB chunk it spans. A chunk is a texture-cache section of context vd1_vertex, read-only, owned by the cache's protection
+// manager (texture_cache.h vd1_vx_arm): any write it learns of makes the section dirty. The entry holds while every chunk is
+// clean at its generation. 1 = the draw binds the slot (no ring copy); 2 = the stock copy runs and every would-be reuse is
+// compared with the guest bytes now. RSX thread only (the slot free list also takes the GPU-done callbacks: locked).
+namespace
+{
+	constexpr u32 vd1_vx_chunk_size = 0x10000;
+	constexpr u32 vd1_vx_max_entry_chunks = 16;
+
+	struct vd1_vx_chunk_t
+	{
+		vk::cached_texture_section* sec = nullptr;
+		u32 gen = 0;
+		u32 armed_frame = umax;
+		u32 strikes = 0;
+		u32 hot_until = 0;
+	};
+
+	struct vd1_vx_entry_t
+	{
+		u32 n = 0, total = 0, slot = umax, last_frame = 0, nchunks = 0;
+		u32 src[4]{}, size[4]{};
+		u32 chunk[vd1_vx_max_entry_chunks]{}, gen[vd1_vx_max_entry_chunks]{};
+	};
+
+	struct vd1_vxr_stats_t
+	{
+		u64 eligible = 0, hits = 0, hit_bytes = 0, misses_new = 0, misses_changed = 0, misses_unarmable = 0, misses_slot = 0;
+		u64 uncacheable = 0, armed = 0, rearmed = 0, hot = 0, conflicts = 0, compared = 0, different = 0;
+		u32 logged = 0;
+	};
+
+	rsx::unordered_map<u32, vd1_vx_chunk_t> g_vd1_vx_chunks;
+	rsx::unordered_map<u64, vd1_vx_entry_t> g_vd1_vx_entries;
+	vd1_vxr_stats_t g_vd1_vxr{};
+	std::unique_ptr<vk::buffer> g_vd1_vx_buf;
+	std::unique_ptr<vk::buffer_view> g_vd1_vx_view;
+	u8* g_vd1_vx_map = nullptr;
+	u32 g_vd1_vx_buf_size = 0;
+	u64 g_vd1_vx_used = 0;
+
+	// The slot allocator: free ranges by offset, first fit, 256-byte aligned; a slot comes back only after the GPU is done
+	std::map<u32, u32> g_vd1_vx_free;
+	shared_mutex g_vd1_vx_free_lock;
+
+	void vd1_vx_free_now(u32 off, u32 size)
+	{
+		std::lock_guard lock(g_vd1_vx_free_lock);
+		g_vd1_vx_used -= size;
+		auto it = g_vd1_vx_free.emplace(off, size).first;
+		if (auto next = std::next(it); next != g_vd1_vx_free.end() && it->first + it->second == next->first)
+		{
+			it->second += next->second;
+			g_vd1_vx_free.erase(next);
+		}
+		if (it != g_vd1_vx_free.begin())
+		{
+			if (auto prev = std::prev(it); prev->first + prev->second == it->first)
+			{
+				prev->second += it->second;
+				g_vd1_vx_free.erase(it);
+			}
+		}
+	}
+
+	struct vd1_vx_slot_release
+	{
+		u32 off = 0, size = 0;
+		~vd1_vx_slot_release() { vd1_vx_free_now(off, size); }
+	};
+
+	void vd1_vx_free_later(u32 off, u32 size)
+	{
+		auto p = std::make_unique<vd1_vx_slot_release>();
+		p->off = off;
+		p->size = size;
+		vk::get_resource_manager()->dispose(p); // freed once every command buffer submitted so far has finished
+	}
+
+	u32 vd1_vx_alloc(u32 size)
+	{
+		std::lock_guard lock(g_vd1_vx_free_lock);
+		for (auto it = g_vd1_vx_free.begin(); it != g_vd1_vx_free.end(); ++it)
+		{
+			if (it->second >= size)
+			{
+				const u32 off = it->first, rest = it->second - size;
+				g_vd1_vx_free.erase(it);
+				if (rest) g_vd1_vx_free.emplace(off + size, rest);
+				g_vd1_vx_used += size;
+				return off;
+			}
+		}
+		return umax;
+	}
+
+	bool vd1_vx_init(const vk::render_device& dev, u64 max_view)
+	{
+		if (g_vd1_vx_buf) return true;
+		g_vd1_vx_buf_size = static_cast<u32>(std::min<u64>(64ull << 20, max_view) & ~0xffffull);
+		if (g_vd1_vx_buf_size < (1u << 20)) return false;
+		const auto& memory_map = dev.get_memory_mapping();
+		g_vd1_vx_buf = std::make_unique<vk::buffer>(dev, g_vd1_vx_buf_size, memory_map.host_visible_coherent, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_SYSTEM);
+		g_vd1_vx_map = static_cast<u8*>(g_vd1_vx_buf->map(0, g_vd1_vx_buf_size)); // mapped for the buffer's life
+		g_vd1_vx_view = std::make_unique<vk::buffer_view>(dev, g_vd1_vx_buf->value, VK_FORMAT_R8_UINT, 0, g_vd1_vx_buf_size);
+		g_vd1_vx_free.clear();
+		g_vd1_vx_free.emplace(0u, g_vd1_vx_buf_size);
+		g_vd1_vx_used = 0;
+		rsx_log.notice("vanillad1: vxreuse: a %u MiB slot buffer for unchanged vertex blocks (SP24)", g_vd1_vx_buf_size >> 20);
+		return true;
+	}
+
+	// The entry's chunks clean at its generations (one reader lock on the cache)
+	bool vd1_vx_valid(vk::texture_cache& tc, const vd1_vx_entry_t& e)
+	{
+		bool ok = true;
+		tc.vd1_vx_locked([&]()
+		{
+			for (u32 i = 0; ok && i < e.nchunks; i++)
+			{
+				const auto found = g_vd1_vx_chunks.find(e.chunk[i]);
+				ok = found != g_vd1_vx_chunks.end() && found->second.gen == e.gen[i] &&
+					vk::texture_cache::vd1_vx_clean(found->second.sec, e.chunk[i], vd1_vx_chunk_size);
+			}
+		});
+		return ok;
+	}
+
+	// A chunk armed and clean for this frame's new entry; false: hot, armed already this frame and written since, or refused
+	bool vd1_vx_ready_chunk(vk::texture_cache& tc, u32 base, u32 frame)
+	{
+		auto& c = g_vd1_vx_chunks[base];
+		if (frame < c.hot_until) return false;
+
+		bool clean = false;
+		if (c.sec)
+		{
+			tc.vd1_vx_locked([&]() { clean = vk::texture_cache::vd1_vx_clean(c.sec, base, vd1_vx_chunk_size); });
+		}
+		if (clean) return true;
+		if (c.armed_frame == frame) return false; // once a frame
+
+		// the storm guard: found written again within two frames of its arming, three times in a row: not tracked for 600 frames
+		if (c.sec && c.armed_frame != umax)
+		{
+			c.strikes = (frame - c.armed_frame <= 2) ? c.strikes + 1 : 0;
+			if (c.strikes >= 3)
+			{
+				c.strikes = 0;
+				c.hot_until = frame + 600;
+				c.sec = nullptr;
+				g_vd1_vxr.hot++;
+				return false;
+			}
+		}
+
+		if (g_vd1_vx_chunks.size() > 4096) return false;
+		u32 conflicts = 0;
+		auto* sec = tc.vd1_vx_arm(base, vd1_vx_chunk_size, conflicts);
+		g_vd1_vxr.conflicts += conflicts;
+		if (!sec) return false;
+
+		(c.armed_frame == umax ? g_vd1_vxr.armed : g_vd1_vxr.rearmed)++;
+		c.sec = sec;
+		c.gen++;
+		c.armed_frame = frame;
+		return true;
+	}
+
+	void vd1_vx_drop(u64 key, vd1_vx_entry_t& e)
+	{
+		if (e.slot != umax) vd1_vx_free_later(e.slot, e.total);
+		g_vd1_vx_entries.erase(key);
+	}
+
+	// The draw: the slot to bind (=1), or umax for the stock copy (=2 always, after its compare)
+	u32 vd1_vx_draw(u32 mode, vk::texture_cache& tc, const rsx::draw_command_processor& dp, const vk::render_device& dev, u64 max_view,
+		const rsx::vertex_input_layout& layout, u32 vertex_base, u32 vertex_count, u32 required)
+	{
+		const usz nb = layout.interleaved_blocks.size();
+		if (!nb || nb > 4 || !vd1_vx_init(dev, max_view)) return umax;
+
+		vd1_vx_entry_t want{};
+		want.n = static_cast<u32>(nb);
+		u64 key = u64{nb} * 0x9E3779B97F4A7C15ull;
+		for (usz b = 0; b < nb; b++)
+		{
+			auto* block = layout.interleaved_blocks[b]; // the same (caching) range helper the copy calls
+			const auto range = block->calculate_required_range(vertex_base, vertex_count);
+			want.size[b] = range.second * block->attribute_stride;
+			want.src[b] = block->real_offset_address + range.first * block->attribute_stride;
+			want.total += want.size[b];
+			key = (key ^ want.src[b] ^ (u64{want.size[b]} << 32)) * 0x9E3779B97F4A7C15ull;
+		}
+
+		g_vd1_vxr.eligible++;
+		if (want.total != required || !want.total)
+		{
+			g_vd1_vxr.uncacheable++;
+			return umax;
+		}
+
+		const u32 frame = g_vd1_frame;
+		if (auto found = g_vd1_vx_entries.find(key); found != g_vd1_vx_entries.end())
+		{
+			auto& e = found->second;
+			const bool same = e.n == want.n && std::memcmp(e.src, want.src, sizeof(want.src)) == 0 && std::memcmp(e.size, want.size, sizeof(want.size)) == 0;
+			if (same && vd1_vx_valid(tc, e))
+			{
+				e.last_frame = frame;
+				if (mode == 1)
+				{
+					g_vd1_vxr.hits++;
+					g_vd1_vxr.hit_bytes += e.total;
+					return e.slot;
+				}
+
+				// =2: what the reuse would have drawn, against the guest bytes the stock copy reads now
+				if (!g_cfg.video.multithreaded_rsx)
+				{
+					g_vd1_vxr.compared++;
+					u32 off = 0;
+					for (u32 b = 0; b < e.n; b++)
+					{
+						if (std::memcmp(g_vd1_vx_map + e.slot + off, vm::_ptr<u8>(e.src[b]), e.size[b]) != 0)
+						{
+							g_vd1_vxr.different++;
+							if (g_vd1_vxr.logged++ < 8)
+							{
+								rsx_log.error("vanillad1: vxreuse check: block 0x%x+0x%x (%s memory) changed while its chunks stayed armed: a write the "
+									"faults did not see", e.src[b], e.size[b], (e.src[b] >> 28) == 0xc ? "RSX local" : "main");
+							}
+							vd1_vx_drop(key, e);
+							return umax;
+						}
+						off += e.size[b];
+					}
+				}
+				return umax;
+			}
+
+			g_vd1_vxr.misses_changed++;
+			vd1_vx_drop(key, e);
+		}
+		else
+		{
+			g_vd1_vxr.misses_new++;
+		}
+
+		// A new entry: its chunks armed first (a write after this is seen), then the slot filled by the stock copy routine
+		u32 chunks[vd1_vx_max_entry_chunks];
+		u32 nc = 0;
+		for (u32 b = 0; b < want.n; b++)
+		{
+			if (!want.size[b]) continue;
+			for (u32 c = want.src[b] & ~(vd1_vx_chunk_size - 1); c <= ((want.src[b] + want.size[b] - 1) & ~(vd1_vx_chunk_size - 1)); c += vd1_vx_chunk_size)
+			{
+				if (std::find(chunks, chunks + nc, c) != chunks + nc) continue;
+				if (nc == vd1_vx_max_entry_chunks)
+				{
+					g_vd1_vxr.uncacheable++;
+					return umax;
+				}
+				chunks[nc++] = c;
+				if (c + vd1_vx_chunk_size == 0) break; // the top of the address space
+			}
+		}
+
+		for (u32 i = 0; i < nc; i++)
+		{
+			if (!vd1_vx_ready_chunk(tc, chunks[i], frame))
+			{
+				g_vd1_vxr.misses_unarmable++;
+				return umax;
+			}
+		}
+
+		if (g_vd1_vx_entries.size() >= 32768)
+		{
+			g_vd1_vxr.misses_slot++;
+			return umax;
+		}
+
+		const u32 aligned = (want.total + 255) & ~255u;
+		u32 slot = vd1_vx_alloc(aligned);
+		if (slot == umax)
+		{
+			// full: entries not drawn for two frames go (their slots come back once the GPU is done with them)
+			for (auto it = g_vd1_vx_entries.begin(); it != g_vd1_vx_entries.end();)
+			{
+				if (frame - it->second.last_frame > 2)
+				{
+					if (it->second.slot != umax) vd1_vx_free_later(it->second.slot, it->second.total);
+					it = g_vd1_vx_entries.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+			g_vd1_vxr.misses_slot++;
+			return umax;
+		}
+
+		want.slot = slot;
+		want.total = aligned;
+		want.last_frame = frame;
+		want.nchunks = nc;
+		for (u32 i = 0; i < nc; i++)
+		{
+			want.chunk[i] = chunks[i];
+			want.gen[i] = g_vd1_vx_chunks[chunks[i]].gen;
+		}
+
+		dp.write_vertex_data_to_memory(layout, vertex_base, vertex_count, g_vd1_vx_map + slot, nullptr);
+		g_vd1_vx_entries[key] = want;
+		return mode == 1 ? slot : umax;
+	}
+}
+
+// vanillad1: X527.15 SP24: the renderer's teardown (before the device goes)
+void vd1_vx_shutdown()
+{
+	g_vd1_vx_entries.clear();
+	g_vd1_vx_chunks.clear();
+	g_vd1_vx_view.reset();
+	if (g_vd1_vx_buf)
+	{
+		g_vd1_vx_buf->unmap();
+		g_vd1_vx_buf.reset();
+	}
+	g_vd1_vx_map = nullptr;
+}
+
+vk::buffer_view* vd1_vx_view()
+{
+	return g_vd1_vx_view.get();
+}
+
 // vanillad1: index and multi-block vertex caches (X302): the ring offsets they hold last a frame, like the vertex cache's
 void vd1_purge_upload_caches()
 {
@@ -600,6 +944,25 @@ void vd1_purge_upload_caches()
 					vd1::live(vd1::lf::SP23), v.emu_compared, v.emu_different);
 			}
 			g_vd1_vx = {};
+
+			// vanillad1: X527.15 SP24: the vertex reuse
+			if (const u32 vd1_vx_mode = vd1::live(vd1::lf::SP24))
+			{
+				const auto& r = g_vd1_vxr;
+				auto& by = rsx::g_vd1_vx_dirty_by;
+				u32 tracked = 0;
+				for (const auto& [base, c] : g_vd1_vx_chunks) if (c.sec) tracked++;
+				rsx_log.notice("vanillad1: vxreuse 10s: SP24=%u frames %u; draws eligible %llu, reuse hits %llu (%.1f MiB not copied), misses: new %llu, "
+					"chunk changed %llu, hot or unarmable %llu, no slot %llu, uncacheable %llu; chunks armed %llu, re-armed %llu, made hot %llu, "
+					"refused %llu, tracked %u; entries %u, slot MiB used %.1f of %u; watches dirtied by: write fault %u, read with write-back %u, "
+					"surface over it %u, unmap %u, other %u, direct %u; =2 compared %llu, different %llu",
+					vd1_vx_mode, s_frames, r.eligible, r.hits, r.hit_bytes / 1048576., r.misses_new, r.misses_changed, r.misses_unarmable, r.misses_slot,
+					r.uncacheable, r.armed, r.rearmed, r.hot, r.conflicts, tracked, ::size32(g_vd1_vx_entries), g_vd1_vx_used / 1048576.,
+					g_vd1_vx_buf_size >> 20, by[1].load(), by[2].load(), by[3].load(), by[4].load(), by[5].load(), by[0].load(), r.compared, r.different);
+			}
+			for (auto& c : rsx::g_vd1_vx_dirty_by) c = 0;
+			g_vd1_vxr = {};
+
 			if (s_frames)
 			{
 				rsx_log.notice("vanillad1: attrib ring 10s: KB a frame avg=%u max=%u, ring KB=%u, guard=%u",
@@ -658,7 +1021,22 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	u32 persistent_range_base = -1, volatile_range_base = -1;
 	usz persistent_offset = -1, volatile_offset = -1;
 
-	if (required.first > 0)
+	// vanillad1: X527.15 SP24: an unchanged block's bytes from our slot buffer (=1), or the check beside the stock copy (=2)
+	m_vd1_vx_bind = nullptr;
+	if (const u32 vd1_vx_mode = vd1::live(vd1::lf::SP24); vd1_vx_mode && required.first > 0 &&
+		rsx::method_registers.current_draw_clause.command != rsx::draw_command::inlined_array &&
+		!rsx::method_registers.current_draw_clause.is_immediate_draw)
+	{
+		if (const u32 vd1_slot = vd1_vx_draw(vd1_vx_mode, m_texture_cache, m_draw_processor, *m_device, m_texbuffer_view_size,
+				m_vertex_layout, vertex_base, vertex_count, required.first);
+			vd1_slot != umax)
+		{
+			persistent_range_base = vd1_slot; // the slot view covers the whole buffer from 0
+			m_vd1_vx_bind = vd1_vx_view();
+		}
+	}
+
+	if (required.first > 0 && !m_vd1_vx_bind)
 	{
 		//Check if cacheable
 		//Only data in the 'persistent' block may be cached
@@ -866,7 +1244,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		vk::clear_status_interrupt(vk::heap_changed);
 	}
 
-	if (persistent_range_base != umax)
+	if (persistent_range_base != umax && !m_vd1_vx_bind) // vanillad1: X527.15 SP24: the slot's own view is bound instead
 	{
 		if (!m_persistent_attribute_storage || !m_persistent_attribute_storage->in_range(persistent_range_base, required.first, persistent_range_base))
 		{

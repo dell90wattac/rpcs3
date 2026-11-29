@@ -1414,7 +1414,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_current_command_buffer->flags |= (vk::command_buffer::cb_has_occlusion_task | vk::command_buffer::cb_has_open_query);
 	}
 
-	VkDescriptorBufferViewEx persistent_buffer = m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view;
+	// vanillad1: X527.15 SP24: a draw whose persistent blocks were reused reads them from the slot buffer's view
+	VkDescriptorBufferViewEx persistent_buffer = m_vd1_vx_bind ? *m_vd1_vx_bind :
+		(m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view);
 	VkDescriptorBufferViewEx volatile_buffer = m_volatile_attribute_storage ? *m_volatile_attribute_storage : *null_buffer_view;
 	bool update_descriptors = false;
 

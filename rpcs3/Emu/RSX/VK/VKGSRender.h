@@ -36,6 +36,7 @@ namespace vk
 }
 
 void vd1_purge_upload_caches(); // vanillad1: index and multi-block vertex caches (X302): VKVertexBuffers.cpp
+void vd1_vx_shutdown();         // vanillad1: X527.15 SP24: VKVertexBuffers.cpp
 
 class VKGSRender : public GSRender, public ::rsx::reports::ZCULL_control
 {
@@ -82,6 +83,7 @@ private:
 
 	std::unique_ptr<vk::buffer_view> m_persistent_attribute_storage;
 	std::unique_ptr<vk::buffer_view> m_volatile_attribute_storage;
+	vk::buffer_view* m_vd1_vx_bind = nullptr; // vanillad1: X527.15 SP24: this draw's persistent blocks from the slot buffer (VKVertexBuffers.cpp)
 
 	VkDependencyInfoKHR m_async_compute_dependency_info {};
 	VkMemoryBarrier2KHR m_async_compute_memory_barrier {};

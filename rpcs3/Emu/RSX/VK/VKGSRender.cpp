@@ -864,6 +864,8 @@ VKGSRender::~VKGSRender()
 
 	m_persistent_attribute_storage.reset();
 	m_volatile_attribute_storage.reset();
+	m_vd1_vx_bind = nullptr;
+	vd1_vx_shutdown(); // vanillad1: X527.15 SP24: the slot buffer and its view, before the device goes
 
 	// Upscaler (references some global resources)
 	m_upscaler.reset();
