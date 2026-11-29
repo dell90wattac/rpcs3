@@ -11,6 +11,11 @@ on:
       - 'p19-*' # vanillad1 (X302)
   pull_request:
   workflow_dispatch:
+    inputs:
+      precheck_base:
+        description: 'vanillad1: the commit the last build was made from (the precheck compiles what changed since); empty = no precheck'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -257,6 +262,107 @@ jobs:
         with:
           path: /tmp/Qt
           key: ${{ steps.restore-qt-cache.outputs.cache-primary-key }}
+
+  # vanillad1 (X527): a quick compile of only the sources changed since inputs.precheck_base (the commit the last build was made
+  # from), beside the full build, never blocking it: a compile error shows in ~8 minutes instead of after the ~20-minute compile.
+  # A changed header brings in up to four sources that include it; each source compiles in its own project with that
+  # project's precompiled header. Dispatch: gh workflow run rpcs3.yml --ref <branch> -f precheck_base=<sha>
+  Windows_Precheck:
+    name: RPCS3 Windows precheck
+    if: github.event_name == 'workflow_dispatch' && inputs.precheck_base != ''
+    runs-on: windows-2025-vs2026
+    env:
+      COMPILER: msvc
+      QT_VER_MAIN: '6'
+      QT_VER: '6.11.2'
+      QT_VER_MSVC: 'msvc2022'
+      QT_DATE: '202608131017'
+      LLVM_VER: '22.1.8'
+      VULKAN_VER: '1.4.341.1'
+      VULKAN_SDK_SHA: 'bcf2d75aa9556889ab974858666e20b3655b6055a0db704ccb47279ff33b5bfe'
+      CCACHE_SHA: '859141059ac950e1e8cd042c66f842f26b9e3a62a1669a69fe6ba180cb58bbdf'
+      CCACHE_BIN_DIR: 'C:\ccache_bin'
+      CCACHE_DIR: 'C:\ccache'
+      DEPS_CACHE_DIR: ./dependency_cache
+      SKIP_RPCS3_TEST: 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@main
+        with:
+          fetch-depth: 0
+
+      - name: Find the changed sources
+        run: |
+          base="${{ inputs.precheck_base }}"
+          changed=$(git diff --name-only "$base" HEAD -- rpcs3 Utilities | grep -E '[.](cpp|h|hpp)$' || true)
+          echo "changed since $base:"; echo "$changed"
+          srcs=$(echo "$changed" | grep -E '[.]cpp$' || true)
+          for h in $(echo "$changed" | grep -E '[.](h|hpp)$'); do
+            srcs="$srcs"$'\n'"$(grep -rl --include=*.cpp -F "$(basename "$h")\"" rpcs3 | head -4)"
+          done
+          : > precheck.txt
+          for f in $(echo "$srcs" | grep . | sort -u | head -16); do
+            rel=${f#rpcs3/}
+            win=$(echo "$rel" | tr '/' '\\')
+            proj=$(grep -l -F "Include=\"$win\"" rpcs3/*.vcxproj | head -1)
+            if [ -n "$proj" ]; then echo "$proj|$win" >> precheck.txt; else echo "no project lists $f"; fi
+          done
+          echo "to compile:"; cat precheck.txt
+
+      - name: Setup NuGet
+        uses: nuget/setup-nuget@v4
+
+      - name: Restore NuGet packages
+        run: nuget restore rpcs3.sln
+
+      - name: Setup env
+        shell: pwsh
+        run: |
+          echo "QTDIR=C:\Qt\${{ env.QT_VER }}\${{ env.QT_VER_MSVC }}_64" >> ${{ github.env }}
+          echo "VULKAN_SDK=C:\VulkanSDK\${{ env.VULKAN_VER }}" >> ${{ github.env }}
+
+      - name: Get Cache Keys
+        run: .ci/get_keys-windows.sh
+
+      - name: Restore Dependencies Cache
+        uses: actions/cache/restore@main
+        with:
+          path: ${{ env.DEPS_CACHE_DIR }}
+          key: "${{ runner.os }}-${{ env.COMPILER }}-${{ env.QT_VER }}-${{ env.VULKAN_SDK_SHA }}-${{ env.CCACHE_SHA }}-${{ hashFiles('llvm.lock') }}"
+          restore-keys: ${{ runner.os }}-${{ env.COMPILER }}-
+
+      - name: Download and unpack dependencies
+        run: |
+          .ci/setup-windows.sh
+          .ci/setup-windows-ci-vars.sh win64 msvc
+
+      - name: Export Variables
+        run: |
+          while IFS='=' read -r key val; do
+            [[ -z "$key" || "$key" =~ ^# ]] && continue
+            echo "$key=$val" >> "${{ github.env }}"
+          done < .ci/ci-vars.env
+
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@main
+
+      - name: Compile the changed sources
+        shell: pwsh
+        run: |
+          $lines = @(Get-Content precheck.txt | Where-Object { $_ })
+          if (-not $lines) { 'nothing to compile'; exit 0 }
+          $fail = 0
+          foreach ($g in ($lines | Group-Object { ($_ -split '[|]')[0] })) {
+            $proj = $g.Name
+            $m = [regex]::Match((Get-Content $proj -Raw), '<ClCompile Include="([^"]+)">\s*<PrecompiledHeader[^>]*>Create<')
+            $files = @($g.Group | ForEach-Object { ($_ -split '[|]')[1] })
+            if ($m.Success) { $files = @($m.Groups[1].Value) + $files }
+            $sel = $files -join ';'
+            "== $proj : $sel"
+            msbuild $proj /t:ClCompile "/p:SelectedFiles=$sel" /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 "/p:SolutionDir=${{ github.workspace }}\" /v:minimal
+            if ($LASTEXITCODE -ne 0) { $fail = 1 }
+          }
+          exit $fail
 
   Windows_Build:
     # Only run push event on master branch of main repo, but run all PRs
