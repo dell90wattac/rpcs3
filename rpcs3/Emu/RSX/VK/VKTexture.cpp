@@ -15,6 +15,7 @@
 #include "Utilities/deferred_op.hpp"
 #include "Emu/Cell/timers.hpp" // vanillad1: X527.14 DSHRINK
 #include "Emu/vd1_live.h"      // vanillad1: X527.14 DSHRINK
+#include "vd1_typeless_fast.h" // vanillad1: X527.18 TLFAST (SP25)
 #include <atomic>
 #include <mutex>
 
@@ -463,6 +464,21 @@ namespace vk
 			}
 		}
 
+		// vanillad1: X527.18 TLFAST (live SP25, vd1_typeless_fast.h): an 8-bit RGBA source into a 16-bit-component format (the
+		// halves swap) read as a sampled image by one compute pass: no copy out (and none in for a storable destination)
+		vk::viewable_image* vd1_tl_src = nullptr;
+		const u32 vd1_tl = vd1::live(vd1::lf::SP25);
+		if (vd1_tl)
+		{
+			vd1_tlfast::log();
+			vd1_tl_src = vd1_tlfast::eligible(src, dst, src_rect, dst_rect, mip_layers, src_transfer_mask, dst_transfer_mask);
+			if (vd1_tl_src && vd1_tl == 1)
+			{
+				vd1_tlfast::convert(cmd, vd1_tl_src, dst, src_rect, dst_rect, mip_layers, true);
+				return;
+			}
+		}
+
 		if (vk::is_renderpass_open(cmd))
 		{
 			vk::end_renderpass(cmd);
@@ -570,6 +586,11 @@ namespace vk
 
 		src->pop_layout(cmd);
 		if (src != dst) dst->pop_layout(cmd);
+
+		if (vd1_tl == 2 && vd1_tl_src)
+		{
+			vd1_tlfast::run_check(cmd, vd1_tl_src, dst, src_rect, dst_rect, mip_layers); // vanillad1: X527.18 TLFAST check mode
+		}
 	}
 
 	void copy_image(const vk::command_buffer& cmd,
