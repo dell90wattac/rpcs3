@@ -1595,6 +1595,22 @@ void VKGSRender::end()
 	load_program_env();
 	m_frame_stats.setup_time += m_profiler.duration();
 
+	// vanillad1: X527.14b HOVER (live SP2): could this draw's state overwrite the whole surface? (no blend, alpha test, KIL,
+	// depth or stencil test; every colour channel written; scissor and viewport covering the clip). The geometry is not known
+	// here: a "full" draw is a candidate for a dead hand-over, not a proof.
+	if (vd1::live(vd1::lf::SP2)) [[unlikely]]
+	{
+		const auto& r = rsx::method_registers;
+		const bool vd1_full = m_draw_fbo && !r.blend_enabled() && !r.alpha_test_enabled() && !(r.shader_control() & 0x80u) && /* RSX_SHADER_CONTROL_USES_KIL */
+			!r.depth_test_enabled() && !r.stencil_test_enabled() &&
+			r.color_mask_r(0) && r.color_mask_g(0) && r.color_mask_b(0) && r.color_mask_a(0) &&
+			m_scissor.offset.x == 0 && m_scissor.offset.y == 0 &&
+			m_scissor.extent.width >= m_draw_fbo->width() && m_scissor.extent.height >= m_draw_fbo->height() &&
+			r.viewport_origin_x() == 0 && r.viewport_origin_y() == 0 &&
+			r.viewport_width() >= r.surface_clip_width() && r.viewport_height() >= r.surface_clip_height();
+		vk::vd1_hover::g_draw_state.store(vd1_full ? 2u : 1u);
+	}
+
 	// Apply write memory barriers
 	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
 	{
@@ -1620,6 +1636,8 @@ void VKGSRender::end()
 			surface->write_barrier(*m_current_command_buffer);
 		}
 	}
+
+	vk::vd1_hover::g_draw_state.store(0); // vanillad1: X527.14b HOVER
 
 	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
 

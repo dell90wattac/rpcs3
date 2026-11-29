@@ -12,6 +12,19 @@
 #include "vkutils/scratch.h"
 
 #include <array> // vanillad1: RCB range (P13)
+#include <atomic> // vanillad1: X527.14b HOVER
+
+namespace vk
+{
+	// vanillad1: X527.14b HOVER (live SP2, a probe that only counts): what a surface that inherits other surfaces' contents
+	// (render_target::memory_barrier's old_contents copies: the X527 census's 2560x1440 <-> 2048x1248 hand-overs) is used for
+	// first. The RSX thread sets g_draw_state around the write barriers it raises (VKDraw.cpp, VKGSRender::clear_surface).
+	namespace vd1_hover
+	{
+		inline std::atomic<u32> g_draw_state{0}; // 1 a draw, 2 a draw whose state could overwrite the whole surface, 3 a partial clear
+		inline std::atomic<u64> g_inherit{0}, g_sections{0}, g_resized{0}, g_read{0}, g_draw{0}, g_draw_full{0}, g_clear{0}, g_other{0};
+	}
+}
 
 namespace vk
 {

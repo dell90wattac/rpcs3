@@ -1831,7 +1831,9 @@ void VKGSRender::clear_surface(u32 mask)
 			else
 			{
 				// Barrier required before any writes
+				vk::vd1_hover::g_draw_state.store(3); // vanillad1: X527.14b HOVER: a partial clear
 				ds->write_barrier(*m_current_command_buffer);
+				vk::vd1_hover::g_draw_state.store(0);
 			}
 		}
 	}
@@ -1905,10 +1907,12 @@ void VKGSRender::clear_surface(u32 mask)
 				if (!use_fast_clear || !full_frame)
 				{
 					// If we're not clobber all the memory, a barrier is required
+					vk::vd1_hover::g_draw_state.store(3); // vanillad1: X527.14b HOVER: a partial clear
 					for (const auto& index : m_rtts.m_bound_render_target_ids)
 					{
 						m_rtts.m_bound_render_targets[index].second->write_barrier(*m_current_command_buffer);
 					}
+					vk::vd1_hover::g_draw_state.store(0);
 				}
 
 				color_clear_values.color.float32[0] = static_cast<float>(clear_r) / 255;
@@ -2604,6 +2608,21 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 	}
 
 	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
+
+	// vanillad1: X527.14b HOVER (live SP2): its 10-s line (vk::vd1_hover, VKRenderTargets.h)
+	if (const u32 vd1_hv = vd1::live(vd1::lf::SP2))
+	{
+		static u64 s_hv_last_us = 0;
+		if (const u64 now = get_system_time(); now - s_hv_last_us >= 10'000'000)
+		{
+			s_hv_last_us = now;
+			namespace h = vk::vd1_hover;
+			rsx_log.notice("vanillad1: HOVER 10s: SP2=%u surfaces inheriting old contents %llu (sections %llu, from another size %llu); "
+				"first use: a read %llu, a draw %llu, a draw with full-surface state %llu, a partial clear %llu, another write %llu",
+				vd1_hv, h::g_inherit.exchange(0), h::g_sections.exchange(0), h::g_resized.exchange(0), h::g_read.exchange(0),
+				h::g_draw.exchange(0), h::g_draw_full.exchange(0), h::g_clear.exchange(0), h::g_other.exchange(0));
+		}
+	}
 
 	// vanillad1: X527.14 RB32 (live): its 10-s line (vk::texture_cache::vd1_rb32_stats)
 	if (const u32 vd1_rb = vd1::live(vd1::lf::RB32))

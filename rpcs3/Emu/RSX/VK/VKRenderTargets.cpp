@@ -1431,6 +1431,36 @@ namespace vk
 			return;
 		}
 
+		// vanillad1: X527.14b HOVER (live SP2): this surface inherits old_contents now; count what its first use is
+		if (vd1::live(vd1::lf::SP2)) [[unlikely]]
+		{
+			namespace h = vk::vd1_hover;
+			h::g_inherit++;
+			h::g_sections += old_contents.size();
+			bool resized = false;
+			for (const auto& s : old_contents)
+			{
+				const auto* src = static_cast<const vk::render_target*>(s.source);
+				resized = resized || src->width() != width() || src->height() != height();
+			}
+			h::g_resized += resized ? 1 : 0;
+
+			if (access.is_read())
+			{
+				h::g_read++;
+			}
+			else
+			{
+				switch (h::g_draw_state.load())
+				{
+				case 1: h::g_draw++; break;
+				case 2: h::g_draw_full++; break;
+				case 3: h::g_clear++; break;
+				default: h::g_other++; break;
+				}
+			}
+		}
+
 		// Memory transfers
 		vk::image* target_image = (samples() > 1) ? get_resolve_target_safe(cmd) : this;
 		vk::blitter hw_blitter;
