@@ -3265,6 +3265,7 @@ namespace rsx
 			{
 			case 1: return vd1::live(vd1::lf::SP6);
 			case 2: return vd1::live(vd1::lf::SP7); // vanillad1: X527.15 SP7: RGBA16F (census (b))
+			case 3: return vd1::live(vd1::lf::SP8); // vanillad1: X527.15 SP8: RG16F (census (c))
 			default: return 0;
 			}
 		}
