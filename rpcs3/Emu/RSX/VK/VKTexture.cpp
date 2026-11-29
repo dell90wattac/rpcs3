@@ -721,31 +721,31 @@ namespace vk
 			const rsx::image_copy_subresource_layers& mip_layers, u8 dst_mip, u8 dst_layer)
 		{
 			const s32 dw = out_rect.width, dh = out_rect.height;
-			vk::image* small = vk::get_typeless_helper(src->format(), src->format_class(), dw, dh);
+			vk::image* shrunk = vk::get_typeless_helper(src->format(), src->format_class(), dw, dh);
 
-			if (small == src || small == out)
+			if (shrunk == src || shrunk == out)
 			{
 				return false;
 			}
 
 			src->push_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-			small->change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			shrunk->change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
 			VkImageBlit rgn{};
 			rgn.srcSubresource = { src->aspect(), mip_layers.src_mip_level, mip_layers.src_layer, 1 };
-			rgn.dstSubresource = { small->aspect(), 0, 0, 1 };
+			rgn.dstSubresource = { shrunk->aspect(), 0, 0, 1 };
 			rgn.srcOffsets[0] = { src_rect.x, src_rect.y, 0 };
 			rgn.srcOffsets[1] = { src_rect.x + src_rect.width, src_rect.y + src_rect.height, 1 };
 			rgn.dstOffsets[0] = { 0, 0, 0 };
 			rgn.dstOffsets[1] = { dw, dh, 1 };
-			vkCmdBlitImage(cmd, src->value, src->current_layout, small->value, small->current_layout, 1, &rgn, VK_FILTER_NEAREST);
+			vkCmdBlitImage(cmd, src->value, src->current_layout, shrunk->value, shrunk->current_layout, 1, &rgn, VK_FILTER_NEAREST);
 
 			src->pop_layout(cmd);
 
 			rsx::image_copy_subresource_layers layers{};
 			layers.dst_mip_level = dst_mip;
 			layers.dst_layer = dst_layer;
-			copy_image_typeless(cmd, small, out, { 0, 0, 0, dw, dh, 1 }, out_rect, layers);
+			copy_image_typeless(cmd, shrunk, out, { 0, 0, 0, dw, dh, 1 }, out_rect, layers);
 			return true;
 		}
 
