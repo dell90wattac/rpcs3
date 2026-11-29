@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "Emu/vd1_live.h"
+#include "Emu/Cell/timers.hpp" // vanillad1: X527.14c SP3
+#include <algorithm>
+#include <unordered_map>
 #include "../Common/BufferUtils.h"
 #include "../Program/GLSLCommon.h"
 #include "../rsx_methods.h"
@@ -1598,7 +1601,7 @@ void VKGSRender::end()
 	// vanillad1: X527.14b HOVER (live SP2): could this draw's state overwrite the whole surface? (no blend, alpha test, KIL,
 	// depth or stencil test; every colour channel written; scissor and viewport covering the clip). The geometry is not known
 	// here: a "full" draw is a candidate for a dead hand-over, not a proof.
-	if (vd1::live(vd1::lf::SP2)) [[unlikely]]
+	if (vd1::live(vd1::lf::SP2) || vd1::live(vd1::lf::SP3)) [[unlikely]]
 	{
 		const auto& r = rsx::method_registers;
 		const bool vd1_full = m_draw_fbo && !r.blend_enabled() && !r.alpha_test_enabled() && !(r.shader_control() & 0x80u) && /* RSX_SHADER_CONTROL_USES_KIL */
@@ -1608,7 +1611,64 @@ void VKGSRender::end()
 			m_scissor.extent.width >= m_draw_fbo->width() && m_scissor.extent.height >= m_draw_fbo->height() &&
 			r.viewport_origin_x() == 0 && r.viewport_origin_y() == 0 &&
 			r.viewport_width() >= r.surface_clip_width() && r.viewport_height() >= r.surface_clip_height();
-		vk::vd1_hover::g_draw_state.store(vd1_full ? 2u : 1u);
+
+		if (vd1::live(vd1::lf::SP2))
+		{
+			vk::vd1_hover::g_draw_state.store(vd1_full ? 2u : 1u);
+		}
+
+		// vanillad1: X527.14c SP3 (live, a probe that only counts): the draws that are the first use of an inherited surface with
+		// full-surface state, by vertex program, vertex count, primitive and target size, the 12 commonest every 10 s (the step
+		// before an exact carry-over skip: which full-screen passes these are, and whether a handful of programs cover them)
+		if (vd1_full && vd1::live(vd1::lf::SP3))
+		{
+			bool vd1_inherits = false;
+			for (auto& rtt : m_rtts.m_bound_render_targets)
+			{
+				if (auto surface = std::get<1>(rtt); surface && !surface->old_contents.empty())
+				{
+					vd1_inherits = true;
+					break;
+				}
+			}
+
+			struct vd1_sp3_key
+			{
+				u64 vp; u32 count; u32 prim; u32 w; u32 h;
+				bool operator==(const vd1_sp3_key&) const = default;
+			};
+			struct vd1_sp3_hash
+			{
+				usz operator()(const vd1_sp3_key& k) const { return static_cast<usz>(k.vp ^ (u64{k.count} << 32) ^ (u64{k.prim} << 56) ^ (u64{k.w} << 16) ^ k.h); }
+			};
+			static std::unordered_map<vd1_sp3_key, u32, vd1_sp3_hash> s_sp3; // RSX thread only
+			static u64 s_sp3_last_us = 0;
+			static u32 s_sp3_total = 0;
+
+			if (vd1_inherits)
+			{
+				const vd1_sp3_key k{ static_cast<u64>(program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(current_vertex_program)),
+					r.current_draw_clause.get_elements_count(), static_cast<u32>(r.current_draw_clause.primitive), m_draw_fbo->width(), m_draw_fbo->height() };
+				s_sp3[k]++;
+				s_sp3_total++;
+			}
+
+			if (const u64 now = get_system_time(); now - s_sp3_last_us >= 10'000'000)
+			{
+				s_sp3_last_us = now;
+				std::vector<std::pair<vd1_sp3_key, u32>> rows(s_sp3.begin(), s_sp3.end());
+				std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+				std::string top;
+				for (usz i = 0; i < rows.size() && i < 12; i++)
+				{
+					const auto& [key, n] = rows[i];
+					fmt::append(top, " | vp %016llx n=%u verts %u prim %u %ux%u", key.vp, n, key.count, key.prim, key.w, key.h);
+				}
+				rsx_log.notice("vanillad1: SP3 10s: full-surface-state draws first using an inherited surface %u (%u kinds):%s", s_sp3_total, ::size32(rows), top);
+				s_sp3.clear();
+				s_sp3_total = 0;
+			}
+		}
 	}
 
 	// Apply write memory barriers
