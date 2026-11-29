@@ -283,6 +283,13 @@ namespace rsx
 		atomic_t<u32> unreleased_count = 0;
 		ranged_storage_type *m_storage = nullptr;
 
+	public:
+		// vanillad1: X527.15 SP21: moves when a section owned by this block may start to match a lookup it did not match
+		// before (made clean, reset to a new range, or given new resources); the texture lookup memo's per-block validity
+		atomic_t<u64> vd1_epoch = 1;
+
+	private:
+
 		inline void add_owned_section_overlaps(section_storage_type &section)
 		{
 			u32 end = section.get_section_range().end;
@@ -1185,6 +1192,8 @@ namespace rsx
 			// Destroy if necessary
 			destroy();
 
+			if (m_block) m_block->vd1_epoch++; // vanillad1: X527.15 SP21
+
 			// Superclass
 			rsx::buffered_section::reset(memory_range);
 
@@ -1245,6 +1254,8 @@ namespace rsx
 			AUDIT(exists());
 			AUDIT(valid_range());
 
+			m_block->vd1_epoch++; // vanillad1: X527.15 SP21: new resources (a create on this section, also a repeated one)
+
 			if (triggered_exists_callbacks) return;
 			triggered_exists_callbacks = true;
 
@@ -1286,6 +1297,8 @@ namespace rsx
 		{
 			if (new_dirty == false && !is_locked() && context == texture_upload_context::shader_read)
 				return;
+
+			if (dirty && !new_dirty && m_block) m_block->vd1_epoch++; // vanillad1: X527.15 SP21: made clean
 
 			dirty = new_dirty;
 
