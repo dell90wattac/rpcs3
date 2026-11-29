@@ -718,7 +718,11 @@ namespace vk
 			return m_storage.range_begin(page, rsx::section_bounds::locked_range, true) != m_storage.range_end();
 		}
 
-		int vd1_tc_prewait(const thrashed_set& data, u64 limit_us)
+		// vanillad1: X527.14c: keep_on_retag = the cache tag moving does not end the wait (any thread's classification moves it,
+		// so during a ~1.7 ms GPU wait it nearly always moved, and the pre-wait gave up into flush_all's slower re-classify path).
+		// Each section's own state is read under the reader lock; the storage outlives the wait (only the RSX thread purges, under
+		// the exclusive lock), and a dropped copy reads 0 and ends it.
+		int vd1_tc_prewait(const thrashed_set& data, u64 limit_us, bool keep_on_retag = false)
 		{
 			if (data.sections_to_flush.empty())
 			{
@@ -735,7 +739,7 @@ namespace vk
 				{
 					reader_lock lock(m_cache_mutex);
 
-					if (m_cache_update_tag.load() != data.cache_tag)
+					if (m_cache_update_tag.load() != data.cache_tag && !(keep_on_retag && waited))
 					{
 						return waited ? 2 : 0;
 					}

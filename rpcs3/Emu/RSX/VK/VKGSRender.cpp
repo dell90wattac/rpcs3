@@ -1334,13 +1334,19 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 		// vanillad1: X527.14 TCWAIT (live): 1 = copies already submitted are waited for here, outside the exclusive cache lock
 		// (another thread before its flush request; the RSX thread below, after its own submit); 2 = check mode: stock runs, a
 		// flush_all entered with a copy still running is counted and timed (the lock held across a GPU wait). 0 = stock.
+		// X527.14c: build 9f0322e0 measured 1 at -1.5 % (Gatehouse, 100 %). The cause: another thread's pre-wait ran before the
+		// stock path's vm::temporary_unlock below, so a PPU (job #1: its 32x1 copies are submitted early with RB32, so the pre-wait
+		// engaged) waited milliseconds still holding its vm lock, and every vm::writer_lock (the SPUs' heavy reservation stores)
+		// spun on it (it flags each locked PPU with cpu_flag::memory and waits); stock waits only after the unlock. Now 1 unlocks
+		// first, and a moved cache tag no longer ends the wait (keep_on_retag). 3 = the RSX thread's pre-wait only.
 		const u32 vd1_tcw_mode = vd1::live(vd1::lf::TCWAIT);
 		bool vd1_tcw_would = false;
 
 		if (vd1_tcw_mode == 1 && !is_current_thread())
 		{
+			vm::temporary_unlock(); // as the stock path does before its flush request (a no-op there afterwards)
 			const u64 vd1_tw = utils::get_tsc();
-			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us);
+			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us, true);
 			vd1_tcw::note(vd1_r, false, utils::get_tsc() - vd1_tw);
 		}
 
@@ -1372,10 +1378,10 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 			// vanillad1: X527.14 TCWAIT: the RSX thread's own fault (SDPRE's pre-flush of sdsm's depth copy): its copy is
 			// submitted now; wait for it before flush_all takes the exclusive lock (X527 fight: ~17 % of the RSX thread in
 			// imp_flush's wait under it, the SPUs' faults on the hand-off pages queued behind)
-			if (vd1_tcw_mode == 1)
+			if (vd1_tcw_mode == 1 || vd1_tcw_mode == 3)
 			{
 				const u64 vd1_tw = utils::get_tsc();
-				const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us);
+				const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us, true);
 				vd1_tcw::note(vd1_r, true, utils::get_tsc() - vd1_tw);
 			}
 		}
