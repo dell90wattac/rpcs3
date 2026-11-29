@@ -4181,6 +4181,7 @@ namespace vk
 		std::unique_ptr<vk::sampler> m_sampler;
 		bool m_store = false;      // vanillad1: X527.18 SP16: the two output surfaces as storage images at 5 (G-buffer A) and 6 (light)
 		std::array<const vk::image_view*, 2> m_store_views{};
+		u32 m_store_binding = 1;  // vanillad1: X527.18 SP16 fix: the storage images' first binding, right after the samplers
 
 		std::vector<glsl::program_input> get_inputs() override
 		{
@@ -4194,7 +4195,7 @@ namespace vk
 			for (u32 i = 0; m_store && i < 2; i++)
 			{
 				result.push_back(glsl::program_input::make(::glsl::glsl_compute_program, "vd1_out" + std::to_string(i),
-					vk::glsl::input_type_storage_texture, 0, i + 5));
+					vk::glsl::input_type_storage_texture, 0, m_store_binding + i));
 			}
 			return result;
 		}
@@ -4220,7 +4221,7 @@ namespace vk
 			}
 			for (u32 i = 0; m_store && i < 2; i++)
 			{
-				m_program->bind_uniform({ *m_store_views[i] }, 0, i + 5);   // vanillad1: X527.18 SP16: the surface in GENERAL now
+				m_program->bind_uniform({ *m_store_views[i] }, 0, m_store_binding + i);   // vanillad1: X527.18 SP16: the surface in GENERAL now
 			}
 		}
 	};
@@ -4233,6 +4234,7 @@ namespace vk
 		{
 			m_img = variant & 3u;
 			m_store = (variant & 128u) != 0; // vanillad1: X527.18 SP16
+			m_store_binding = 1u + (m_img >= 2 ? 4u : m_img ? 3u : 0u);
 			ssbo_count = 1;
 			use_push_constants = true;
 			push_constants_size = 48;
@@ -4276,9 +4278,32 @@ namespace vk
 				{ "%split", (variant & 32u) ? "1" : "0" }, // vanillad1: X527.18 SP14
 				{ "%early", (variant & 64u) ? "1" : "0" }, // vanillad1: X527.18 SP15
 				{ "%store", (variant & 128u) ? "1" : "0" }, // vanillad1: X527.18 SP16
+				{ "%sbg", std::to_string(m_store_binding) }, // vanillad1: X527.18 SP16 fix: the host's binding numbers
+				{ "%sbl", std::to_string(m_store_binding + 1) },
 			};
 
 			m_src = fmt::replace_all(m_src, syntax_replace);
+
+			// vanillad1: X527.18 SP16 fix: the descriptor table (VKProgramPipeline.cpp) sizes its slots by the number of inputs and
+			// throws ("Some input bindings were not declared!") unless they are bindings 0 .. N-1, each once. Checked here, once:
+			// a variant that fails is declined (m_variant_ok, logged) and the caller takes the stock pass and its copies.
+			std::vector<u32> locations;
+			for (const auto& in : get_inputs())
+			{
+				if (in.type != glsl::program_input_type::input_type_push_constant) locations.push_back(in.location);
+			}
+			std::sort(locations.begin(), locations.end());
+			bool dense = true;
+			for (usz i = 0; i < locations.size(); i++)
+			{
+				dense = dense && locations[i] == static_cast<u32>(i);
+			}
+			if (!dense)
+			{
+				m_variant_ok = false;
+				rsx_log.error("vanillad1: gpu light variant 0x%x%s: its %u bindings are not 0 .. %u: declined (the stock pass and its copies)",
+					variant, scaled ? " (scaled)" : "", ::size32(locations), ::size32(locations) - 1);
+			}
 		}
 	};
 	// vanillad1: X527.18: the task for (scaled, variant), made at its first use and kept in g_compute_tasks under a key of its

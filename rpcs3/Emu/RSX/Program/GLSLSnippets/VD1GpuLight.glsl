@@ -13,8 +13,8 @@ R"(
 #define VD1_VK %vk
 #define VD1_SCALED %scaled
 #define VD1_IMG %img
-// X527.18 SP16: VD1_STORE 1 = the light target and G-buffer A's pair stored straight into their surfaces (binding 5: an
-// R32_UINT view of G-buffer A, 6: an R32G32_UINT view of the light target; surfaces made with STORAGE usage and a mutable
+// X527.18 SP16: VD1_STORE 1 = the light target and G-buffer A's pair stored straight into their surfaces (the two bindings after
+// the samplers: an R32_UINT view of G-buffer A, an R32G32_UINT view of the light target; surfaces made with STORAGE usage and a mutable
 // format under VANILLAD1_GPU_LIGHT_STORE=1) instead of into the buffer for a copy out
 #define VD1_STORE %store
 // X527.18 GL2: VD1_POWLUT 1 = c and d (spu_pow of the 8-bit buffer's byte, squared) from a 256 x 2 table at o_lut that this
@@ -83,12 +83,13 @@ layout(binding = 4) uniform sampler2D img_l;
 #endif
 #endif
 #if VD1_STORE   // (only with VD1_IMG: the host makes it VD1_IMG 1)
+// the bindings right after the samplers (the host's numbers, %sbg / %sbl: a descriptor table needs 0 .. N-1 without a gap)
 #if VD1_VK
-layout(set = 0, binding = 5, r32ui) uniform writeonly uimage2D img_go;
-layout(set = 0, binding = 6, rg32ui) uniform writeonly uimage2D img_lo;
+layout(set = 0, binding = %sbg, r32ui) uniform writeonly uimage2D img_go;
+layout(set = 0, binding = %sbl, rg32ui) uniform writeonly uimage2D img_lo;
 #else
-layout(binding = 5, r32ui) uniform writeonly uimage2D img_go;
-layout(binding = 6, rg32ui) uniform writeonly uimage2D img_lo;
+layout(binding = %sbg, r32ui) uniform writeonly uimage2D img_go;
+layout(binding = %sbl, rg32ui) uniform writeonly uimage2D img_lo;
 #endif
 #endif
 // a B8G8R8A8_UNORM texel as the host word a copy to a buffer gives (bytes B, G, R, A)
