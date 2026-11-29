@@ -2436,7 +2436,7 @@ void lv2_obj::notify_all() noexcept
 // mutex), then a kernel sleep whose wake costs 5-100 us (re/notes/X527/sys_2026-11-29/wait_wake_audit.md). PPUSPIN=n spins
 // until the thread is signalled or n us have passed (capped at 2000), then sleeps as stock. The thread is already off the lv2
 // run queue while it spins (lv2_obj::sleep ran under the object's lock), so the guest sees only how soon its wake lands; the
-// host core stays busy meanwhile (the sibling thread's cost). A stop or pause ends the spin. 0 = stock.
+// host core stays busy meanwhile (the sibling thread's cost). A stop or a debugger pause ends the spin. 0 = stock.
 // 10-s line "vanillad1: ppuspin 10s": spins, of them signalled in the spin (a host sleep avoided), the time spun.
 namespace vd1
 {
@@ -2472,7 +2472,8 @@ namespace vd1
 				break;
 			}
 
-			if (::is_stopped(state) || ::is_paused(state))
+			// Not is_paused: lv2_obj::sleep has set cpu_flag::suspend on the waiting thread (X527.16b fix: every spin ended at once)
+			if (::is_stopped(state) || state & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause))
 			{
 				break;
 			}
