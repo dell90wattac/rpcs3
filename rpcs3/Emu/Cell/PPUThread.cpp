@@ -44,6 +44,12 @@
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/ADCE.h>
+#include <llvm/Transforms/Scalar/DeadStoreElimination.h>
+#include <llvm/Transforms/Scalar/LICM.h>
+#include <llvm/Transforms/Scalar/LoopPassManager.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Analysis/ProfileSummaryInfo.h>
 #ifdef _MSC_VER
 #pragma warning(pop)
 #else
@@ -172,6 +178,32 @@ extern void ppu_initialize();
 extern void ppu_finalize(const ppu_module<lv2_obj>& info, bool force_mem_release = false);
 extern bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only = false, u64 file_size = 0);
 static void ppu_initialize2(class jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name);
+
+// vanillad1 (X527.17 C2): VANILLAD1_PPU_OPT, a boot switch read once: the LLVM passes run on each translated PPU function.
+// 0 / unset = stock (EarlyCSE only). 1 = the SPU recompiler's set (EarlyCSE with MemorySSA, SimplifyCFG, DSE, LICM, ADCE).
+// 2 = LLVM's standard function simplification pipeline at O2 (InstCombine, GVN, SROA, loop passes, ...). 3 = the same at O3.
+// The translated code is cached on disk, so a non-zero level also names its own cache objects ("...-vd1o<n>.obj"): a
+// stale object from another level can never answer. Guest memory loads and stores are volatile (PPUTranslator ReadMemory /
+// WriteMemory), so no level moves or merges them; what the passes reach is the register file kept in the thread context.
+#ifdef LLVM_AVAILABLE
+static u32 vd1_ppu_opt()
+{
+	static const u32 s_level = []() -> u32
+	{
+		const char* env = std::getenv("VANILLAD1_PPU_OPT");
+		const u32 level = env && *env >= '0' && *env <= '3' && !env[1] ? static_cast<u32>(*env - '0') : 0u;
+
+		if (env && *env && !(*env >= '0' && *env <= '3' && !env[1]))
+		{
+			ppu_log.error("vanillad1: ppu opt: VANILLAD1_PPU_OPT='%s' unknown (0 to 3): stock", env);
+		}
+
+		ppu_log.notice("vanillad1: ppu opt: VANILLAD1_PPU_OPT=%u (0 stock EarlyCSE, 1 the SPU set, 2 LLVM O2 function pipeline, 3 O3)", level);
+		return level;
+	}();
+	return s_level;
+}
+#endif
 extern bool ppu_load_exec(const ppu_exec_object&, bool virtual_load, const std::string&, utils::serial* = nullptr);
 extern std::pair<shared_ptr<lv2_overlay>, CellError> ppu_load_overlay(const ppu_exec_object&, bool virtual_load, const std::string& path, s64 file_offset, utils::serial* = nullptr);
 extern void ppu_unload_prx(const lv2_prx&);
@@ -5545,7 +5577,10 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				settings += ppu_settings::daz_and_ftz;
 
 			// Write version, hash, CPU, settings
-			fmt::append(obj_name, "v8-kusa-%s-%s-%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()));
+			// vanillad1 (X527.17 C2): a non-zero VANILLAD1_PPU_OPT gets its own objects (stock names unchanged at 0)
+			const u32 vd1_opt = vd1_ppu_opt();
+			fmt::append(obj_name, "v8-kusa-%s-%s-%s%s.obj", fmt::base57(output, 16), fmt::base57(settings), jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()),
+				vd1_opt ? fmt::format("-vd1o%u", vd1_opt) : std::string());
 		}
 
 		if (cpu ? cpu->state.all_of(cpu_flag::exit) : Emu.IsStopped())
@@ -6009,8 +6044,36 @@ static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module
 		pb.crossRegisterProxies(lam, fam, cgam, mam);
 
 		FunctionPassManager fpm;
-		// Basic optimizations
-		fpm.addPass(EarlyCSEPass());
+
+		// vanillad1 (X527.17 C2): VANILLAD1_PPU_OPT picks the set (0 = stock; see vd1_ppu_opt)
+		switch (const u32 vd1_opt = vd1_ppu_opt())
+		{
+		case 1:
+		{
+			// The SPU recompiler's set (SPULLVMRecompiler.cpp, spu_llvm_recompiler::compile)
+			fpm.addPass(EarlyCSEPass(true));
+			fpm.addPass(SimplifyCFGPass());
+			fpm.addPass(DSEPass());
+			fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
+			fpm.addPass(ADCEPass());
+			break;
+		}
+		case 2:
+		case 3:
+		{
+			// LLVM's own per-function simplification pipeline (what -O2 / -O3 run on each function, without the inliner).
+			// Some of its passes read the module's profile summary from the outer proxy as a cached result: compute it now.
+			mam.getResult<ProfileSummaryAnalysis>(*_module);
+			fpm = pb.buildFunctionSimplificationPipeline(vd1_opt == 3 ? OptimizationLevel::O3 : OptimizationLevel::O2, ThinOrFullLTOPhase::None);
+			break;
+		}
+		default:
+		{
+			// Basic optimizations
+			fpm.addPass(EarlyCSEPass());
+			break;
+		}
+		}
 
 		u32 guest_code_size = 0;
 		u32 min_addr = umax;
