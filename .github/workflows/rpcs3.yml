@@ -380,8 +380,8 @@ jobs:
             $m = [regex]::Match((Get-Content $proj -Raw), '<ClCompile Include="([^"]+)">\s*<PrecompiledHeader[^>]*>Create<')
             $files = @($g.Group | ForEach-Object { ($_ -split '[|]')[1] })
             if ($m.Success) { $files = @($m.Groups[1].Value) + $files }
-            $sel = $files -join ';'
-            "== $proj : $sel"
+            "== $proj : $($files -join ';')"
+            $sel = $files -join '%3B'   # a bare ';' ends the property on msbuild's command line (MSB1006)
             msbuild $proj /t:ClCompile "/p:SelectedFiles=$sel" /p:Configuration=Release /p:Platform=x64 /p:PreferredToolArchitecture=x64 "/p:SolutionDir=${{ github.workspace }}\" /v:minimal
             if ($LASTEXITCODE -ne 0) { $fail = 1 }
           }
