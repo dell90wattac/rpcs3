@@ -46,6 +46,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include "Emu/vd1_live.h" // vanillad1: X527.15 PACKMAP, TEXREUSE
+
+namespace fs
+{
+	const void* vd1_map_readonly(const fs::file& f, u64 size); // vanillad1: X527.15 PACKMAP (Utilities/File.cpp)
+}
+
 namespace rsx::vd1_texrepl
 {
 	inline bool log_on()
@@ -113,6 +120,9 @@ namespace rsx::vd1_texrepl
 	{
 		fs::file file;
 		std::vector<pack_entry> index;
+		u64 size = 0;
+		const u8* map = nullptr; // vanillad1: X527.15 PACKMAP: the whole file, mapped read-only on first use
+		bool map_tried = false;
 	};
 
 	// The pack named by VANILLAD1_TEXREPL, loaded once; nullptr when unset, 0 or unusable (logged)
@@ -184,6 +194,7 @@ namespace rsx::vd1_texrepl
 
 			rsx_log.notice("vanillad1: texrepl pack %s: %u entries (%u dropped), %llu MiB (VANILLAD1_TEXREPL)", env, ::size32(p->index), dropped, bytes >> 20);
 			if (p->index.empty()) return nullptr;
+			p->size = size;
 			return p.release();
 		}();
 		return s_pack;
@@ -256,8 +267,24 @@ namespace rsx::vd1_texrepl
 	{
 		u32 uploads = 0, eligible = 0, new_keys = 0, hit_same = 0, hit_bigger = 0, declined = 0, shape_miss = 0, read_fail = 0, stale = 0;
 		u64 hashed_bytes = 0, hash_ns = 0;
+		// vanillad1: X527.15 PACKMAP: served from the map; read from the file (timed while the switch is on); =2 compares
+		u32 pm_served = 0, pm_reads = 0, pm_compares = 0, pm_diff = 0;
+		u64 pm_served_bytes = 0, pm_read_bytes = 0, pm_read_ns = 0;
 		std::chrono::steady_clock::time_point last{};
 	};
+
+	// vanillad1: X527.15 PACKMAP: the pack's bytes mapped read-only, tried once (RSX thread only, as prepare); nullptr if it fails
+	inline const u8* map_of(pack& p)
+	{
+		if (!p.map_tried)
+		{
+			p.map_tried = true;
+			p.map = static_cast<const u8*>(fs::vd1_map_readonly(p.file, p.size));
+			if (p.map) rsx_log.notice("vanillad1: packmap: the pack is mapped, %llu MiB", p.size >> 20);
+			else rsx_log.error("vanillad1: packmap: the pack could not be mapped; PACKMAP reads the file as stock");
+		}
+		return p.map;
+	}
 
 	inline stats_t& stats()
 	{
@@ -280,6 +307,14 @@ namespace rsx::vd1_texrepl
 			"shape mismatch %u, pack read failed %u, changed before the protect %u; bigger images live %.1f MiB (budget %llu MiB)",
 			st.uploads, st.eligible, st.new_keys, st.hashed_bytes / 1048576.0, st.hash_ns / 1e6, st.hit_same, st.hit_bigger, st.declined,
 			st.shape_miss, st.read_fail, st.stale, g_live_bytes.load() / 1048576.0, budget_bytes() >> 20);
+
+		if (const u32 packmap = vd1::live(vd1::lf::PACKMAP))
+		{
+			const pack* pk = get_pack();
+			rsx_log.notice("vanillad1: packmap 10s: PACKMAP=%u map %s; served from the map %u (%.1f MiB); read from the file %u (%.1f MiB in %.2f ms); "
+				"compared %u, different %u", packmap, (pk && pk->map) ? "on" : "off", st.pm_served, st.pm_served_bytes / 1048576.0,
+				st.pm_reads, st.pm_read_bytes / 1048576.0, st.pm_read_ns / 1e6, st.pm_compares, st.pm_diff);
+		}
 
 		const auto last = now;
 		st = {};
@@ -405,18 +440,45 @@ namespace rsx::vd1_texrepl
 		if (!use) return false;
 
 		// Read the entry; the image's mips: the bind's own count for a same-size swap, the entry's for a bigger one
+		// vanillad1: X527.15 PACKMAP (live): 1 = the layout points into the pack mapped once (no file read, no copy: the upload
+		// copies from it as it did from the read buffer); 2 = the read as stock, compared with the mapped bytes
 		auto& pl = plan();
-		pl.storage.resize((e->length + 15) / 16);
-		if (pk->file.read_at(e->offset, pl.storage.data(), e->length) != e->length)
+		const u32 packmap = vd1::live(vd1::lf::PACKMAP);
+		const u8* const mapped = packmap ? map_of(*pk) : nullptr;
+		const u8* base = nullptr;
+		if (mapped && packmap == 1)
 		{
-			st.read_fail++;
-			return false;
+			base = mapped + e->offset;
+			st.pm_served++;
+			st.pm_served_bytes += e->length;
+		}
+		else
+		{
+			const auto r0 = packmap ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+			pl.storage.resize((e->length + 15) / 16);
+			if (pk->file.read_at(e->offset, pl.storage.data(), e->length) != e->length)
+			{
+				st.read_fail++;
+				return false;
+			}
+			base = reinterpret_cast<const u8*>(pl.storage.data());
+
+			if (packmap)
+			{
+				st.pm_reads++;
+				st.pm_read_bytes += e->length;
+				st.pm_read_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count());
+				if (mapped)
+				{
+					st.pm_compares++;
+					if (std::memcmp(mapped + e->offset, base, e->length) != 0) st.pm_diff++;
+				}
+			}
 		}
 
 		pl.w = e->w;
 		pl.h = e->h;
 		pl.mips = s ? e->mips : mips;
-		const u8* base = reinterpret_cast<const u8*>(pl.storage.data());
 		u64 offset = 0;
 		for (u16 i = 0; i < pl.mips; i++)
 		{

@@ -3225,3 +3225,43 @@ void fmt_class_string<fs::file_id>::format(std::string& out, u64 arg)
 	// TODO: Format data
 	fmt::append(out, "{type='%s'}", id.type);
 }
+
+namespace fs
+{
+	// vanillad1: X527.15 PACKMAP: a read-only view of the first <size> bytes of an open file, never unmapped (the texture
+	// pack lives for the process); nullptr when it cannot be mapped. Declared in Emu/RSX/Common/vd1_texrepl.h.
+	const void* vd1_map_readonly(const fs::file& f, u64 size)
+	{
+		if (!f || !size)
+		{
+			return nullptr;
+		}
+
+#ifdef _WIN32
+		const HANDLE h = f.get_handle();
+		if (!h || h == INVALID_HANDLE_VALUE)
+		{
+			return nullptr;
+		}
+
+		const HANDLE m = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+		if (!m)
+		{
+			return nullptr;
+		}
+
+		const void* p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(size));
+		CloseHandle(m); // the view keeps the mapping alive
+		return p;
+#else
+		const int fd = f.get_handle();
+		if (fd < 0)
+		{
+			return nullptr;
+		}
+
+		void* p = ::mmap(nullptr, static_cast<usz>(size), PROT_READ, MAP_SHARED, fd, 0);
+		return p == MAP_FAILED ? nullptr : p;
+#endif
+	}
+}
