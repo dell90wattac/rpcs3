@@ -10,7 +10,7 @@
 #endif
 
 // vanillad1: live switches (X302): the block tools/live.py reads. Layout: +0 magic, +4 version, +8 count, +12 pid,
-// +64 u32 flags[64], +1024 char names[64][16] (written here, so the tool can't mismatch a build).
+// +64 u32 flags[128], +1024 char names[128][16] (written here, so the tool can't mismatch a build).
 namespace vd1
 {
 	static constexpr u32 s_magic = 0x4c314456; // "VD1L"
