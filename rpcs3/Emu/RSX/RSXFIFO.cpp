@@ -9,10 +9,14 @@
 #include "Emu/Memory/vm_reservation.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "NV47/HW/context.h"
+#include "gcm_printing.h" // vanillad1: X527.17d MCOUNT (method names)
 
 #include "util/asm.hpp"
 
 #include <thread>
+#include <algorithm>
+#include <cstring>
+#include <vector>
 
 using spu_rdata_t = std::byte[128];
 
@@ -887,6 +891,83 @@ namespace rsx
 
 		vd1_fchain_stats s_vd1_fc;
 
+		// vanillad1: X527.17d MCOUNT (live SP20=1): what the FIFO's packets are. Per method register: packets that start
+		// on it, words written to it, words that wrote the value it already held (decode's latch would equal the value);
+		// packets by word count; how often the producer's put had moved since the last packet read it. A 10-s line, the
+		// top 20 methods by words. Counting only (nothing changes); off = one live-flag load a packet.
+		struct vd1_mc_entry
+		{
+			u32 packets, words, same;
+		};
+
+		struct vd1_mcount_stats
+		{
+			vd1_mc_entry by_reg[0x10000 / 4];
+			u64 packets, words, same, same_handled, handled, single, two_to_four, five_plus, put_moved, put_reads;
+			u64 last_us;
+		};
+
+		vd1_mcount_stats* s_vd1_mcount = nullptr;      // made at the first use (~200 KB)
+
+		vd1_mcount_stats& vd1_mc()
+		{
+			if (!s_vd1_mcount)
+			{
+				s_vd1_mcount = new vd1_mcount_stats{};
+			}
+			return *s_vd1_mcount;
+		}
+
+		void vd1_mc_packet(u32 reg, u32 count, u32 put)
+		{
+			auto& m = vd1_mc();
+			static u32 s_last_put = 0;
+			m.put_reads++;
+			m.put_moved += put != s_last_put;
+			s_last_put = put;
+			m.packets++;
+			m.by_reg[reg & 0x3fff].packets++;
+			(count <= 1 ? m.single : count <= 4 ? m.two_to_four : m.five_plus)++;
+		}
+
+		void vd1_mc_log()
+		{
+			auto& m = vd1_mc();
+			const u64 now = get_system_time();
+			if (!m.last_us)
+			{
+				m.last_us = now;
+				return;
+			}
+			if (now - m.last_us < 10'000'000)
+			{
+				return;
+			}
+			std::vector<u32> regs;
+			for (u32 r = 0; r < 0x4000; ++r)
+			{
+				if (m.by_reg[r].words || m.by_reg[r].packets)
+				{
+					regs.push_back(r);
+				}
+			}
+			std::sort(regs.begin(), regs.end(), [&](u32 a, u32 b) { return m.by_reg[a].words > m.by_reg[b].words; });
+			std::string top, name;
+			for (usz i = 0; i < regs.size() && i < 20; ++i)
+			{
+				const u32 r = regs[i];
+				const auto got = rsx::get_method_name(r, name);
+				fmt::append(top, " %s:%u/%u/%u", std::string(got.second.empty() ? std::string_view(name) : got.second),
+					m.by_reg[r].packets, m.by_reg[r].words, m.by_reg[r].same);
+			}
+			rsx_log.notice("vanillad1: MCOUNT 10s: packets %llu (1 word %llu, 2-4 %llu, 5+ %llu), words %llu, already held %llu "
+				"(of the words with a handler %llu: %llu); put had moved at %llu of %llu packet reads; %u methods; top (packets/words/held):%s",
+				m.packets, m.single, m.two_to_four, m.five_plus, m.words, m.same, m.handled, m.same_handled, m.put_moved, m.put_reads,
+				::size32(regs), top);
+			std::memset(static_cast<void*>(&m), 0, sizeof(m));
+			m.last_us = now;
+		}
+
 		void vd1_fchain_log(u32 mode)
 		{
 			auto& s = s_vd1_fc;
@@ -1219,6 +1300,13 @@ namespace rsx
 			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
 		}
 
+		// vanillad1: X527.17d MCOUNT (SP20=1): this plain packet, and every word below
+		const bool vd1_mcount = vd1::live(vd1::lf::SP20) == 1;
+		if (vd1_mcount) [[unlikely]]
+		{
+			vd1_mc_packet((command.reg & 0xffff) >> 2, fifo_ctrl->get_remaining_args_count() + 1, ctrl->put & ~3);
+		}
+
 		// vanillad1: X527.17 FCHAIN (live SP18): at a packet's end (read_unsafe gave nothing), the next plain packet without leaving
 		// run_FIFO; see vd1_fchain_stats above for what makes it the same as stock's way round
 		auto vd1_fchain_next = [&](FIFO::register_pair& next) -> bool
@@ -1279,6 +1367,10 @@ namespace rsx
 
 			m_cycles_counter++;
 			s.taken++;
+			if (vd1_mcount) [[unlikely]]          // X527.17d MCOUNT: a chained packet is a packet too
+			{
+				vd1_mc_packet((next.reg & 0xffff) >> 2, count, ctrl->put & ~3);
+			}
 			return true;
 		};
 
@@ -1396,6 +1488,24 @@ namespace rsx
 			if (m_vd1_ltrace && (reg == NV406E_SET_REFERENCE || reg == NV406E_SEMAPHORE_ACQUIRE)) [[unlikely]]
 			{
 				vd1_label_note(reg == NV406E_SET_REFERENCE ? 'R' : 'A', fifo_ctrl->get_pos(), value);
+			}
+
+			if (vd1_mcount) [[unlikely]]          // X527.17d MCOUNT: the word, and whether the register held it already
+			{
+				auto& m = vd1_mc();
+				auto& e = m.by_reg[reg & 0x3fff];
+				const bool held = m_ctx->register_state->registers[reg] == value;
+				const bool handled = methods[reg] != nullptr;
+				e.words++;
+				e.same += held;
+				m.words++;
+				m.same += held;
+				m.handled += handled;
+				m.same_handled += held && handled;
+				if ((m.words & 0xffff) == 0)
+				{
+					vd1_mc_log();
+				}
 			}
 
 			m_ctx->register_state->decode(reg, value);
