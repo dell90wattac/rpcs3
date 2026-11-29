@@ -36,9 +36,9 @@ namespace rsx
 	{
 		inline constexpr u32 max_size = 0x4000;
 		inline constexpr u32 hot_writes = 2;
-		inline constexpr u32 slots = 16;
+		inline constexpr u32 n_slots = 16; // not "slots": a Qt macro in the GUI project
 
-		inline std::atomic<u64> g_slot[slots]{}; // base << 32 | write faults seen at that base
+		inline std::atomic<u64> g_slot[n_slots]{}; // base << 32 | write faults seen at that base
 		inline std::atomic<u64> g_wfaults{0};    // write faults on candidate sections (any TINYTEX mode)
 		inline std::atomic<u64> g_hot{0};        // uploads of a hot section (1: guarded by hash; 2: guarded by pages, counted)
 		inline std::atomic<u64> g_relooks{0};    // 1: a cached descriptor of a hot texture looked up again at a draw
@@ -46,7 +46,7 @@ namespace rsx
 
 		inline u32 slot_of(u32 base)
 		{
-			return ((base >> 12) ^ (base >> 16)) % slots;
+			return ((base >> 12) ^ (base >> 16)) % n_slots;
 		}
 
 		inline void note_write(u32 base)

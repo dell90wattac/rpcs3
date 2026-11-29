@@ -677,7 +677,7 @@ namespace vk
 			const u64 gen = m_descriptor_pool->vd1_generation();
 			for (const auto& e : m_vd1_mru)
 			{
-				if (e.set == VK_NULL_HANDLE || e.hash != h || e.slots.size() != m_descriptor_slots.size())
+				if (e.set == VK_NULL_HANDLE || e.hash != h || e.written.size() != m_descriptor_slots.size())
 				{
 					continue;
 				}
@@ -685,7 +685,7 @@ namespace vk
 				bool same = true;
 				for (usz i = 0; i < m_descriptor_slots.size() && same; ++i)
 				{
-					same = vd1_slot_equal(e.slots[i], m_descriptor_slots[i]);
+					same = vd1_slot_equal(e.written[i], m_descriptor_slots[i]);
 				}
 
 				if (!same)
@@ -713,7 +713,7 @@ namespace vk
 			e.set = m_descriptor_set.value();
 			e.generation = m_descriptor_pool->vd1_generation();
 			e.hash = hash;
-			e.slots.assign(m_descriptor_slots.begin(), m_descriptor_slots.end());
+			e.written.assign(m_descriptor_slots.begin(), m_descriptor_slots.end());
 		}
 
 		VkDescriptorSet descriptor_table_t::commit()

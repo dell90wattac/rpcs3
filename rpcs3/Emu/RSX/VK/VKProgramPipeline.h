@@ -166,7 +166,7 @@ namespace vk
 				VkDescriptorSet set = VK_NULL_HANDLE;
 				u64 generation = 0;
 				u64 hash = 0;
-				std::vector<descriptor_slot_t> slots;
+				std::vector<descriptor_slot_t> written; // not "slots": a Qt macro
 			};
 			static constexpr u32 vd1_mru_size = 8;
 			std::array<vd1_mru_entry_t, vd1_mru_size> m_vd1_mru{};
