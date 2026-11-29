@@ -5,6 +5,7 @@
 #include "../Common/BufferUtils.h"
 #include "../rsx_methods.h"
 #include "vkutils/buffer_object.h"
+#include "util/asm.hpp" // vanillad1: X527.15 SP22: utils::get_tsc, get_tsc_freq
 
 #include <span>
 #include <bit> // vanillad1: X301 p24: std::rotl
@@ -78,6 +79,24 @@ namespace
 	u32 g_vd1_emu_index_hits = 0;
 	u32 g_vd1_emu_index_made = 0;
 
+	// vanillad1: X527.15 SP22 (live, counters only): what the vertex and index upload does a frame, by path, logged every 10 s
+	// ("vanillad1: vxstats 10s"). 1 = counts and bytes; 2 = also the time of each copy (two TSC reads around it). RSX thread.
+	struct vd1_vx_stats_t
+	{
+		u64 draws = 0, vx_none = 0;
+		u64 stock_hits = 0, stock_misses = 0, multi_hits = 0, multi_misses = 0, uncached = 0;
+		u64 persistent_bytes = 0, volatile_bytes = 0, copies = 0, copy_ticks = 0;
+		u64 idx_draws = 0, idx_hits = 0, idx_uploads = 0, idx_bytes = 0, idx_ticks = 0, idx_restart = 0;
+		u64 emu_draws = 0, emu_made = 0, emu_reused = 0, emu_bytes = 0, emu_prefix = 0;
+		u64 blocks[5] = {}; // draws by interleaved block count 0, 1, 2, 3, 4+
+	};
+	vd1_vx_stats_t g_vd1_vx{};
+
+	inline u64 vd1_vx_tsc(u32 mode)
+	{
+		return mode >= 2 ? utils::get_tsc() : 0;
+	}
+
 	std::tuple<u32, std::tuple<VkDeviceSize, VkIndexType>> generate_emulating_index_buffer(
 		const rsx::draw_clause& clause, u32 vertex_count,
 		vk::data_heap& m_index_buffer_ring_info)
@@ -87,12 +106,15 @@ namespace
 
 		const bool vd1_eidx = vd1::live(vd1::lf::EIDX) != 0;
 		const u64 vd1_key = (u64{static_cast<u32>(clause.primitive)} << 32) | vertex_count;
+		const u32 vd1_cnt = vd1::live(vd1::lf::SP22);
+		if (vd1_cnt) g_vd1_vx.emu_draws++;
 
 		if (vd1_eidx)
 		{
 			if (const auto found = g_vd1_emu_index_cache.find(vd1_key); found != g_vd1_emu_index_cache.end())
 			{
 				g_vd1_emu_index_hits++;
+				if (vd1_cnt) g_vd1_vx.emu_reused++;
 				return std::make_tuple(index_count, std::make_tuple(found->second, VK_INDEX_TYPE_UINT16));
 			}
 		}
@@ -101,7 +123,9 @@ namespace
 		vd1_idx_advance(offset_in_index_buffer, upload_size, m_index_buffer_ring_info.size()); // X301 p24: IXC's ring age
 		void* buf = m_index_buffer_ring_info.map(offset_in_index_buffer, upload_size);
 
+		const u64 vd1_t0 = vd1_vx_tsc(vd1_cnt);
 		g_fxo->get<rsx::dma_manager>().emulate_as_indexed(buf, clause.primitive, vertex_count);
+		if (vd1_cnt) g_vd1_vx.idx_ticks += vd1_vx_tsc(vd1_cnt) - vd1_t0, g_vd1_vx.emu_made++, g_vd1_vx.emu_bytes += upload_size;
 
 		m_index_buffer_ring_info.unmap();
 		g_vd1_emu_index_made++;
@@ -335,6 +359,7 @@ namespace
 						e.restart_index == vd1_restart_index && e.first8 == vd1_first8 && e.last8 == vd1_last8 && (vd1_this_frame || vd1_old_ok))
 					{
 						if (!vd1_this_frame) g_vd1_ixc_old_hits++;
+						if (vd1::live(vd1::lf::SP22)) g_vd1_vx.idx_draws++, g_vd1_vx.idx_hits++; // vanillad1: X527.15 SP22
 						std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info =
 							std::make_tuple(e.offset, vk::get_index_type(index_type));
 						return {prims, true, e.min_index, e.max_index, e.index_count, rsx::method_registers.vertex_data_base_index(), index_info};
@@ -363,6 +388,8 @@ namespace
 			* Upload index (and expands it if primitive type is not natively supported).
 			*/
 			u32 min_index, max_index;
+			const u32 vd1_cnt = vd1::live(vd1::lf::SP22); // vanillad1: X527.15 SP22
+			const u64 vd1_t0 = vd1_vx_tsc(vd1_cnt);
 			std::tie(min_index, max_index, index_count) = write_index_array_data_to_buffer(
 				dst,
 				command.raw_index_buffer, index_type,
@@ -370,6 +397,14 @@ namespace
 				rsx::method_registers.restart_index_enabled(),
 				rsx::method_registers.restart_index(),
 				[](auto prim) { return !vk::is_primitive_native(prim); });
+			if (vd1_cnt)
+			{
+				g_vd1_vx.idx_ticks += vd1_vx_tsc(vd1_cnt) - vd1_t0;
+				g_vd1_vx.idx_draws++;
+				g_vd1_vx.idx_uploads++;
+				g_vd1_vx.idx_bytes += upload_size;
+				if (emulate_restart) g_vd1_vx.idx_restart++;
+			}
 
 			if (min_index >= max_index)
 			{
@@ -483,6 +518,22 @@ void vd1_purge_upload_caches()
 				rsx_log.notice("vanillad1: ixc 10s: hits from earlier frames=%u, misses=%u, entries=%u, guard=%u",
 					g_vd1_ixc_old_hits, g_vd1_ixc_misses, static_cast<u32>(g_vd1_index_cache.size()), g_vd1_ixc_guard_ok ? 1u : 0u);
 			}
+			if (const u32 vd1_cnt = vd1::live(vd1::lf::SP22); vd1_cnt && s_frames) // vanillad1: X527.15 SP22
+			{
+				const auto& v = g_vd1_vx;
+				const double f = s_frames;
+				const double us_per_tick = utils::get_tsc_freq() ? 1e6 / static_cast<double>(utils::get_tsc_freq()) : 0.;
+				rsx_log.notice("vanillad1: vxstats 10s: SP22=%u frames %u; a frame: draws %.0f (no vertex data %.0f; blocks 0/1/2/3/4+: %.0f/%.0f/%.0f/%.0f/%.0f); "
+					"vertex: stock cache hits %.0f misses %.0f, multi-block hits %.0f misses %.0f, not cacheable %.0f; copied %.0f KB persistent, %.0f KB volatile "
+					"in %.0f copies, %.0f us; index: indexed draws %.0f, cache hits %.0f, uploads %.0f (%.0f KB, restart %.0f), %.0f us with the emulated lists; "
+					"emulated: draws %.0f, made %.0f (%.0f KB), reused %.0f (SP23 prefix %.0f)",
+					vd1_cnt, s_frames, v.draws / f, v.vx_none / f, v.blocks[0] / f, v.blocks[1] / f, v.blocks[2] / f, v.blocks[3] / f, v.blocks[4] / f,
+					v.stock_hits / f, v.stock_misses / f, v.multi_hits / f, v.multi_misses / f, v.uncached / f,
+					v.persistent_bytes / 1024. / f, v.volatile_bytes / 1024. / f, v.copies / f, v.copy_ticks * us_per_tick / f,
+					v.idx_draws / f, v.idx_hits / f, v.idx_uploads / f, v.idx_bytes / 1024. / f, v.idx_restart / f, v.idx_ticks * us_per_tick / f,
+					v.emu_draws / f, v.emu_made / f, v.emu_bytes / 1024. / f, v.emu_reused / f, v.emu_prefix / f);
+			}
+			g_vd1_vx = {};
 			if (s_frames)
 			{
 				rsx_log.notice("vanillad1: attrib ring 10s: KB a frame avg=%u max=%u, ring KB=%u, guard=%u",
@@ -512,6 +563,15 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	{
 		g_vd1_vertex_cache.clear();
 		g_vd1_index_cache.clear();
+		g_vd1_emu_index_cache.clear(); // vanillad1: X527.15: EIDX's / SP23's ring offsets move with the heap too
+	}
+
+	// vanillad1: X527.15 SP22: counters
+	const u32 vd1_cnt = vd1::live(vd1::lf::SP22);
+	if (vd1_cnt)
+	{
+		g_vd1_vx.draws++;
+		g_vd1_vx.blocks[std::min<usz>(m_vertex_layout.interleaved_blocks.size(), 4)]++;
 	}
 
 	draw_command_visitor visitor(m_index_buffer_ring_info, m_vertex_layout);
@@ -632,6 +692,14 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			if (vd1_vxc && !in_cache) g_vd1_vxc_misses++;
 		}
 
+		if (vd1_cnt) // vanillad1: X527.15 SP22: which cache answered
+		{
+			if (to_store || (storage_address != umax && in_cache)) (in_cache ? g_vd1_vx.stock_hits : g_vd1_vx.stock_misses)++;
+			else if (vd1_entry.count) (in_cache ? g_vd1_vx.multi_hits : g_vd1_vx.multi_misses)++;
+			else g_vd1_vx.uncached++;
+			if (!in_cache) g_vd1_vx.persistent_bytes += required.first;
+		}
+
 		if (!in_cache)
 		{
 			m_frame_stats.vertex_cache_miss_count++;
@@ -663,6 +731,14 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		volatile_range_base = static_cast<u32>(volatile_offset);
 	}
 
+	// vanillad1: X527.15 SP22: the copies' bytes and time (=2)
+	const u64 vd1_c0 = vd1_vx_tsc(vd1_cnt);
+	if (vd1_cnt)
+	{
+		g_vd1_vx.volatile_bytes += required.second;
+		if (!required.first && !required.second) g_vd1_vx.vx_none++;
+	}
+
 	//Write all the data once if possible
 	if (required.first && required.second && volatile_offset > persistent_offset)
 	{
@@ -690,6 +766,12 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			m_draw_processor.write_vertex_data_to_memory(m_vertex_layout, vertex_base, vertex_count, nullptr, volatile_mapping);
 			m_attrib_ring_info.unmap();
 		}
+	}
+
+	if (vd1_cnt && ((required.first && persistent_offset != umax) || required.second))
+	{
+		g_vd1_vx.copies++;
+		g_vd1_vx.copy_ticks += vd1_vx_tsc(vd1_cnt) - vd1_c0;
 	}
 
 	if (vk::test_status_interrupt(vk::heap_changed))
