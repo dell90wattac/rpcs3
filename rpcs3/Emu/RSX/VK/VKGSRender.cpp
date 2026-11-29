@@ -4984,6 +4984,7 @@ namespace
 		u32 labels = 0, ran = 0, retired = 0, late = 0, spu_live = 0, slot = 0, unfilled = 0, abort = 0, nosurf = 0, badsurf = 0, taken = 0;
 		u32 pre = 0; u64 pre_us = 0, pre_max = 0; // vanillad1: X527 SDPRE
 		u64 pre_pending = 0, pre_since_us = 0; u32 pre_pending_max = 0; // vanillad1: X527 SUBN: the command buffer at the pre-flush
+		u32 ho2_guarded = 0, ho2 = 0; u64 ho2_us = 0, ho2_max = 0; // vanillad1: X527.14 HO2
 		u32 spins = 0, gpu_waits = 0, timeouts = 0, checks = 0, check_bad = 0, dumps = 0;
 		u64 spin_us = 0, spin_max = 0, gpu_us = 0, gpu_max = 0, retire_us = 0, retire_max = 0;
 		u64 last_ms = 0, last_flip = 0;
@@ -5004,6 +5005,11 @@ namespace
 			c.retire_us / 1000. / frames, c.retire_max / 1000., c.checks, c.check_bad, c.dumps,
 			vd1::live(vd1::lf::SDPRE), c.pre, c.pre_us / 1000. / frames, c.pre_max / 1000.,
 			c.pre ? double(c.pre_pending) / c.pre : 0., c.pre_pending_max, c.pre ? c.pre_since_us / 1000. / c.pre : 0.);
+		if (vd1::live(vd1::lf::HO2) || c.ho2_guarded) // vanillad1: X527.14 HO2
+		{
+			rsx_log.notice("vanillad1: HO2 10s: HO2=%u %llu frames, labels %u, the depth input's last page still guarded at the label %u, pre-flushes %u, %.3f ms a frame (max %.2f ms)",
+				vd1::live(vd1::lf::HO2), frames, c.labels, c.ho2_guarded, c.ho2, c.ho2_us / 1000. / frames, c.ho2_max / 1000.);
+		}
 		const u32 dumps = c.dumps;
 		c = {};
 		c.last_ms = now;
@@ -5104,6 +5110,33 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 		c.pre++;
 		c.pre_us += d_pre;
 		c.pre_max = std::max(c.pre_max, d_pre);
+	}
+
+	// vanillad1: X527.14 HO2 (live, the SPUs doing the job as for SDPRE): the depth copy (z_ea, 1024 x 624 x 4 = 0x270000) ends
+	// at 0x44813A80, where the second hand-off buffer (G-buffer A, X300.2) starts, so the input's last page (0x44813000) stays
+	// guarded by G-buffer A's section after SDPRE's flush: the job's GETLs of its last rows (SPU pc 0x0748c) fault there (X527
+	// fight, per 10 s: "blk 0x44810000" 2,016 faults, 1.1 s, and "sec 0x44813a80" 539, 0.3 s, the SPUs queued on the cache
+	// lock behind each other). 1 = this thread runs the stock CPU-read flush of that page too (G-buffer A written back and
+	// unprotected, as the SPU's first fault would), right after SDPRE's; 2 = check mode: the page is looked at and counted,
+	// nothing flushed. With SDPRE off the page's guard is the depth copy itself, which this flush then writes back.
+	if ((mode != sd_on || vd1::live(vd1::lf::SDSMSPU)) && vd1::live(vd1::lf::HO2) && z_ea && w && h && w <= 2048 && h <= 1248)
+	{
+		const u32 last = z_ea + w * 4u * h - 1u;
+
+		if (m_texture_cache.vd1_page_locked(last))
+		{
+			c.ho2_guarded++;
+
+			if (vd1::live(vd1::lf::HO2) == 1)
+			{
+				const u64 t_ho2 = get_system_time();
+				on_access_violation(last, false);
+				const u64 d_ho2 = get_system_time() - t_ho2;
+				c.ho2++;
+				c.ho2_us += d_ho2;
+				c.ho2_max = std::max(c.ho2_max, d_ho2);
+			}
+		}
 	}
 
 	if (mode == sd_stats)

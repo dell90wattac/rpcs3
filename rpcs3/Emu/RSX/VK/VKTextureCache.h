@@ -709,6 +709,14 @@ namespace vk
 		// limit_us = 0: look once (check mode). Returns 0 nothing to wait for (every copy done, or one the stock path must still
 		// record or submit, or a flush_always section), 1 waited until every copy finished, 2 gave up (the cache changed or a
 		// copy was dropped meanwhile), 3 a copy is still running (check mode: stock would wait under the lock), 4 timed out.
+		// vanillad1: X527.14 HO2: a locked section (page-guarded or hashed) still covers the page holding addr
+		bool vd1_page_locked(u32 addr)
+		{
+			const auto page = utils::address_range32::start_length(addr & ~0xfffu, 0x1000);
+			reader_lock lock(m_cache_mutex);
+			return m_storage.range_begin(page, rsx::section_bounds::locked_range, true) != m_storage.range_end();
+		}
+
 		int vd1_tc_prewait(const thrashed_set& data, u64 limit_us)
 		{
 			if (data.sections_to_flush.empty())
