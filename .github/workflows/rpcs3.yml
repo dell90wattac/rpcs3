@@ -321,13 +321,13 @@ jobs:
           echo "changed since $base:"; echo "$changed"
           srcs=$(echo "$changed" | grep -E '[.]cpp$' || true)
           for h in $(echo "$changed" | grep -E '[.](h|hpp)$'); do
-            srcs="$srcs"$'\n'"$(grep -rl --include=*.cpp -F "$(basename "$h")\"" rpcs3 | head -4)"
+            srcs="$srcs"$'\n'"$(grep -rl --include=*.cpp -F "$(basename "$h")\"" rpcs3 | head -4 || true)"
           done
           : > precheck.txt
           for f in $(echo "$srcs" | grep . | sort -u | head -16); do
             rel=${f#rpcs3/}
             win=$(echo "$rel" | tr '/' '\\')
-            proj=$(grep -l -F "Include=\"$win\"" rpcs3/*.vcxproj | head -1)
+            proj=$(grep -l -F "Include=\"$win\"" rpcs3/*.vcxproj | head -1 || true)
             if [ -n "$proj" ]; then echo "$proj|$win" >> precheck.txt; else echo "no project lists $f"; fi
           done
           echo "to compile:"; cat precheck.txt
