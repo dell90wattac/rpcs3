@@ -3264,6 +3264,7 @@ namespace rsx
 			switch (cls)
 			{
 			case 1: return vd1::live(vd1::lf::SP6);
+			case 2: return vd1::live(vd1::lf::SP7); // vanillad1: X527.15 SP7: RGBA16F (census (b))
 			default: return 0;
 			}
 		}
