@@ -116,6 +116,10 @@ namespace vk
 			const rsx::image_copy_subresource_layers& mip_layers = {},
 			bool compatible_formats = false, VkFilter filter = VK_FILTER_LINEAR);
 
+	// vanillad1: X527.14c DSHRINK (live SP1) at the readback of a colour section that still inherits a depth surface
+	bool vd1_dshrink_copy(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect);
+	void vd1_dshrink_check(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect);
+
 	std::pair<VkFormat, VkComponentMapping> get_compatible_surface_format(rsx::surface_color_format color_format);
 
 	// Runtime stuff

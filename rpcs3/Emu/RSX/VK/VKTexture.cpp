@@ -849,6 +849,43 @@ namespace vk
 		}
 	}
 
+	// vanillad1: X527.14c DSHRINK at the readback (VKTextureCache.h copy_texture): src = the depth surface a colour section still
+	// has to inherit, dst = the readback's guest-size target. Shrink first: true = recorded (SP1=1), false = do the stock path.
+	bool vd1_dshrink_copy(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect)
+	{
+		vd1_dshrink::g_eligible++;
+		vd1_dshrink::log();
+
+		if (!vd1_dshrink::blit_supported(src->format()))
+		{
+			vd1_dshrink::g_noblit++;
+			return false;
+		}
+
+		if (!vd1_dshrink::shrink_first(cmd, src, dst, src_rect, dst_rect, {}, u8{0}, u8{0}))
+		{
+			return false;
+		}
+
+		vd1_dshrink::g_shrunk++;
+		return true;
+	}
+
+	// SP1=2 at the readback: after the stock path wrote dst, compare it with the shrink-first path (one call in 30)
+	void vd1_dshrink_check(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect)
+	{
+		vd1_dshrink::g_eligible++;
+		vd1_dshrink::log();
+
+		if (!vd1_dshrink::blit_supported(src->format()))
+		{
+			vd1_dshrink::g_noblit++;
+			return;
+		}
+
+		vd1_dshrink::run_check(cmd, src, dst, src_rect, dst_rect, {});
+	}
+
 	void copy_scaled_image(const vk::command_buffer& cmd,
 		vk::image* src, vk::image* dst,
 		const coord3i& src_rect, const coord3i& dst_rect,
