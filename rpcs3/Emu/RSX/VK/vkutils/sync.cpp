@@ -13,6 +13,11 @@
 #include "util/asm.hpp"
 #include "util/logs.hpp"
 
+namespace rsx
+{
+	void vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU (live), RSXThread.cpp: no-op off the RSX thread or at 0
+}
+
 namespace vk
 {
 	void vd1_cs_help_drain(); // vanillad1: X527 C1 (CSUB), VKCommandStream.cpp
@@ -577,7 +582,9 @@ namespace vk
 
 		if (timeout)
 		{
-			return vkWaitForFences(*g_render_device, 1, &pFence->handle, VK_FALSE, timeout * 1000ull);
+			const VkResult vd1_res = vkWaitForFences(*g_render_device, 1, &pFence->handle, VK_FALSE, timeout * 1000ull);
+			if (vd1_res == VK_SUCCESS) rsx::vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU
+			return vd1_res;
 		}
 		else
 		{
@@ -594,6 +601,7 @@ namespace vk
 				}
 			}
 
+			rsx::vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU
 			return VK_SUCCESS;
 		}
 	}
@@ -615,6 +623,7 @@ namespace vk
 			switch (const auto status = pEvent->status())
 			{
 			case VK_EVENT_SET:
+				rsx::vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU
 				return VK_SUCCESS;
 			case VK_EVENT_RESET:
 				break;
