@@ -1948,7 +1948,7 @@ void VKGSRender::end()
 	// dirty bits made the stage run (analyse_current_rsx_pipeline's prefetches, load_program's lookup), its cycles, and
 	// whether its result (the pipeline and both programs) came out the same as the last draw's: a stage that ran and
 	// changed nothing is what any memo of the stage could save, at most. Counting only.
-	const bool vd1_ps = vd1::live(vd1::lf::SP20) == 1;
+	const bool vd1_ps = vd1::live(vd1::lf::SP33) == 1;
 	const u32 vd1_ps_bits = vd1_ps ? static_cast<u32>(m_graphics_state.load()) : 0u;
 	const auto* vd1_ps_prog = m_program;
 	const auto* vd1_ps_vp = m_vertex_prog;
