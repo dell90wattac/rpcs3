@@ -350,7 +350,7 @@ namespace
 	struct vd1_ix_state
 	{
 		u32 mode = 0;        // 0 off, 1 reuse, 2 check
-		u32 row = umax;      // the table row: a valid entry (=2: to compare) or the one being made
+		u64 row = 0;         // the entry's key: a valid entry (=2: to compare) or the one being made; 0 = none
 		bool made = false;   // =1: the row was made for this draw and its slot is to be filled
 		u32 type_size = 0;
 	};
@@ -669,13 +669,19 @@ namespace
 		u64 eligible = 0, hits = 0, hit_bytes = 0, misses_new = 0, misses_changed = 0, misses_unarmable = 0, misses_slot = 0;
 		u64 uncacheable = 0, armed = 0, rearmed = 0, hot = 0, conflicts = 0, compared = 0, different = 0;
 		u64 ix_eligible = 0, ix_hits = 0, ix_hit_bytes = 0, ix_new = 0, ix_changed = 0, ix_unarmable = 0, ix_compared = 0, ix_different = 0;
+		u64 seen_once = 0; // keys seen a first time (no slot until a second sighting)
 		u32 logged = 0;
 	};
 
 	std::vector<vd1_vx_chunk_t> g_vd1_vx_chunks;
 	std::unique_ptr<atomic_t<u32>[]> g_vd1_vx_epoch_store;
-	std::vector<vd1_vx_entry_t> g_vd1_vx_table;
+	// build 2676d832: a flat 65,536-row table (7.6 MB) was probed cold on every draw and cost what the copies saved (+0.2 % against
+	// +3.7 % with the map): back to the compact map (values stored densely, a few thousand entries)
+	rsx::unordered_map<u64, vd1_vx_entry_t> g_vd1_vx_emap;
 	u32 g_vd1_vx_entries_used = 0;
+	// a block (or index array) gets a slot only when seen a second time at the same address and size: blocks that move every
+	// frame are never stored. A direct-mapped list of keys seen once (32 KiB)
+	std::array<u64, 4096> g_vd1_vx_seen{};
 	u32 g_vd1_vx_sweep_pos = 0;
 	u32 g_vd1_vx_chunks_ever = 0; // chunks armed at least once (the texture cache keeps their sections)
 	u64 g_vd1_vx_swept = 0;
@@ -751,7 +757,7 @@ namespace
 		const u32 nchunks = static_cast<u32>(0x1'0000'0000ull >> vd1_vx_chunk_shift());
 		g_vd1_vx_chunks.assign(nchunks, vd1_vx_chunk_t{});
 		g_vd1_vx_epoch_store = std::make_unique<atomic_t<u32>[]>(nchunks); // zeroed; lives for the process (the hook may read it)
-		g_vd1_vx_table.assign(vd1_vx_table_size, vd1_vx_entry_t{});
+		g_vd1_vx_emap.clear();
 		g_vd1_vx_entries_used = 0;
 		rsx::g_vd1_vx_shift = vd1_vx_chunk_shift();
 		rsx::g_vd1_vx_epochs = g_vd1_vx_epoch_store.get();
@@ -814,8 +820,10 @@ namespace
 
 	vd1_vx_entry_t* vd1_vx_find(const vd1_vx_entry_t& w)
 	{
-		auto& t = g_vd1_vx_table[w.key & (vd1_vx_table_size - 1)];
-		if (t.key == w.key && t.kind == w.kind && t.aux == w.aux && t.n == w.n &&
+		const auto it = g_vd1_vx_emap.find(w.key);
+		if (it == g_vd1_vx_emap.end()) return nullptr;
+		auto& t = it->second;
+		if (t.kind == w.kind && t.aux == w.aux && t.n == w.n &&
 			std::memcmp(t.src, w.src, sizeof(w.src)) == 0 && std::memcmp(t.size, w.size, sizeof(w.size)) == 0)
 		{
 			return &t;
@@ -823,28 +831,53 @@ namespace
 		return nullptr;
 	}
 
-	void vd1_vx_erase(vd1_vx_entry_t& t)
+	vd1_vx_entry_t* vd1_vx_by_key(u64 key)
 	{
-		if (!t.key) return;
-		if (t.slot != umax) vd1_vx_free_later(t.slot, t.total);
-		t = {};
-		g_vd1_vx_entries_used--;
+		const auto it = g_vd1_vx_emap.find(key);
+		return it == g_vd1_vx_emap.end() ? nullptr : &it->second;
 	}
 
-	// Entries not drawn for more than max_age frames go: a step of 2,048 table rows a frame (age 32), or the whole table at once
-	// when the slots run out (age 2)
-	void vd1_vx_sweep(u32 frame, u32 max_age, u32 rows)
+	// The entry goes (its slot after the GPU); the reference is dead afterwards
+	void vd1_vx_erase(vd1_vx_entry_t& t)
 	{
-		if (g_vd1_vx_table.empty()) return;
-		for (u32 i = 0; i < rows; i++)
+		const u64 key = t.key;
+		if (!key) return;
+		if (t.slot != umax) vd1_vx_free_later(t.slot, t.total);
+		g_vd1_vx_emap.erase(key);
+		g_vd1_vx_entries_used = ::size32(g_vd1_vx_emap);
+	}
+
+	// Entries not drawn for more than max_age frames go: every 32 frames (age 32), or at once when the slots run out (age 2)
+	void vd1_vx_sweep(u32 frame, u32 max_age, u32 /*rows*/)
+	{
+		for (auto it = g_vd1_vx_emap.begin(); it != g_vd1_vx_emap.end();)
 		{
-			auto& t = g_vd1_vx_table[g_vd1_vx_sweep_pos++ & (vd1_vx_table_size - 1)];
-			if (t.key && frame - t.last_frame > max_age)
+			if (frame - it->second.last_frame > max_age)
 			{
-				vd1_vx_erase(t);
+				if (it->second.slot != umax) vd1_vx_free_later(it->second.slot, it->second.total);
+				it = g_vd1_vx_emap.erase(it);
 				g_vd1_vx_swept++;
 			}
+			else
+			{
+				++it;
+			}
 		}
+		g_vd1_vx_entries_used = ::size32(g_vd1_vx_emap);
+	}
+
+	// The second-sighting rule: true when this key was seen once before without an entry (it may be stored now)
+	bool vd1_vx_seen_twice(u64 key)
+	{
+		auto& s = g_vd1_vx_seen[(key ^ (key >> 29)) & 4095];
+		if (s == key)
+		{
+			s = 0;
+			return true;
+		}
+		s = key;
+		g_vd1_vxr.seen_once++;
+		return false;
 	}
 
 	// A chunk armed and unchanged since; false: hot, armed already this frame and written since, or refused
@@ -920,16 +953,13 @@ namespace
 		w.last_frame = frame;
 		w.epoch_sum = vd1_vx_epoch_sum(w);
 
-		auto& t = g_vd1_vx_table[w.key & (vd1_vx_table_size - 1)];
-		if (t.key)
+		auto& t = g_vd1_vx_emap[w.key];
+		if (t.key && t.slot != umax)
 		{
-			if (t.slot != umax) vd1_vx_free_later(t.slot, t.total); // a colliding entry gives way
-		}
-		else
-		{
-			g_vd1_vx_entries_used++;
+			vd1_vx_free_later(t.slot, t.total); // a colliding entry (the same hash, another block) gives way
 		}
 		t = w;
+		g_vd1_vx_entries_used = ::size32(g_vd1_vx_emap);
 		return &t;
 	}
 
@@ -1001,6 +1031,7 @@ namespace
 			vd1_vx_erase(*e);
 		}
 
+		if (!vd1_vx_seen_twice(want.key)) return umax; // a block gets a slot only at its second sighting
 		auto* e = vd1_vx_make(tc, want, frame, total, g_vd1_vxr.misses_unarmable, g_vd1_vxr.misses_slot);
 		if (!e) return umax;
 		g_vd1_vxr.misses_new++;
@@ -1035,7 +1066,7 @@ namespace
 // vanillad1: X527.15 SP24: the renderer's teardown (before the device goes)
 void vd1_vx_shutdown()
 {
-	for (auto& t : g_vd1_vx_table) t = {};
+	g_vd1_vx_emap.clear();
 	g_vd1_vx_entries_used = 0;
 	for (auto& c : g_vd1_vx_chunks) c = {};
 	g_vd1_vx_view.reset();
@@ -1072,9 +1103,10 @@ namespace
 	bool vd1_ix_begin(vd1_ix_state& s, const std::span<const std::byte>& src, rsx::index_array_type type, rsx::primitive_type prim,
 		bool restart, bool emulate_restart, u32 restart_index, u64& offset, u32& min_index, u32& max_index, u32& index_count)
 	{
-		vd1_ix_pending() = {};
 		s.mode = vd1_ix_mode();
-		if (!s.mode || !g_vd1_vx_tc || !g_vd1_vx_dev || !vd1_vx_init(*g_vd1_vx_dev, g_vd1_vx_maxview))
+		if (!s.mode) return false; // off: one load
+		vd1_ix_pending().key = 0;
+		if (!g_vd1_vx_tc || !g_vd1_vx_dev || !vd1_vx_init(*g_vd1_vx_dev, g_vd1_vx_maxview))
 		{
 			s.mode = 0;
 			return false;
@@ -1088,7 +1120,6 @@ namespace
 		}
 		g_vd1_vxr.ix_eligible++;
 
-		const u32 row = static_cast<u32>(want.key & (vd1_vx_table_size - 1));
 		if (auto* e = vd1_vx_find(want))
 		{
 			if (e->epoch_sum == vd1_vx_epoch_sum(*e))
@@ -1105,7 +1136,7 @@ namespace
 					g_vd1_ix_bind = true;
 					return true;
 				}
-				s.row = row; // =2: compared after the stock conversion
+				s.row = e->key; // =2: compared after the stock conversion
 				return false;
 			}
 
@@ -1113,9 +1144,10 @@ namespace
 			vd1_vx_erase(*e);
 		}
 
-		// remember the description for vd1_ix_make_slot (in the table only once made)
+		// remember the description for vd1_ix_make_slot (stored only at its second sighting)
+		s.row = 0;
+		if (!vd1_vx_seen_twice(want.key)) return false;
 		vd1_ix_pending() = want;
-		s.row = umax;
 		s.made = false;
 		return false;
 	}
@@ -1128,7 +1160,7 @@ namespace
 		auto* e = vd1_vx_make(*g_vd1_vx_tc, want, g_vd1_frame, bytes, g_vd1_vxr.ix_unarmable, no_slot);
 		want = {};
 		if (!e) return nullptr;
-		s.row = static_cast<u32>(e->key & (vd1_vx_table_size - 1));
+		s.row = e->key;
 		s.made = true;
 		g_vd1_vxr.ix_new++;
 		return g_vd1_vx_map + e->slot;
@@ -1136,26 +1168,27 @@ namespace
 
 	u64 vd1_ix_finish(vd1_ix_state& s, u32 min_index, u32 max_index, u32 index_count)
 	{
-		auto& e = g_vd1_vx_table[s.row];
-		e.min_index = min_index;
-		e.max_index = max_index;
-		e.index_count = index_count;
+		auto* e = vd1_vx_by_key(s.row);
+		if (!e) return umax;
+		e->min_index = min_index;
+		e->max_index = max_index;
+		e->index_count = index_count;
 		if (s.mode == 1) g_vd1_ix_bind = true;
-		return e.slot;
+		return e->slot;
 	}
 
 	void vd1_ix_abort(vd1_ix_state& s)
 	{
-		if (s.row != umax) vd1_vx_erase(g_vd1_vx_table[s.row]);
-		s.row = umax;
+		if (auto* e = s.row ? vd1_vx_by_key(s.row) : nullptr) vd1_vx_erase(*e);
+		s.row = 0;
 	}
 
 	void vd1_ix_after_stock(vd1_ix_state& s, const void* stock_bytes, u32 bytes, u32 min_index, u32 max_index, u32 index_count)
 	{
-		if (s.row != umax)
+		if (auto* pe = s.row ? vd1_vx_by_key(s.row) : nullptr)
 		{
 			// a valid entry: its list against stock's
-			auto& e = g_vd1_vx_table[s.row];
+			auto& e = *pe;
 			g_vd1_vxr.ix_compared++;
 			if (e.min_index != min_index || e.max_index != max_index || e.index_count != index_count ||
 				std::memcmp(g_vd1_vx_map + e.slot, stock_bytes, bytes) != 0)
@@ -1197,7 +1230,7 @@ void vd1_purge_upload_caches()
 	g_vd1_frame++; // X301: entries from earlier frames count only under VXC
 	if (vd1::live(vd1::lf::SP24) || vd1_ix_mode())
 	{
-		vd1_vx_sweep(g_vd1_frame, 32, 2048); // vanillad1: X527.15 SP24: entries not drawn for 32 frames go (the table in 32 steps)
+		if (!(g_vd1_frame & 31)) vd1_vx_sweep(g_vd1_frame, 32, 0); // vanillad1: X527.15 SP24: entries not drawn for 32 frames go
 	}
 
 	// X301 p24: this frame's attribute allocation; VXC=1 reuses older entries next frame only if it stayed under 1/8 ring
@@ -1267,12 +1300,12 @@ void vd1_purge_upload_caches()
 					"chunk changed %llu, hot or unarmable %llu, no slot %llu, uncacheable %llu; chunks armed %llu, re-armed %llu, made hot %llu, "
 					"refused %llu, tracked %u; entries %u, slot MiB used %.1f of %u; watches dirtied by: write fault %u, read with write-back %u, "
 					"surface over it %u, unmap %u, other %u, direct %u; =2 compared %llu, different %llu; entries swept (not drawn for 32 frames) %llu, "
-					"chunks hot now %u; index lists (SP23=%u): eligible %llu, reuse hits %llu (%.1f MiB not converted), new %llu, changed %llu, "
+					"chunks hot now %u, keys seen once (no slot until seen again) %llu; index lists (SP23=%u): eligible %llu, reuse hits %llu (%.1f MiB not converted), new %llu, changed %llu, "
 					"hot or unarmable %llu, =2 compared %llu, different %llu",
 					vd1_vx_mode, s_frames, r.eligible, r.hits, r.hit_bytes / 1048576., r.misses_new, r.misses_changed, r.misses_unarmable, r.misses_slot,
 					r.uncacheable, r.armed, r.rearmed, r.hot, r.conflicts, tracked, g_vd1_vx_entries_used, g_vd1_vx_used / 1048576.,
 					g_vd1_vx_buf_size >> 20, by[1].load(), by[2].load(), by[3].load(), by[4].load(), by[5].load(), by[0].load(), r.compared, r.different,
-					g_vd1_vx_swept, hot_now, vd1::live(vd1::lf::SP23), r.ix_eligible, r.ix_hits, r.ix_hit_bytes / 1048576., r.ix_new, r.ix_changed,
+					g_vd1_vx_swept, hot_now, r.seen_once, vd1::live(vd1::lf::SP23), r.ix_eligible, r.ix_hits, r.ix_hit_bytes / 1048576., r.ix_new, r.ix_changed,
 					r.ix_unarmable, r.ix_compared, r.ix_different);
 			}
 			g_vd1_vx_swept = 0;
