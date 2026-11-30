@@ -2772,12 +2772,14 @@ bool VKGSRender::load_program()
 
 	if (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits)
 	{
+		const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 		get_current_fragment_program(fs_sampler_state);
 		ensure(current_fragment_program.valid);
 
 		get_current_vertex_program(vs_sampler_state);
 
 		m_graphics_state.clear(rsx::pipeline_state::invalidate_pipeline_bits);
+		if (m_vd1_ph_on) m_vd1_ph_inner[1] += utils::get_tsc() - vd1_ph_t;
 	}
 	else if (!(m_graphics_state & rsx::pipeline_state::pipeline_config_dirty) &&
 		m_program &&
@@ -2882,12 +2884,18 @@ bool VKGSRender::load_program()
 		const u32 vd1_masks_before[4] = { vd1_att[0].colorWriteMask, vd1_att[1].colorWriteMask, vd1_att[2].colorWriteMask, vd1_att[3].colorWriteMask };
 
 		// Load current program from cache
+		const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
+		m_prog_buffer->m_vd1_ph_on = m_vd1_ph_on;
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_program_cache_hint,
 			vertex_program,
 			fragment_program,
 			m_pipeline_properties,
 			shadermode != shader_mode::recompiler, true);
+		if (m_vd1_ph_on) // vanillad1: X527.14p PHASE: a lookup that missed the pipeline map built (or queued) one
+		{
+			m_vd1_ph_inner[m_prog_buffer->check_cache_missed() ? 3 : 2] += utils::get_tsc() - vd1_ph_t;
+		}
 
 		// vanillad1: X527.14n PGSAME: record this lookup (a pipeline only), check mode, the 10-s line
 		if (vd1_pg)

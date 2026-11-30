@@ -118,6 +118,78 @@ namespace
 		}
 	};
 
+	// vanillad1: X527.14p PHASE (live SP47=1), counting only: where end() spends a draw, for clean draws (DRAWCLASS's
+	// definition) and the others, and the others again by four of their reasons (a draw with several counts in each). Per
+	// row: draws and tsc ticks per phase; the inner steps come from VKGSRender::m_vd1_ph_inner and the program cache's
+	// search ticks. A draw end() leaves early (no program, an offscreen skip) is counted apart. One 10-s line in us per draw.
+	namespace vd1_phase
+	{
+		enum : u32 { analyse, textures, program, env, barriers, bind, geometry, rest, top_count };
+		enum : u32 { in_resolve, in_get, in_lookup, in_compile, in_vertex, in_bind, in_search, inner_count };
+		enum : u32 { row_clean, row_other, row_fp_ucode, row_fp_state, row_texture, row_config, row_count };
+
+		struct row_t
+		{
+			u64 draws = 0;
+			u64 top[top_count] = {};
+			u64 inner[inner_count] = {};
+		};
+
+		struct stats_t
+		{
+			row_t rows[row_count];
+			u64 early = 0;
+			u64 last_us = 0;
+			u64 draws = 0;
+		};
+		stats_t s_stats;
+
+		std::string row_text(const char* name, const row_t& r, double us_per_tick)
+		{
+			if (!r.draws)
+			{
+				return fmt::format(" | %s 0", name);
+			}
+			const double k = us_per_tick / static_cast<double>(r.draws);
+			u64 total = 0;
+			for (u64 v : r.top) total += v;
+			return fmt::format(" | %s %llu draws: analyse %.2f, textures %.2f (resolve %.2f), program %.2f (get %.2f, searches %.2f, lookup %.2f, "
+				"compile %.2f), env %.2f, barriers %.2f, bind %.2f, geometry %.2f (vertex upload %.2f, program bind %.2f), rest %.2f, total %.2f",
+				name, r.draws, r.top[analyse] * k, r.top[textures] * k, r.inner[in_resolve] * k, r.top[program] * k, r.inner[in_get] * k,
+				r.inner[in_search] * k, r.inner[in_lookup] * k, r.inner[in_compile] * k, r.top[env] * k, r.top[barriers] * k, r.top[bind] * k,
+				r.top[geometry] * k, r.inner[in_vertex] * k, r.inner[in_bind] * k, r.top[rest] * k, total * k);
+		}
+
+		void tick()
+		{
+			auto& s = s_stats;
+			if (++s.draws & 1023)
+			{
+				return;
+			}
+			const u64 now = get_system_time();
+			if (!s.last_us)
+			{
+				s.last_us = now;
+				return;
+			}
+			if (now - s.last_us < 10'000'000)
+			{
+				return;
+			}
+			const double us_per_tick = 1'000'000.0 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+			std::string text = fmt::format("vanillad1: PHASE 10s: SP47=%u us per draw; draws left early %llu", vd1::live(vd1::lf::SP47), s.early);
+			static constexpr const char* names[row_count] = { "clean", "not clean", "fp ucode", "fp state", "a referenced texture", "pipeline config" };
+			for (u32 r = 0; r < row_count; r++)
+			{
+				text += row_text(names[r], s.rows[r], us_per_tick);
+			}
+			rsx_log.notice("%s", text);
+			s = {};
+			s.last_us = now;
+		}
+	}
+
 	void vd1_pstage_note(u32 bits, u64 cycles, bool same)
 	{
 		auto& s = s_vd1_ps;
@@ -973,7 +1045,9 @@ void VKGSRender::load_texture_env()
 
 		if (!vd1_memo_hit)
 		{
+			const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 			*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
+			if (m_vd1_ph_on) m_vd1_ph_inner[0] += utils::get_tsc() - vd1_ph_t;
 			if (vd1_tu) vd1_texu::g[vd1_texu::uploads]++; // vanillad1: X527.14e TEXU
 
 			// vanillad1: X527.14 TINYTEX (not 2): a hash-guarded texture is never memoised (a CPU write to it marks nothing dirty)
@@ -1853,7 +1927,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	// Programs data is dependent on vertex state
+	const u64 vd1_ph_t0 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 	auto upload_info = upload_vertex_data();
+	if (m_vd1_ph_on) m_vd1_ph_inner[4] += utils::get_tsc() - vd1_ph_t0;
 	if (!upload_info.vertex_draw_count)
 	{
 		// Malformed vertex setup; abort
@@ -1933,8 +2009,10 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	{
 		m_vd1_dm_bound[0] = persistent_buffer.resourceId;
 		m_vd1_dm_bound[1] = volatile_buffer.resourceId;
+		const u64 vd1_ph_t1 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 		m_program->bind_uniform(persistent_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
 		m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
+		if (m_vd1_ph_on) m_vd1_ph_inner[5] += utils::get_tsc() - vd1_ph_t1;
 	}
 
 	bool reload_state = (!m_current_draw.subdraw_id++);
@@ -1981,7 +2059,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 
 	// Bind both pipe and descriptors in one go
 	// FIXME: We only need to rebind the pipeline when reload state is set. Flags?
+	const u64 vd1_ph_t2 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+	if (m_vd1_ph_on) m_vd1_ph_inner[5] += utils::get_tsc() - vd1_ph_t2;
 
 	if (reload_state)
 	{
@@ -2174,6 +2254,65 @@ void VKGSRender::end()
 		vd1_dc.t0 = utils::get_tsc();
 	}
 
+	// vanillad1: X527.14p PHASE (live SP47=1, vd1_phase above): the draw's rows and its phase stamps; the guard adds them up
+	// when end() returns (a draw that leaves before its geometry counts as "left early")
+	struct vd1_ph_guard_t
+	{
+		VKGSRender* self = nullptr;
+		u32 rows = 0;  // bit per vd1_phase row
+		u64 st[9] = {};  // stamps: start, then the end of each of the first seven phases (0 = not reached)
+		~vd1_ph_guard_t()
+		{
+			if (!self) return;
+			namespace p = vd1_phase;
+			self->m_vd1_ph_on = false;
+			self->m_prog_buffer->m_vd1_ph_on = false;
+			const u64 t_end = utils::get_tsc();
+			if (!st[7])
+			{
+				p::s_stats.early++;
+			}
+			else
+			{
+				const u64 inner[p::inner_count] = { self->m_vd1_ph_inner[0], self->m_vd1_ph_inner[1], self->m_vd1_ph_inner[2], self->m_vd1_ph_inner[3],
+					self->m_vd1_ph_inner[4], self->m_vd1_ph_inner[5], self->m_prog_buffer->m_vd1_ph_search };
+				for (u32 r = 0; r < p::row_count; r++)
+				{
+					if (!(rows & (1u << r))) continue;
+					auto& row = p::s_stats.rows[r];
+					row.draws++;
+					for (u32 k = 0; k < 7; k++) row.top[k] += st[k + 1] - st[k];
+					row.top[p::rest] += t_end - st[7];
+					for (u32 k = 0; k < p::inner_count; k++) row.inner[k] += inner[k];
+				}
+			}
+			self->m_prog_buffer->m_vd1_ph_search = 0;
+			p::tick();
+		}
+	} vd1_ph;
+	if (vd1::live(vd1::lf::SP47) == 1) [[unlikely]]
+	{
+		const u32 bits = static_cast<u32>(m_graphics_state.load());
+		bool tex = false;
+		for (u32 mask = current_fp_metadata.referenced_textures_mask, i = 0; mask; mask >>= 1, ++i)
+		{
+			tex = tex || ((mask & 1) && m_textures_dirty[i]);
+		}
+		const bool fp_u = !!(bits & rsx::pipeline_state::fragment_program_ucode_dirty);
+		const bool fp_s = !!(bits & rsx::pipeline_state::fragment_program_state_dirty);
+		const bool cfg = !!(bits & rsx::pipeline_state::pipeline_config_dirty);
+		const bool clean = !(bits & (rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
+			rsx::pipeline_state::fragment_texture_state_dirty)) && !m_samplers_dirty.load() && !tex;
+		namespace p = vd1_phase;
+		vd1_ph.rows = (clean ? 1u << p::row_clean : 1u << p::row_other) | (fp_u ? 1u << p::row_fp_ucode : 0u) |
+			(fp_s ? 1u << p::row_fp_state : 0u) | (tex ? 1u << p::row_texture : 0u) | (cfg ? 1u << p::row_config : 0u);
+		vd1_ph.self = this;
+		m_vd1_ph_on = true;
+		for (auto& v : m_vd1_ph_inner) v = 0;
+		m_prog_buffer->m_vd1_ph_search = 0;
+		vd1_ph.st[0] = utils::get_tsc();
+	}
+
 	m_profiler.start();
 
 	// Check for frame resource status here because it is possible for an async flip to happen between begin/end
@@ -2291,16 +2430,19 @@ void VKGSRender::end()
 	const u64 vd1_ps_t0 = vd1_ps ? utils::get_tsc() : 0;
 
 	analyse_current_rsx_pipeline();
+	if (vd1_ph.self) vd1_ph.st[1] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 
 	const u64 vd1_ps_t1 = vd1_ps ? utils::get_tsc() : 0;
 
 	m_frame_stats.setup_time += m_profiler.duration();
 
 	load_texture_env();
+	if (vd1_ph.self) vd1_ph.st[2] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
 	const u64 vd1_ps_t2 = vd1_ps ? utils::get_tsc() : 0;
 	const bool vd1_ps_ok = load_program();
+	if (vd1_ph.self) vd1_ph.st[3] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	if (vd1_ps) [[unlikely]]
 	{
 		vd1_pstage_note(vd1_ps_bits, (vd1_ps_t1 - vd1_ps_t0) + (utils::get_tsc() - vd1_ps_t2),
@@ -2319,6 +2461,7 @@ void VKGSRender::end()
 
 	// Load program execution environment
 	load_program_env();
+	if (vd1_ph.self) vd1_ph.st[4] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.setup_time += m_profiler.duration();
 
 	// vanillad1: X527.14b HOVER (live SP2): could this draw's state overwrite the whole surface? (no blend, alpha test, KIL,
@@ -2429,6 +2572,7 @@ void VKGSRender::end()
 	vk::vd1_hover::g_draw_state.store(0); // vanillad1: X527.14b HOVER
 
 	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
+	if (vd1_ph.self) vd1_ph.st[5] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 
 	m_frame_stats.setup_time += m_profiler.duration();
 
@@ -2466,6 +2610,7 @@ void VKGSRender::end()
 	}
 
 	m_texture_cache.release_uncached_temporary_subresources();
+	if (vd1_ph.self) vd1_ph.st[6] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
 	u32 sub_index = 0;               // RSX subdraw ID
@@ -2489,6 +2634,7 @@ void VKGSRender::end()
 		}
 	}
 	while (draw_call.next());
+	if (vd1_ph.self) vd1_ph.st[7] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 
 	if (m_current_command_buffer->flags & vk::command_buffer::cb_has_conditional_render)
 	{

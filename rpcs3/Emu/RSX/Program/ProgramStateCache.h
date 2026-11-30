@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstring> // vanillad1: X527.14d PWIDE
+#include "util/tsc.hpp" // vanillad1: X527.14p PHASE
 #include <memory>  // vanillad1: X527.14d PWIDE
 
 #include <span>
@@ -307,6 +308,8 @@ public:
 	// non-null pipeline). Then, with both searches finding the same programs, stock's key equals the previous key and its
 	// map entry (never replaced until clear()) is the previous pipeline: returned without PWIDE / PMEMO, the key, its hash
 	// and the map. Read once and cleared by the lookup.
+	bool m_vd1_ph_on = false;   // vanillad1: X527.14p PHASE (SP47): the backend times this lookup's two program searches
+	u64 m_vd1_ph_search = 0;    // their ticks, read and cleared by the backend
 	bool m_vd1_pg_same = false;
 	u32 m_vd1_pg_vp = umax, m_vd1_pg_fp = umax;
 	pipeline_type* m_vd1_pg_pipe = nullptr;
@@ -530,8 +533,11 @@ public:
 		Args&& ...args
 	)
 	{
+		const bool vd1_ph = cache_hint && m_vd1_ph_on; // vanillad1: X527.14p PHASE
+		const u64 vd1_ph_t0 = vd1_ph ? utils::get_tsc() : 0;
 		const auto& vp_search = search_vertex_program(cache_hint, vertex_shader);
 		const auto& fp_search = search_fragment_program(cache_hint, fragment_shader);
+		if (vd1_ph) m_vd1_ph_search += utils::get_tsc() - vd1_ph_t0;
 
 		const bool already_existing_fragment_program = std::get<1>(fp_search);
 		const bool already_existing_vertex_program = std::get<1>(vp_search);

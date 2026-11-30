@@ -65,6 +65,9 @@ private:
 	VkPrimitiveTopology m_vd1_pg_topology{};
 	VkBool32 m_vd1_pg_restart{};
 	u64 m_vd1_pg_rp = 0;
+	// vanillad1: X527.14p PHASE (live SP47, VKDraw.cpp end()): set while end() times a draw; the inner steps add their ticks here
+	bool m_vd1_ph_on = false;
+	u64 m_vd1_ph_inner[6]{}; // texture resolves (upload_texture), get_current_*_program, the pipeline lookup, its compile / link, vertex upload, program bind
 	vk::glsl::program *m_prev_program = nullptr;
 	vk::pipeline_props m_pipeline_properties;
 
