@@ -463,7 +463,9 @@ public:
 				// own hash_struct). SP4=1's index samples 8 of the properties' ~57 words, so keys that differ only elsewhere (a
 				// blend factor, a depth function) always share a slot and evict each other: 147,542 misses of 470,084 lookups
 				// per 10 s at the plaza (100 %), mismatches 0. The way replaced on a miss rotates per set.
-				const u64 vd1_h = static_cast<u64>(rpcs3::hash_struct<pipeline_properties>(pipeline_properties)) ^
+				// X527.14h: the type deduced: inside this function "pipeline_properties" names the parameter, not the type
+				// (stock's pipeline_key_hash spells hash_struct<pipeline_properties> at class scope, where it is the type)
+				const u64 vd1_h = static_cast<u64>(rpcs3::hash_struct(pipeline_properties)) ^
 					((u64{vertex_program.id} << 32 | fragment_program.id) * 0x9E3779B97F4A7C15ull);
 				const u32 vd1_set = static_cast<u32>((vd1_h ^ (vd1_h >> 23) ^ (vd1_h >> 41)) & 63);
 
