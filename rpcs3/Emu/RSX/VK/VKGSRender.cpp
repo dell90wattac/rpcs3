@@ -3507,7 +3507,8 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	// the window is not moved to the new block: the later subdraws of a clause read constants from outside it (P8's first
 	// build: VK_ERROR_DEVICE_LOST when clauses of different ranges were chained). Here the block comes from the same
 	// allocator, the window is taken around it, the offset made relative, and the window bound for the next subdraw's bind.
-	if (vd1::live(vd1::lf::SP40) || rsx::method_registers.current_draw_clause.vd1_dmerge)
+	// X527.17j review 6: only a clause SP40 built (SP40=2 and any clause it did not build stay stock, draw for draw)
+	if (rsx::method_registers.current_draw_clause.vd1_dmerge)
 	{
 		const auto& gpu_limits = m_device->gpu().get_limits();
 		usz mem_offset = 0;

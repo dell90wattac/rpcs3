@@ -92,6 +92,18 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X527.17j DMERGE review 2: the constant words copied into the clause, the barrier pointing at the copy
+	void draw_clause::vd1_insert_constants_copy(std::span<const u32> words, u32 count, u32 register_index)
+	{
+		const u32 at = vd1_constant_store.size();
+		ensure(at < vd1_copied_bit);
+		for (u32 i = 0; i < count; ++i)
+		{
+			vd1_constant_store.push_back(i < words.size() ? words[i] : 0u);
+		}
+		insert_command_barrier(transform_constant_update_barrier, vd1_copied_bit | at, count, register_index);
+	}
+
 	bool draw_clause::check_trivially_instanced() const
 	{
 		if (pass_count() <= 1)
@@ -106,8 +118,9 @@ namespace rsx
 		}
 
 		// Barriers must exist, but can only involve updating transform constants (for now)
+		// vanillad1: X527.17j DMERGE review 7: an SP40 clause with constant-load changes is not instanced (a path P8 never ran)
 		const u32 compatible_barrier_mask =
-			(1u << rsx::transform_constant_load_modifier_barrier) |
+			(vd1_dmerge ? 0u : (1u << rsx::transform_constant_load_modifier_barrier)) |
 			(1u << rsx::transform_constant_update_barrier);
 
 		if (draw_command_barrier_mask & ~compatible_barrier_mask)
@@ -141,6 +154,7 @@ namespace rsx
 		primitive_barrier_enable = false;
 		is_trivial_instanced_draw = false;
 		vd1_dmerge = false; // vanillad1: X527.17h DMERGE
+		vd1_constant_store.clear();
 
 		draw_command_ranges.clear();
 		draw_command_barriers.clear();
@@ -212,6 +226,7 @@ namespace rsx
 	u32 draw_clause::execute_pipeline_dependencies(context* ctx, instanced_draw_config_t* instance_config) const
 	{
 		u32 result = 0u;
+		u32 vd1_patch_first = umax, vd1_patch_end = 0; // vanillad1: X527.17j DMERGE review 9 (an SP40 clause only)
 		for (auto it = current_barrier_it;
 			it != draw_command_barriers.end() && it->draw_id == current_range_index;
 			it++)
@@ -250,19 +265,31 @@ namespace rsx
 				// vanillad1: flatten repeat draws (P8): stock writes the program load register; with VANILLAD1_FLATTEN=1 the constant load.
 				// X527.17h DMERGE: also with SP40 on (any value) or in a clause SP40 built: the barrier is the constant load's
 				// own (set_transform_constant_load pushes it), so its value goes back to that register
-				REGS(ctx)->decode((rsx::FIFO::vd1_flatten_enabled() || vd1_dmerge || vd1::live(vd1::lf::SP40)) ?
+				REGS(ctx)->decode((rsx::FIFO::vd1_flatten_enabled() || vd1_dmerge) ? // X527.17j review 6: only SP40's own clauses
 					NV4097_SET_TRANSFORM_CONSTANT_LOAD : NV4097_SET_TRANSFORM_PROGRAM_LOAD, barrier.arg0);
 				break;
 			}
 			case transform_constant_update_barrier:
 			{
 				// Update transform constants
-				auto ptr = RSX(ctx)->fifo_ctrl->translate_address(barrier.arg0);
-				auto buffer = std::span<const u32>(static_cast<const u32*>(vm::base(ptr)), barrier.arg1);
+				// vanillad1: X527.17j DMERGE review 2: an SP40 clause's words come from its own copy, never the FIFO again
+				const bool vd1_copied = vd1_dmerge && (barrier.arg0 & vd1_copied_bit);
+				const u32 vd1_at = barrier.arg0 & ~vd1_copied_bit;
+				auto buffer = vd1_copied ?
+					std::span<const u32>(vd1_constant_store.data() + vd1_at, std::min<u32>(barrier.arg1, vd1_constant_store.size() - std::min<u32>(vd1_at, vd1_constant_store.size()))) :
+					std::span<const u32>(static_cast<const u32*>(vm::base(RSX(ctx)->fifo_ctrl->translate_address(barrier.arg0))), barrier.arg1);
 				auto notify = [&](rsx::context*, u32 load, u32 count)
 				{
 					if (!instance_config)
 					{
+						// vanillad1: X527.17j DMERGE review 9: in an SP40 clause the subdraw's constant packets are uploaded
+						// once, after the last of them (each upload is the whole block; only the last one reaches the draw)
+						if (vd1_dmerge)
+						{
+							vd1_patch_first = std::min(vd1_patch_first, load);
+							vd1_patch_end = std::max(vd1_patch_end, load + count);
+							return true;
+						}
 						return false;
 					}
 
@@ -279,6 +306,12 @@ namespace rsx
 			default:
 				fmt::throw_exception("Unreachable");
 			}
+		}
+
+		// vanillad1: X527.17j DMERGE review 9: the one upload of this subdraw's constant changes (the union of their ranges)
+		if (vd1_patch_end > vd1_patch_first)
+		{
+			RSX(ctx)->patch_transform_constants(ctx, vd1_patch_first, vd1_patch_end - vd1_patch_first);
 		}
 
 		return result;
