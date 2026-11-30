@@ -3642,7 +3642,7 @@ namespace rsx
 			u16 width = 0, height = 0, depth = 0;
 			section_storage_type* sec = nullptr;
 		};
-		std::array<vd1_tsm_entry_t, 512> m_vd1_tsm{};
+		std::array<vd1_tsm_entry_t, 4096> m_vd1_tsm{}; // X527.15 SP5 build 3: 4,096 slots, a multiplicative hash (512 by address bits collided)
 		section_storage_type* m_vd1_tsm_last = nullptr; // the section the stock search returned directly (local hit), or null
 		struct vd1_tsm_stats_t
 		{
@@ -3710,7 +3710,7 @@ namespace rsx
 			const u32 vd1_bits = (vd1_compressed ? 1u : 0u) | (attr.swizzled ? 2u : 0u) | ((options.lookup_mask & 0xffu) << 8) |
 				(static_cast<u32>(extended_dimension) << 16) | (vd1_blockv ? (1u << 24) : 0u);
 			const u32 vd1_len = memory_range.length();
-			auto& e = m_vd1_tsm[((attr.address >> 4) ^ (attr.address >> 13) ^ attr.gcm_format ^ (u32{attr.width} << 3)) & 511u];
+			auto& e = m_vd1_tsm[static_cast<u32>(((u64{attr.address} ^ (u64{attr.gcm_format} << 32) ^ (u64{attr.width} << 40) ^ (u64{attr.height} << 52) ^ u64{vd1_bits} * 0x51ED27u) * 0x9E3779B97F4A7C15ull) >> 52) & 4095u];
 			auto vd1_validity = [&]() -> u64
 			{
 				return vd1_blockv ? m_storage.block_for(attr.address).vd1_epoch.load() : m_cache_update_tag.load();
@@ -3764,7 +3764,7 @@ namespace rsx
 			if (m_vd1_tsm_last && vd1_validity() == vd1_tag)
 			{
 				e = { vd1_tag, attr.address, attr.gcm_format, attr.pitch, vd1_len, vd1_bits, attr.width, attr.height, attr.depth, m_vd1_tsm_last };
-				st.stored++;
+				if (m_vd1_tsm_last != vd1_sec) st.stored++; // =2: a would-be hit (counted in "compared") is not a new store
 			}
 			else if (vd1_key_same)
 			{
