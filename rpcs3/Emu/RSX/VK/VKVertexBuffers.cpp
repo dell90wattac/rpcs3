@@ -120,7 +120,8 @@ namespace
 		// Quads only in whole quads (stock writes count/4 quads but draws 6*count/4 indices: a partial quad's tail is not written).
 		// =2 check mode: every draw gets its own list as without SP23 (EIDX's rule applies); the shared list is still kept and its
 		// first entries are compared with that draw's list (a CPU copy), counted in "vxstats 10s" as SP23 compared / different.
-		const u32 vd1_sp23 = vd1::live(vd1::lf::SP23);
+		const u32 vd1_sp23_raw = vd1::live(vd1::lf::SP23); // 3 = the prefix lists + the index reuse, 4 = both checked
+		const u32 vd1_sp23 = (vd1_sp23_raw == 2 || vd1_sp23_raw == 4) ? 2u : (vd1_sp23_raw ? 1u : 0u);
 		const bool vd1_prefix = vd1_sp23 && vertex_count >= 3 && vertex_count <= 0x10000 &&
 			((clause.primitive == rsx::primitive_type::quads && (vertex_count % 4) == 0) ||
 			 clause.primitive == rsx::primitive_type::triangle_fan || clause.primitive == rsx::primitive_type::polygon);
@@ -345,6 +346,21 @@ namespace
 		return mid * 0x9E3779B97F4A7C15ull ^ last;
 	}
 
+	// vanillad1: X527.15 SP23=3/4: the index lists' exact reuse (defined with SP24 below): one indexed draw's state
+	struct vd1_ix_state
+	{
+		u32 mode = 0;        // 0 off, 1 reuse, 2 check
+		u32 row = umax;      // the table row: a valid entry (=2: to compare) or the one being made
+		bool made = false;   // =1: the row was made for this draw and its slot is to be filled
+		u32 type_size = 0;
+	};
+	bool vd1_ix_begin(vd1_ix_state& s, const std::span<const std::byte>& src, rsx::index_array_type type, rsx::primitive_type prim,
+		bool restart, bool emulate_restart, u32 restart_index, u64& offset, u32& min_index, u32& max_index, u32& index_count);
+	void* vd1_ix_make_slot(vd1_ix_state& s, u32 bytes);
+	u64 vd1_ix_finish(vd1_ix_state& s, u32 min_index, u32 max_index, u32 index_count);
+	void vd1_ix_abort(vd1_ix_state& s);
+	void vd1_ix_after_stock(vd1_ix_state& s, const void* stock_bytes, u32 bytes, u32 min_index, u32 max_index, u32 index_count);
+
 	struct draw_command_visitor
 	{
 		draw_command_visitor(vk::data_heap& index_buffer_ring_info, rsx::vertex_input_layout& layout)
@@ -393,6 +409,62 @@ namespace
 			u32 upload_size = index_count * type_size;
 
 			if (emulate_restart) upload_size *= 2;
+
+			// vanillad1: X527.15 SP23=3/4: an unchanged index array's converted list from the slot buffer (=3), or the check (=4)
+			vd1_ix_state vd1_ix{};
+			if (!rsx::method_registers.current_draw_clause.is_immediate_draw && command.raw_index_buffer.size() >= 8)
+			{
+				u64 vd1_off = 0;
+				u32 vd1_min = 0, vd1_max = 0, vd1_count = 0;
+				vd1_ix.type_size = type_size;
+				if (vd1_ix_begin(vd1_ix, command.raw_index_buffer, index_type, primitive, rsx::method_registers.restart_index_enabled(), emulate_restart,
+					rsx::method_registers.restart_index(), vd1_off, vd1_min, vd1_max, vd1_count))
+				{
+					return {prims, true, vd1_min, vd1_max, vd1_count, rsx::method_registers.vertex_data_base_index(),
+						std::make_tuple(VkDeviceSize{vd1_off}, vk::get_index_type(index_type))};
+				}
+
+				if (vd1_ix.mode == 1)
+				{
+					// a new entry: the stock conversion, into the slot instead of the ring
+					if (void* vd1_slot = vd1_ix_make_slot(vd1_ix, upload_size))
+					{
+						std::span<std::byte> vd1_dst;
+						stx::single_ptr<std::byte[]> vd1_tmp;
+						if (emulate_restart)
+						{
+							vd1_tmp = stx::make_single<std::byte[], false, 64>(upload_size);
+							vd1_dst = std::span<std::byte>(vd1_tmp.get(), upload_size);
+						}
+						else
+						{
+							vd1_dst = std::span<std::byte>(static_cast<std::byte*>(vd1_slot), upload_size);
+						}
+
+						u32 mn, mx, cnt;
+						std::tie(mn, mx, cnt) = write_index_array_data_to_buffer(vd1_dst, command.raw_index_buffer, index_type, primitive,
+							rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index(),
+							[](auto prim) { return !vk::is_primitive_native(prim); });
+
+						if (mn >= mx)
+						{
+							vd1_ix_abort(vd1_ix);
+							return{ prims, false, 0, 0, 0, 0, {} }; // empty set, as stock
+						}
+
+						if (emulate_restart)
+						{
+							cnt = index_type == rsx::index_array_type::u16 ?
+								rsx::remove_restart_index(static_cast<u16*>(vd1_slot), reinterpret_cast<u16*>(vd1_tmp.get()), cnt, u16{umax}) :
+								rsx::remove_restart_index(static_cast<u32*>(vd1_slot), reinterpret_cast<u32*>(vd1_tmp.get()), cnt, u32{umax});
+						}
+
+						const u64 off = vd1_ix_finish(vd1_ix, mn, mx, cnt);
+						return {prims, true, mn, mx, cnt, rsx::method_registers.vertex_data_base_index(),
+							std::make_tuple(VkDeviceSize{off}, vk::get_index_type(index_type))};
+					}
+				}
+			}
 
 			// vanillad1: index cache (X302)
 			const auto& vd1_src = command.raw_index_buffer;
@@ -491,6 +563,11 @@ namespace
 				}
 			}
 
+			if (vd1_ix.mode == 2) // vanillad1: X527.15 SP23=4: the reuse's list against stock's (or a new entry from stock's bytes)
+			{
+				vd1_ix_after_stock(vd1_ix, buf, index_count * type_size, min_index, max_index, index_count);
+			}
+
 			m_index_buffer_ring_info.unmap();
 
 			if (vd1_cacheable) // vanillad1: index cache (X302)
@@ -534,17 +611,19 @@ namespace
 // vanillad1: X301: attribute views made, logged every 10 s with the other upload counters
 u32 g_vd1_view_remakes = 0;
 
-// vanillad1: X527.15 SP24 (live): exact reuse of an unchanged vertex block's uploaded bytes across draws and frames
-// (re/notes/X527.15/vertex_reuse.md). An entry: the exact (guest address, size) list write_vertex_data_to_memory copies for a
-// draw's persistent blocks, its bytes in a slot of our own 64 MiB buffer (filled by the same call), and the generation of each
-// 64 KiB chunk it spans. A chunk is a texture-cache section of context vd1_vertex, read-only, owned by the cache's protection
-// manager (texture_cache.h vd1_vx_arm): any write it learns of makes the section dirty. The entry holds while every chunk is
-// clean at its generation. 1 = the draw binds the slot (no ring copy); 2 = the stock copy runs and every would-be reuse is
-// compared with the guest bytes now. RSX thread only (the slot free list also takes the GPU-done callbacks: locked).
+// vanillad1: X527.15 SP24 (live): exact reuse of an unchanged vertex block's uploaded bytes across draws and frames, and (SP23=3/4)
+// of an index array's converted form (re/notes/X527.15/vertex_reuse.md). An entry: the exact (guest address, size) list the stock
+// copy reads (a draw's persistent vertex blocks, or one index array with its type, primitive and restart state), its bytes in a slot
+// of our own 64 MiB buffer (filled by the same routines), and the sum of the epochs of the chunks it spans. A chunk is a texture-
+// cache section of context vd1_vertex, read-only, owned by the cache's protection manager (texture_cache.h vd1_vx_arm); every time
+// one turns dirty its chunk's epoch (rsx::g_vd1_vx_epochs, texture_cache_utils.h set_dirty) moves. Epochs only grow, so an entry
+// whose epoch sum is unchanged has no chunk written since it was filled: the per-draw check is a table probe and a few atomic loads,
+// no lock, no map, nothing allocated (build b06f3945: the hashed chunk map and the reader lock cost ~0.8 ms a frame at the plaza).
+// SP24: 1 = the draw binds the slot (no ring copy), 2 = the stock copy runs and every would-be reuse is compared with the guest
+// bytes now. RSX thread only (the slot free list also takes the GPU-done callbacks: locked).
 namespace
 {
-	// The watch size: VANILLAD1_VXREUSE_CHUNK_KB=16 / 32 / 64 (read once at boot; 64 by default). Smaller chunks share fewer
-	// static blocks with written ones, at more sections and more chunks an entry spans (at most 32).
+	// The watch size: VANILLAD1_VXREUSE_CHUNK_KB=16 / 32 / 64 (read once at boot; 64 by default)
 	inline u32 vd1_vx_chunk_size_get()
 	{
 		static const u32 s_size = []() -> u32
@@ -558,13 +637,15 @@ namespace
 		return s_size;
 	}
 	#define vd1_vx_chunk_size vd1_vx_chunk_size_get()
+	inline u32 vd1_vx_chunk_shift() { return static_cast<u32>(std::countr_zero(vd1_vx_chunk_size)); }
 	constexpr u32 vd1_vx_max_entry_chunks = 32;
-	constexpr usz vd1_vx_max_entries = 65536;
+	constexpr u32 vd1_vx_table_size = 65536; // entries, direct-mapped by key (a power of two)
+	constexpr u32 vd1_vx_max_chunks_armed = 16384;
 
 	struct vd1_vx_chunk_t
 	{
 		vk::cached_texture_section* sec = nullptr;
-		u32 gen = 0;
+		u32 arm_epoch = 0;    // the chunk's epoch when it was armed: clean while it is unchanged
 		u32 armed_frame = umax;
 		u32 window_start = 0; // the storm rule: re-arms in a 64-frame window
 		u32 rearms = 0;
@@ -574,26 +655,37 @@ namespace
 
 	struct vd1_vx_entry_t
 	{
-		u32 n = 0, total = 0, slot = umax, last_frame = 0, nchunks = 0;
+		u64 key = 0;          // 0 = empty
+		u32 kind = 0, aux = 0, n = 0; // kind 0 vertex; index: 1 | type << 4 | primitive << 8 | restart << 16 | emulated restart << 17; aux = restart index
 		u32 src[4]{}, size[4]{};
-		u32 chunk[vd1_vx_max_entry_chunks]{}, gen[vd1_vx_max_entry_chunks]{};
+		u32 cfirst[4]{}, ccount[4]{};
+		u64 epoch_sum = 0;
+		u32 slot = umax, total = 0, last_frame = 0;
+		u32 min_index = 0, max_index = 0, index_count = 0;
 	};
 
 	struct vd1_vxr_stats_t
 	{
 		u64 eligible = 0, hits = 0, hit_bytes = 0, misses_new = 0, misses_changed = 0, misses_unarmable = 0, misses_slot = 0;
 		u64 uncacheable = 0, armed = 0, rearmed = 0, hot = 0, conflicts = 0, compared = 0, different = 0;
+		u64 ix_eligible = 0, ix_hits = 0, ix_hit_bytes = 0, ix_new = 0, ix_changed = 0, ix_unarmable = 0, ix_compared = 0, ix_different = 0;
 		u32 logged = 0;
 	};
 
-	rsx::unordered_map<u32, vd1_vx_chunk_t> g_vd1_vx_chunks;
-	rsx::unordered_map<u64, vd1_vx_entry_t> g_vd1_vx_entries;
+	std::vector<vd1_vx_chunk_t> g_vd1_vx_chunks;
+	std::unique_ptr<atomic_t<u32>[]> g_vd1_vx_epoch_store;
+	std::vector<vd1_vx_entry_t> g_vd1_vx_table;
+	u32 g_vd1_vx_entries_used = 0;
+	u32 g_vd1_vx_sweep_pos = 0;
+	u32 g_vd1_vx_chunks_ever = 0; // chunks armed at least once (the texture cache keeps their sections)
+	u64 g_vd1_vx_swept = 0;
 	vd1_vxr_stats_t g_vd1_vxr{};
 	std::unique_ptr<vk::buffer> g_vd1_vx_buf;
 	std::unique_ptr<vk::buffer_view> g_vd1_vx_view;
 	u8* g_vd1_vx_map = nullptr;
 	u32 g_vd1_vx_buf_size = 0;
 	u64 g_vd1_vx_used = 0;
+	bool g_vd1_ix_bind = false; // this draw's index list is in the slot buffer (read by upload_vertex_data)
 
 	// The slot allocator: free ranges by offset, first fit, 256-byte aligned; a slot comes back only after the GPU is done
 	std::map<u32, u32> g_vd1_vx_free;
@@ -655,51 +747,117 @@ namespace
 		if (g_vd1_vx_buf) return true;
 		g_vd1_vx_buf_size = static_cast<u32>(std::min<u64>(64ull << 20, max_view) & ~0xffffull);
 		if (g_vd1_vx_buf_size < (1u << 20)) return false;
+
+		const u32 nchunks = static_cast<u32>(0x1'0000'0000ull >> vd1_vx_chunk_shift());
+		g_vd1_vx_chunks.assign(nchunks, vd1_vx_chunk_t{});
+		g_vd1_vx_epoch_store = std::make_unique<atomic_t<u32>[]>(nchunks); // zeroed; lives for the process (the hook may read it)
+		g_vd1_vx_table.assign(vd1_vx_table_size, vd1_vx_entry_t{});
+		g_vd1_vx_entries_used = 0;
+		rsx::g_vd1_vx_shift = vd1_vx_chunk_shift();
+		rsx::g_vd1_vx_epochs = g_vd1_vx_epoch_store.get();
+
 		const auto& memory_map = dev.get_memory_mapping();
 		g_vd1_vx_buf = std::make_unique<vk::buffer>(dev, g_vd1_vx_buf_size, memory_map.host_visible_coherent, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_SYSTEM);
+			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, 0, VMM_ALLOCATION_POOL_SYSTEM);
 		g_vd1_vx_map = static_cast<u8*>(g_vd1_vx_buf->map(0, g_vd1_vx_buf_size)); // mapped for the buffer's life
 		g_vd1_vx_view = std::make_unique<vk::buffer_view>(dev, g_vd1_vx_buf->value, VK_FORMAT_R8_UINT, 0, g_vd1_vx_buf_size);
 		g_vd1_vx_free.clear();
 		g_vd1_vx_free.emplace(0u, g_vd1_vx_buf_size);
 		g_vd1_vx_used = 0;
-		rsx_log.notice("vanillad1: vxreuse: a %u MiB slot buffer for unchanged vertex blocks (SP24)", g_vd1_vx_buf_size >> 20);
+		rsx_log.notice("vanillad1: vxreuse: a %u MiB slot buffer for unchanged vertex blocks and index lists (SP24, SP23=3)", g_vd1_vx_buf_size >> 20);
 		return true;
 	}
 
-	// The entry's chunks clean at its generations (one reader lock on the cache)
-	bool vd1_vx_valid(vk::texture_cache& tc, const vd1_vx_entry_t& e)
+	u64 vd1_vx_hash(const vd1_vx_entry_t& w)
 	{
-		bool ok = true;
-		tc.vd1_vx_locked([&]()
+		u64 k = (u64{w.kind} << 40) ^ (u64{w.aux} * 0x100000001b3ull) ^ w.n;
+		for (u32 b = 0; b < w.n; b++)
 		{
-			for (u32 i = 0; ok && i < e.nchunks; i++)
-			{
-				const auto found = g_vd1_vx_chunks.find(e.chunk[i]);
-				ok = found != g_vd1_vx_chunks.end() && found->second.gen == e.gen[i] &&
-					vk::texture_cache::vd1_vx_clean(found->second.sec, e.chunk[i], vd1_vx_chunk_size);
-			}
-		});
-		return ok;
+			k = (k ^ w.src[b] ^ (u64{w.size[b]} << 32)) * 0x9E3779B97F4A7C15ull;
+		}
+		return k ? k : 1;
 	}
 
-	// A chunk armed and clean for this frame's new entry; false: hot, armed already this frame and written since, or refused
-	bool vd1_vx_ready_chunk(vk::texture_cache& tc, u32 base, u32 frame)
+	// The chunk index ranges of the entry's blocks; false: past the address space or more than 32 chunks
+	bool vd1_vx_ranges(vd1_vx_entry_t& w)
 	{
-		auto& c = g_vd1_vx_chunks[base];
+		const u32 shift = vd1_vx_chunk_shift();
+		u32 total = 0;
+		for (u32 b = 0; b < w.n; b++)
+		{
+			w.cfirst[b] = w.ccount[b] = 0;
+			if (!w.size[b]) continue;
+			const u64 first = w.src[b] >> shift;
+			const u64 last = (u64{w.src[b]} + w.size[b] - 1) >> shift;
+			if (last >= (0x1'0000'0000ull >> shift)) return false;
+			w.cfirst[b] = static_cast<u32>(first);
+			w.ccount[b] = static_cast<u32>(last - first + 1);
+			total += w.ccount[b];
+			if (total > vd1_vx_max_entry_chunks) return false;
+		}
+		return true;
+	}
+
+	u64 vd1_vx_epoch_sum(const vd1_vx_entry_t& w)
+	{
+		const auto* ep = g_vd1_vx_epoch_store.get();
+		u64 s = 0;
+		for (u32 b = 0; b < w.n; b++)
+		{
+			for (u32 i = 0; i < w.ccount[b]; i++)
+			{
+				s += ep[w.cfirst[b] + i].load();
+			}
+		}
+		return s;
+	}
+
+	vd1_vx_entry_t* vd1_vx_find(const vd1_vx_entry_t& w)
+	{
+		auto& t = g_vd1_vx_table[w.key & (vd1_vx_table_size - 1)];
+		if (t.key == w.key && t.kind == w.kind && t.aux == w.aux && t.n == w.n &&
+			std::memcmp(t.src, w.src, sizeof(w.src)) == 0 && std::memcmp(t.size, w.size, sizeof(w.size)) == 0)
+		{
+			return &t;
+		}
+		return nullptr;
+	}
+
+	void vd1_vx_erase(vd1_vx_entry_t& t)
+	{
+		if (!t.key) return;
+		if (t.slot != umax) vd1_vx_free_later(t.slot, t.total);
+		t = {};
+		g_vd1_vx_entries_used--;
+	}
+
+	// Entries not drawn for more than max_age frames go: a step of 2,048 table rows a frame (age 32), or the whole table at once
+	// when the slots run out (age 2)
+	void vd1_vx_sweep(u32 frame, u32 max_age, u32 rows)
+	{
+		if (g_vd1_vx_table.empty()) return;
+		for (u32 i = 0; i < rows; i++)
+		{
+			auto& t = g_vd1_vx_table[g_vd1_vx_sweep_pos++ & (vd1_vx_table_size - 1)];
+			if (t.key && frame - t.last_frame > max_age)
+			{
+				vd1_vx_erase(t);
+				g_vd1_vx_swept++;
+			}
+		}
+	}
+
+	// A chunk armed and unchanged since; false: hot, armed already this frame and written since, or refused
+	bool vd1_vx_ready_chunk(vk::texture_cache& tc, u32 idx, u32 frame)
+	{
+		auto& c = g_vd1_vx_chunks[idx];
 		if (frame < c.hot_until) return false;
 
-		bool clean = false;
-		if (c.sec)
-		{
-			tc.vd1_vx_locked([&]() { clean = vk::texture_cache::vd1_vx_clean(c.sec, base, vd1_vx_chunk_size); });
-		}
-		if (clean) return true;
+		const u32 now = g_vd1_vx_epoch_store[idx].load(); // read before arming: a write after the arm moves it past this
+		if (c.sec && now == c.arm_epoch) return true;
 		if (c.armed_frame == frame) return false; // once a frame
 
-		// the storm guard (live build 4baa746f: ~30 chunks re-armed 2,285 times per 10 s and only 9 went hot under "three in a row
-		// within two frames"): found written 4 times within 64 frames: hot, for 600 frames the first time and twice as long each
-		// time after (up to 9,600), so a chunk written every few frames stays out
+		// the storm guard: found written 4 times within 64 frames: hot, 600 frames the first time, twice as long each time after
 		if (c.sec && c.armed_frame != umax)
 		{
 			if (frame - c.window_start > 64)
@@ -718,48 +876,64 @@ namespace
 			}
 		}
 
-		if (g_vd1_vx_chunks.size() > 16384) return false; // 1 GiB of 64 KiB watches, 256 MiB of 16 KiB ones
+		if (c.armed_frame == umax && g_vd1_vx_chunks_ever >= vd1_vx_max_chunks_armed) return false;
 		u32 conflicts = 0;
-		auto* sec = tc.vd1_vx_arm(base, vd1_vx_chunk_size, conflicts);
+		auto* sec = tc.vd1_vx_arm(idx << vd1_vx_chunk_shift(), vd1_vx_chunk_size, conflicts);
 		g_vd1_vxr.conflicts += conflicts;
 		if (!sec) return false;
 
+		if (c.armed_frame == umax) g_vd1_vx_chunks_ever++;
 		(c.armed_frame == umax ? g_vd1_vxr.armed : g_vd1_vxr.rearmed)++;
 		c.sec = sec;
-		c.gen++;
+		c.arm_epoch = now;
 		c.armed_frame = frame;
 		return true;
 	}
 
-	void vd1_vx_drop(u64 key, vd1_vx_entry_t& e)
+	// A new entry: its chunks armed first (a write after this is seen), its slot allocated and the table row taken; the caller
+	// fills the slot. nullptr: a chunk is hot or refused, or no slot
+	vd1_vx_entry_t* vd1_vx_make(vk::texture_cache& tc, vd1_vx_entry_t& w, u32 frame, u32 bytes, u64& unarmable, u64& no_slot)
 	{
-		if (e.slot != umax) vd1_vx_free_later(e.slot, e.total);
-		g_vd1_vx_entries.erase(key);
-	}
-
-	// Entries not drawn for more than max_age frames go, their slots after the GPU (live build 4baa746f: entries were dropped
-	// only when looked up again, so blocks whose address moves every frame filled the 32,768 cap with dead entries on a static
-	// scene: "no slot" 329,667 and "new" 363,217 per 10 s with 40 of 64 MiB used). Every 32 frames (age 32), and at once when
-	// the entries or the slots run out (age 2).
-	u64 g_vd1_vx_swept = 0;
-	void vd1_vx_sweep(u32 frame, u32 max_age)
-	{
-		for (auto it = g_vd1_vx_entries.begin(); it != g_vd1_vx_entries.end();)
+		for (u32 b = 0; b < w.n; b++)
 		{
-			if (frame - it->second.last_frame > max_age)
+			for (u32 i = 0; i < w.ccount[b]; i++)
 			{
-				if (it->second.slot != umax) vd1_vx_free_later(it->second.slot, it->second.total);
-				it = g_vd1_vx_entries.erase(it);
-				g_vd1_vx_swept++;
-			}
-			else
-			{
-				++it;
+				if (!vd1_vx_ready_chunk(tc, w.cfirst[b] + i, frame))
+				{
+					unarmable++;
+					return nullptr;
+				}
 			}
 		}
+
+		const u32 aligned = (bytes + 255) & ~255u;
+		const u32 slot = vd1_vx_alloc(aligned);
+		if (slot == umax)
+		{
+			vd1_vx_sweep(frame, 2, vd1_vx_table_size); // full: entries not drawn for two frames go (slots back after the GPU)
+			no_slot++;
+			return nullptr;
+		}
+
+		w.slot = slot;
+		w.total = aligned;
+		w.last_frame = frame;
+		w.epoch_sum = vd1_vx_epoch_sum(w);
+
+		auto& t = g_vd1_vx_table[w.key & (vd1_vx_table_size - 1)];
+		if (t.key)
+		{
+			if (t.slot != umax) vd1_vx_free_later(t.slot, t.total); // a colliding entry gives way
+		}
+		else
+		{
+			g_vd1_vx_entries_used++;
+		}
+		t = w;
+		return &t;
 	}
 
-	// The draw: the slot to bind (=1), or umax for the stock copy (=2 always, after its compare)
+	// The vertex draw: the slot to bind (=1), or umax for the stock copy (=2 always, after its compare)
 	u32 vd1_vx_draw(u32 mode, vk::texture_cache& tc, const rsx::draw_command_processor& dp, const vk::render_device& dev, u64 max_view,
 		const rsx::vertex_input_layout& layout, u32 vertex_base, u32 vertex_count, u32 required)
 	{
@@ -768,37 +942,35 @@ namespace
 
 		vd1_vx_entry_t want{};
 		want.n = static_cast<u32>(nb);
-		u64 key = u64{nb} * 0x9E3779B97F4A7C15ull;
+		u32 total = 0;
 		for (usz b = 0; b < nb; b++)
 		{
 			auto* block = layout.interleaved_blocks[b]; // the same (caching) range helper the copy calls
 			const auto range = block->calculate_required_range(vertex_base, vertex_count);
 			want.size[b] = range.second * block->attribute_stride;
 			want.src[b] = block->real_offset_address + range.first * block->attribute_stride;
-			want.total += want.size[b];
-			key = (key ^ want.src[b] ^ (u64{want.size[b]} << 32)) * 0x9E3779B97F4A7C15ull;
+			total += want.size[b];
 		}
+		want.key = vd1_vx_hash(want);
 
 		g_vd1_vxr.eligible++;
-		if (want.total != required || !want.total)
+		if (total != required || !total || !vd1_vx_ranges(want))
 		{
 			g_vd1_vxr.uncacheable++;
 			return umax;
 		}
 
 		const u32 frame = g_vd1_frame;
-		if (auto found = g_vd1_vx_entries.find(key); found != g_vd1_vx_entries.end())
+		if (auto* e = vd1_vx_find(want))
 		{
-			auto& e = found->second;
-			const bool same = e.n == want.n && std::memcmp(e.src, want.src, sizeof(want.src)) == 0 && std::memcmp(e.size, want.size, sizeof(want.size)) == 0;
-			if (same && vd1_vx_valid(tc, e))
+			if (e->epoch_sum == vd1_vx_epoch_sum(*e))
 			{
-				e.last_frame = frame;
+				e->last_frame = frame;
 				if (mode == 1)
 				{
 					g_vd1_vxr.hits++;
-					g_vd1_vxr.hit_bytes += e.total;
-					return e.slot;
+					g_vd1_vxr.hit_bytes += e->total;
+					return e->slot;
 				}
 
 				// =2: what the reuse would have drawn, against the guest bytes the stock copy reads now
@@ -806,106 +978,66 @@ namespace
 				{
 					g_vd1_vxr.compared++;
 					u32 off = 0;
-					for (u32 b = 0; b < e.n; b++)
+					for (u32 b = 0; b < e->n; b++)
 					{
-						if (std::memcmp(g_vd1_vx_map + e.slot + off, vm::_ptr<u8>(e.src[b]), e.size[b]) != 0)
+						if (std::memcmp(g_vd1_vx_map + e->slot + off, vm::_ptr<u8>(e->src[b]), e->size[b]) != 0)
 						{
 							g_vd1_vxr.different++;
 							if (g_vd1_vxr.logged++ < 8)
 							{
 								rsx_log.error("vanillad1: vxreuse check: block 0x%x+0x%x (%s memory) changed while its chunks stayed armed: a write the "
-									"faults did not see", e.src[b], e.size[b], (e.src[b] >> 28) == 0xc ? "RSX local" : "main");
+									"faults did not see", e->src[b], e->size[b], (e->src[b] >> 28) == 0xc ? "RSX local" : "main");
 							}
-							vd1_vx_drop(key, e);
+							vd1_vx_erase(*e);
 							return umax;
 						}
-						off += e.size[b];
+						off += e->size[b];
 					}
 				}
 				return umax;
 			}
 
 			g_vd1_vxr.misses_changed++;
-			vd1_vx_drop(key, e);
+			vd1_vx_erase(*e);
 		}
 
-		// A new entry: its chunks armed first (a write after this is seen), then the slot filled by the stock copy routine
-		u32 chunks[vd1_vx_max_entry_chunks];
-		u32 nc = 0;
-		for (u32 b = 0; b < want.n; b++)
-		{
-			if (!want.size[b]) continue;
-			const u64 first = want.src[b] & ~u64{vd1_vx_chunk_size - 1};
-			const u64 last = (u64{want.src[b]} + want.size[b] - 1) & ~u64{vd1_vx_chunk_size - 1};
-			if (last >= 0x1'0000'0000ull)
-			{
-				g_vd1_vxr.uncacheable++;
-				return umax;
-			}
-			for (u64 c64 = first; c64 <= last; c64 += vd1_vx_chunk_size)
-			{
-				const u32 c = static_cast<u32>(c64);
-				if (std::find(chunks, chunks + nc, c) != chunks + nc) continue;
-				if (nc == vd1_vx_max_entry_chunks)
-				{
-					g_vd1_vxr.uncacheable++;
-					return umax;
-				}
-				chunks[nc++] = c;
-			}
-		}
+		auto* e = vd1_vx_make(tc, want, frame, total, g_vd1_vxr.misses_unarmable, g_vd1_vxr.misses_slot);
+		if (!e) return umax;
+		g_vd1_vxr.misses_new++;
 
-		for (u32 i = 0; i < nc; i++)
-		{
-			if (!vd1_vx_ready_chunk(tc, chunks[i], frame))
-			{
-				g_vd1_vxr.misses_unarmable++;
-				return umax;
-			}
-		}
+		dp.write_vertex_data_to_memory(layout, vertex_base, vertex_count, g_vd1_vx_map + e->slot, nullptr);
+		return mode == 1 ? e->slot : umax;
+	}
 
-		if (g_vd1_vx_entries.size() >= vd1_vx_max_entries)
-		{
-			vd1_vx_sweep(frame, 2);
-			if (g_vd1_vx_entries.size() >= vd1_vx_max_entries)
-			{
-				g_vd1_vxr.misses_slot++;
-				return umax;
-			}
-		}
+	// The index path (SP23=3 reuse, 4 check): the mode, and the description of this indexed draw's index array as an entry
+	u32 vd1_ix_mode()
+	{
+		const u32 v = vd1::live(vd1::lf::SP23);
+		return v == 3 ? 1u : (v == 4 ? 2u : 0u);
+	}
 
-		const u32 aligned = (want.total + 255) & ~255u;
-		u32 slot = vd1_vx_alloc(aligned);
-		if (slot == umax)
-		{
-			// full: entries not drawn for two frames go (their slots come back once the GPU is done with them)
-			vd1_vx_sweep(frame, 2);
-			g_vd1_vxr.misses_slot++;
-			return umax;
-		}
-		g_vd1_vxr.misses_new++; // counted when an entry is made (hot, unarmable and no-slot misses have their own counts)
-
-		want.slot = slot;
-		want.total = aligned;
-		want.last_frame = frame;
-		want.nchunks = nc;
-		for (u32 i = 0; i < nc; i++)
-		{
-			want.chunk[i] = chunks[i];
-			want.gen[i] = g_vd1_vx_chunks[chunks[i]].gen;
-		}
-
-		dp.write_vertex_data_to_memory(layout, vertex_base, vertex_count, g_vd1_vx_map + slot, nullptr);
-		g_vd1_vx_entries[key] = want;
-		return mode == 1 ? slot : umax;
+	bool vd1_ix_describe(vd1_vx_entry_t& w, const std::span<const std::byte>& src, rsx::index_array_type type, rsx::primitive_type prim,
+		bool restart, bool emulate_restart, u32 restart_index)
+	{
+		const auto* p = reinterpret_cast<const u8*>(src.data());
+		const auto* base = reinterpret_cast<const u8*>(vm::g_base_addr);
+		if (p < base || p >= base + 0x1'0000'0000ull || src.size() > 0x1000'0000u) return false;
+		w.kind = 1u | (static_cast<u32>(type) << 4) | (static_cast<u32>(prim) << 8) | (restart ? (1u << 16) : 0u) | (emulate_restart ? (1u << 17) : 0u);
+		w.aux = restart_index;
+		w.n = 1;
+		w.src[0] = static_cast<u32>(p - base);
+		w.size[0] = static_cast<u32>(src.size());
+		w.key = vd1_vx_hash(w);
+		return vd1_vx_ranges(w);
 	}
 }
 
 // vanillad1: X527.15 SP24: the renderer's teardown (before the device goes)
 void vd1_vx_shutdown()
 {
-	g_vd1_vx_entries.clear();
-	g_vd1_vx_chunks.clear();
+	for (auto& t : g_vd1_vx_table) t = {};
+	g_vd1_vx_entries_used = 0;
+	for (auto& c : g_vd1_vx_chunks) c = {};
 	g_vd1_vx_view.reset();
 	if (g_vd1_vx_buf)
 	{
@@ -918,6 +1050,134 @@ void vd1_vx_shutdown()
 vk::buffer_view* vd1_vx_view()
 {
 	return g_vd1_vx_view.get();
+}
+
+// vanillad1: X527.15 SP23=3/4: the index lists' exact reuse. The entry: one index array (guest address and size) with its type,
+// primitive, restart state and restart index; the slot holds stock's converted list (byte-swapped, expanded, restart removed) and
+// the entry its min / max index and index count. The same watches, epochs and slots as the vertex blocks. Set per draw by
+// upload_vertex_data: the texture cache and the device the draw command visitor cannot reach.
+namespace
+{
+	vk::texture_cache* g_vd1_vx_tc = nullptr;
+	const vk::render_device* g_vd1_vx_dev = nullptr;
+	u64 g_vd1_vx_maxview = 0;
+
+	// The description of a draw's index array between vd1_ix_begin and vd1_ix_make_slot (RSX thread)
+	vd1_vx_entry_t& vd1_ix_pending()
+	{
+		static vd1_vx_entry_t s_want;
+		return s_want;
+	}
+
+	bool vd1_ix_begin(vd1_ix_state& s, const std::span<const std::byte>& src, rsx::index_array_type type, rsx::primitive_type prim,
+		bool restart, bool emulate_restart, u32 restart_index, u64& offset, u32& min_index, u32& max_index, u32& index_count)
+	{
+		vd1_ix_pending() = {};
+		s.mode = vd1_ix_mode();
+		if (!s.mode || !g_vd1_vx_tc || !g_vd1_vx_dev || !vd1_vx_init(*g_vd1_vx_dev, g_vd1_vx_maxview))
+		{
+			s.mode = 0;
+			return false;
+		}
+
+		vd1_vx_entry_t want{};
+		if (!vd1_ix_describe(want, src, type, prim, restart, emulate_restart, restart_index))
+		{
+			s.mode = 0;
+			return false;
+		}
+		g_vd1_vxr.ix_eligible++;
+
+		const u32 row = static_cast<u32>(want.key & (vd1_vx_table_size - 1));
+		if (auto* e = vd1_vx_find(want))
+		{
+			if (e->epoch_sum == vd1_vx_epoch_sum(*e))
+			{
+				e->last_frame = g_vd1_frame;
+				if (s.mode == 1)
+				{
+					g_vd1_vxr.ix_hits++;
+					g_vd1_vxr.ix_hit_bytes += e->total;
+					offset = e->slot;
+					min_index = e->min_index;
+					max_index = e->max_index;
+					index_count = e->index_count;
+					g_vd1_ix_bind = true;
+					return true;
+				}
+				s.row = row; // =2: compared after the stock conversion
+				return false;
+			}
+
+			g_vd1_vxr.ix_changed++;
+			vd1_vx_erase(*e);
+		}
+
+		// remember the description for vd1_ix_make_slot (in the table only once made)
+		vd1_ix_pending() = want;
+		s.row = umax;
+		s.made = false;
+		return false;
+	}
+
+	void* vd1_ix_make_slot(vd1_ix_state& s, u32 bytes)
+	{
+		u64 no_slot = 0;
+		auto& want = vd1_ix_pending();
+		if (!want.key) return nullptr;
+		auto* e = vd1_vx_make(*g_vd1_vx_tc, want, g_vd1_frame, bytes, g_vd1_vxr.ix_unarmable, no_slot);
+		want = {};
+		if (!e) return nullptr;
+		s.row = static_cast<u32>(e->key & (vd1_vx_table_size - 1));
+		s.made = true;
+		g_vd1_vxr.ix_new++;
+		return g_vd1_vx_map + e->slot;
+	}
+
+	u64 vd1_ix_finish(vd1_ix_state& s, u32 min_index, u32 max_index, u32 index_count)
+	{
+		auto& e = g_vd1_vx_table[s.row];
+		e.min_index = min_index;
+		e.max_index = max_index;
+		e.index_count = index_count;
+		if (s.mode == 1) g_vd1_ix_bind = true;
+		return e.slot;
+	}
+
+	void vd1_ix_abort(vd1_ix_state& s)
+	{
+		if (s.row != umax) vd1_vx_erase(g_vd1_vx_table[s.row]);
+		s.row = umax;
+	}
+
+	void vd1_ix_after_stock(vd1_ix_state& s, const void* stock_bytes, u32 bytes, u32 min_index, u32 max_index, u32 index_count)
+	{
+		if (s.row != umax)
+		{
+			// a valid entry: its list against stock's
+			auto& e = g_vd1_vx_table[s.row];
+			g_vd1_vxr.ix_compared++;
+			if (e.min_index != min_index || e.max_index != max_index || e.index_count != index_count ||
+				std::memcmp(g_vd1_vx_map + e.slot, stock_bytes, bytes) != 0)
+			{
+				g_vd1_vxr.ix_different++;
+				if (g_vd1_vxr.logged++ < 8)
+				{
+					rsx_log.error("vanillad1: vxreuse index check: list 0x%x+0x%x differs from stock's (min %u/%u, max %u/%u, count %u/%u)",
+						e.src[0], e.size[0], e.min_index, min_index, e.max_index, max_index, e.index_count, index_count);
+				}
+				vd1_vx_erase(e);
+			}
+			return;
+		}
+
+		// no entry yet: make one from stock's bytes (=2 only; =1 converts into the slot itself)
+		if (void* slot = vd1_ix_make_slot(s, bytes))
+		{
+			std::memcpy(slot, stock_bytes, bytes);
+			vd1_ix_finish(s, min_index, max_index, index_count);
+		}
+	}
 }
 
 // vanillad1: index and multi-block vertex caches (X302): the ring offsets they hold last a frame, like the vertex cache's
@@ -935,9 +1195,9 @@ void vd1_purge_upload_caches()
 		g_vd1_ixc_guard_ok = vd1_xc_guard(frame_alloc, g_vd1_idx_ring_size);
 	}
 	g_vd1_frame++; // X301: entries from earlier frames count only under VXC
-	if (vd1::live(vd1::lf::SP24) && !(g_vd1_frame & 31))
+	if (vd1::live(vd1::lf::SP24) || vd1_ix_mode())
 	{
-		vd1_vx_sweep(g_vd1_frame, 32); // vanillad1: X527.15 SP24: entries not drawn for 32 frames go
+		vd1_vx_sweep(g_vd1_frame, 32, 2048); // vanillad1: X527.15 SP24: entries not drawn for 32 frames go (the table in 32 steps)
 	}
 
 	// X301 p24: this frame's attribute allocation; VXC=1 reuses older entries next frame only if it stayed under 1/8 ring
@@ -993,12 +1253,12 @@ void vd1_purge_upload_caches()
 			g_vd1_vx = {};
 
 			// vanillad1: X527.15 SP24: the vertex reuse
-			if (const u32 vd1_vx_mode = vd1::live(vd1::lf::SP24))
+			if (const u32 vd1_vx_mode = vd1::live(vd1::lf::SP24); vd1_vx_mode || vd1_ix_mode())
 			{
 				const auto& r = g_vd1_vxr;
 				auto& by = rsx::g_vd1_vx_dirty_by;
 				u32 tracked = 0, hot_now = 0;
-				for (const auto& [base, c] : g_vd1_vx_chunks)
+				for (const auto& c : g_vd1_vx_chunks)
 				{
 					if (c.sec) tracked++;
 					if (g_vd1_frame < c.hot_until) hot_now++;
@@ -1007,11 +1267,13 @@ void vd1_purge_upload_caches()
 					"chunk changed %llu, hot or unarmable %llu, no slot %llu, uncacheable %llu; chunks armed %llu, re-armed %llu, made hot %llu, "
 					"refused %llu, tracked %u; entries %u, slot MiB used %.1f of %u; watches dirtied by: write fault %u, read with write-back %u, "
 					"surface over it %u, unmap %u, other %u, direct %u; =2 compared %llu, different %llu; entries swept (not drawn for 32 frames) %llu, "
-					"chunks hot now %u",
+					"chunks hot now %u; index lists (SP23=%u): eligible %llu, reuse hits %llu (%.1f MiB not converted), new %llu, changed %llu, "
+					"hot or unarmable %llu, =2 compared %llu, different %llu",
 					vd1_vx_mode, s_frames, r.eligible, r.hits, r.hit_bytes / 1048576., r.misses_new, r.misses_changed, r.misses_unarmable, r.misses_slot,
-					r.uncacheable, r.armed, r.rearmed, r.hot, r.conflicts, tracked, ::size32(g_vd1_vx_entries), g_vd1_vx_used / 1048576.,
+					r.uncacheable, r.armed, r.rearmed, r.hot, r.conflicts, tracked, g_vd1_vx_entries_used, g_vd1_vx_used / 1048576.,
 					g_vd1_vx_buf_size >> 20, by[1].load(), by[2].load(), by[3].load(), by[4].load(), by[5].load(), by[0].load(), r.compared, r.different,
-					g_vd1_vx_swept, hot_now);
+					g_vd1_vx_swept, hot_now, vd1::live(vd1::lf::SP23), r.ix_eligible, r.ix_hits, r.ix_hit_bytes / 1048576., r.ix_new, r.ix_changed,
+					r.ix_unarmable, r.ix_compared, r.ix_different);
 			}
 			g_vd1_vx_swept = 0;
 			for (auto& c : rsx::g_vd1_vx_dirty_by) c = 0;
@@ -1057,8 +1319,17 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		g_vd1_vx.blocks[std::min<usz>(m_vertex_layout.interleaved_blocks.size(), 4)]++;
 	}
 
+	// vanillad1: X527.15 SP23=3/4: what the visitor's index path needs, and whether it took the list from the slot buffer
+	g_vd1_vx_tc = &m_texture_cache;
+	g_vd1_vx_dev = m_device;
+	g_vd1_vx_maxview = m_texbuffer_view_size;
+	g_vd1_ix_bind = false;
+
 	draw_command_visitor visitor(m_index_buffer_ring_info, m_vertex_layout);
 	auto result = std::visit(visitor, m_draw_processor.get_draw_command(rsx::method_registers));
+
+	m_vd1_ix_buffer = (g_vd1_ix_bind && g_vd1_vx_buf) ? g_vd1_vx_buf->value : VK_NULL_HANDLE;
+	g_vd1_ix_bind = false;
 
 	const u32 vertex_count = (result.max_index - result.min_index) + 1;
 	u32 vertex_base = result.min_index;

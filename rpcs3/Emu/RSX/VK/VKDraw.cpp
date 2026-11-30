@@ -1830,7 +1830,8 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		const VkIndexType index_type = std::get<1>(*upload_info.index_info);
 		const VkDeviceSize offset = std::get<0>(*upload_info.index_info);
 
-		vkCmdBindIndexBuffer(*m_current_command_buffer, m_index_buffer_ring_info.heap->value, offset, index_type);
+		// vanillad1: X527.15 SP23=3: an unchanged index list reused from the slot buffer
+		vkCmdBindIndexBuffer(*m_current_command_buffer, m_vd1_ix_buffer ? m_vd1_ix_buffer : m_index_buffer_ring_info.heap->value, offset, index_type);
 
 		if (draw_call.is_trivial_instanced_draw)
 		{

@@ -76,6 +76,10 @@ namespace rsx
 	// 4 unmap, 5 other
 	inline thread_local u32 g_vd1_vx_cause = 0;
 	inline std::array<atomic_t<u32>, 6> g_vd1_vx_dirty_by{};
+	// vanillad1: X527.15 SP24: one epoch a chunk (base >> g_vd1_vx_shift), moved each time its watch turns dirty (set by the backend
+	// once, before any watch exists; the vertex reuse's lock-free validity)
+	inline atomic_t<u32>* g_vd1_vx_epochs = nullptr;
+	inline u32 g_vd1_vx_shift = 16;
 
 	static inline void memory_protect(const address_range32& range, utils::protection prot)
 	{
@@ -1306,7 +1310,11 @@ namespace rsx
 				return;
 
 			if (dirty && !new_dirty && m_block) m_block->vd1_epoch++; // vanillad1: X527.15 SP21: made clean
-			if (!dirty && new_dirty && context == texture_upload_context::vd1_vertex) g_vd1_vx_dirty_by[g_vd1_vx_cause < 6 ? g_vd1_vx_cause : 5]++; // X527.15 SP24
+			if (!dirty && new_dirty && context == texture_upload_context::vd1_vertex) [[unlikely]] // X527.15 SP24
+			{
+				g_vd1_vx_dirty_by[g_vd1_vx_cause < 6 ? g_vd1_vx_cause : 5]++;
+				if (g_vd1_vx_epochs) g_vd1_vx_epochs[get_section_base() >> g_vd1_vx_shift]++;
+			}
 
 			dirty = new_dirty;
 

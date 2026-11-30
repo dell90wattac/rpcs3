@@ -103,6 +103,7 @@ private:
 	std::unique_ptr<vk::buffer_view> m_persistent_attribute_storage;
 	std::unique_ptr<vk::buffer_view> m_volatile_attribute_storage;
 	vk::buffer_view* m_vd1_vx_bind = nullptr; // vanillad1: X527.15 SP24: this draw's persistent blocks from the slot buffer (VKVertexBuffers.cpp)
+	VkBuffer m_vd1_ix_buffer = VK_NULL_HANDLE; // vanillad1: X527.15 SP23=3: this draw's index list from the slot buffer
 
 	VkDependencyInfoKHR m_async_compute_dependency_info {};
 	VkMemoryBarrier2KHR m_async_compute_memory_barrier {};
