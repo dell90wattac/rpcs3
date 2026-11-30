@@ -35,9 +35,20 @@ namespace
 	// dirty: the same program, pipeline and textures as the draw before it, only constants, ranges, index address or
 	// vertex offsets changed (draw_merge.md: ~70 % of a plaza frame by the capture). Per class: draws and end()'s cycles; a
 	// clean draw right after another draw is "absorbable" (it would join the previous draw's merged run). A 10-s line.
+	// X527.17h fix: build 83e2d805 read "clean 0" on every draw. The texture test looked at all 16 units' m_textures_dirty,
+	// but load_texture_env clears only the units the fragment program references: a unit written once and never sampled
+	// stays dirty for good. Now only the referenced units count, and each reason a draw is not clean is counted on its own
+	// (the line names them), so a bit that is set on every draw shows.
+	enum vd1_dc_reason : u32
+	{
+		dc_fp_ucode, dc_vp_ucode, dc_fp_state, dc_vp_state, dc_instancing, dc_config, dc_ftex_state, dc_vtex_state, dc_samplers,
+		dc_texture, dc_reasons
+	};
+
 	struct vd1_drawclass_stats
 	{
 		u64 draws = 0, clean = 0, absorbable = 0, cycles = 0, cycles_clean = 0, cycles_absorbable = 0;
+		u64 why[dc_reasons] = {};
 		u64 last_us = 0;
 		bool prev_drawn = false;
 	};
@@ -78,9 +89,13 @@ namespace
 		const double us_other = (s.draws > s.clean) ? static_cast<double>(s.cycles - s.cycles_clean) * ms_per_cycle * 1000.0 /
 			static_cast<double>(s.draws - s.clean) : 0.0;
 		rsx_log.notice("vanillad1: DRAWCLASS 10s: draws %llu, clean %llu (absorbable %llu); end() %.1f ms in all, clean draws %.1f ms "
-			"(%.2f us each), absorbable %.1f ms, the others %.2f us each",
+			"(%.2f us each), absorbable %.1f ms, the others %.2f us each; not clean by (a draw can have several): fp ucode %llu, "
+			"vp ucode %llu, fp state %llu, vp state %llu, instancing %llu, pipeline config %llu, fragment texture state %llu, "
+			"vertex texture state %llu, samplers %llu, a referenced texture %llu",
 			s.draws, s.clean, s.absorbable, static_cast<double>(s.cycles) * ms_per_cycle, static_cast<double>(s.cycles_clean) * ms_per_cycle,
-			us_clean, static_cast<double>(s.cycles_absorbable) * ms_per_cycle, us_other);
+			us_clean, static_cast<double>(s.cycles_absorbable) * ms_per_cycle, us_other,
+			s.why[dc_fp_ucode], s.why[dc_vp_ucode], s.why[dc_fp_state], s.why[dc_vp_state], s.why[dc_instancing], s.why[dc_config],
+			s.why[dc_ftex_state], s.why[dc_vtex_state], s.why[dc_samplers], s.why[dc_texture]);
 		const bool prev = s.prev_drawn;
 		s = {};
 		s.last_us = now;
@@ -2076,11 +2091,27 @@ void VKGSRender::end()
 	vd1_drawclass_guard vd1_dc;
 	if (vd1::live(vd1::lf::SP34) == 1) [[unlikely]]
 	{
-		constexpr u32 vd1_dc_bits = rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
-			rsx::pipeline_state::fragment_texture_state_dirty | rsx::pipeline_state::vertex_texture_state_dirty;
+		const u32 bits = static_cast<u32>(m_graphics_state.load());
+		bool tex = false;
+		for (u32 mask = current_fp_metadata.referenced_textures_mask, i = 0; mask; mask >>= 1, ++i)
+		{
+			tex = tex || ((mask & 1) && m_textures_dirty[i]);
+		}
+		const bool reason[dc_reasons] =
+		{
+			!!(bits & rsx::pipeline_state::fragment_program_ucode_dirty), !!(bits & rsx::pipeline_state::vertex_program_ucode_dirty),
+			!!(bits & rsx::pipeline_state::fragment_program_state_dirty), !!(bits & rsx::pipeline_state::vertex_program_state_dirty),
+			!!(bits & rsx::pipeline_state::xform_instancing_state_dirty), !!(bits & rsx::pipeline_state::pipeline_config_dirty),
+			!!(bits & rsx::pipeline_state::fragment_texture_state_dirty), !!(bits & rsx::pipeline_state::vertex_texture_state_dirty),
+			m_samplers_dirty.load(), tex
+		};
 		vd1_dc.on = true;
-		vd1_dc.clean = !(static_cast<u32>(m_graphics_state.load()) & vd1_dc_bits) && !m_samplers_dirty.load() &&
-			std::none_of(m_textures_dirty.begin(), m_textures_dirty.end(), [](bool d) { return d; });
+		vd1_dc.clean = true;
+		for (u32 r = 0; r < dc_reasons; ++r)
+		{
+			s_vd1_dc.why[r] += reason[r];
+			vd1_dc.clean = vd1_dc.clean && !reason[r];
+		}
 		vd1_dc.t0 = utils::get_tsc();
 	}
 
