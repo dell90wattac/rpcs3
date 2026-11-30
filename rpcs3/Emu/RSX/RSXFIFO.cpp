@@ -596,6 +596,87 @@ namespace rsx
 			return vd1_chain_ok;
 		}
 
+		// vanillad1: X527.17e TIGHT (live SP29): vd1_chain's steps with the put the caller read last. A packet that lies before
+		// that put is valid to read (the producer wrote it before it published that put, and cannot have overwritten it:
+		// it waits for get, which has not passed it); only when a packet would reach the kept put is put read again (the
+		// same read_put<true> read() uses), and the stock rule applied to the fresh value. So the same packets are taken
+		// and declined as by vd1_chain, with one load of the shared control line a run instead of one a packet.
+		u32 FIFO_control::vd1_chain_cached(register_pair& data, bool commit, u32& count, u32& put, u64& rereads)
+		{
+			if (m_memwatch_addr)
+			{
+				return vd1_chain_memwatch;
+			}
+
+			if (put == m_internal_get)
+			{
+				put = read_put();
+				rereads++;
+				if (put == m_internal_get)
+				{
+					return vd1_chain_empty;
+				}
+			}
+
+			const u32 addr = m_iotable->get_addr(m_internal_get);
+
+			if (addr == umax)
+			{
+				return vd1_chain_unmapped;
+			}
+
+			const u32 cmd = vm::read32(addr);
+
+			if (cmd & RSX_METHOD_NON_METHOD_CMD_MASK)
+			{
+				return vd1_chain_flow;
+			}
+
+			count = (cmd >> 18) & 0x7ff;
+
+			if (!count)
+			{
+				return vd1_chain_nop;
+			}
+
+			if (put - m_internal_get <= 4 * count)
+			{
+				put = read_put();
+				rereads++;
+				if (put - m_internal_get <= 4 * count)
+				{
+					return vd1_chain_bounds;
+				}
+			}
+
+			const u32 args = m_iotable->get_addr(m_internal_get + 4);
+
+			if (args == umax)
+			{
+				return vd1_chain_unmapped;
+			}
+
+			if (!commit)
+			{
+				data.set(cmd & 0xfffc, vm::read32(args));
+				return vd1_chain_ok;
+			}
+
+			m_cmd = cmd;
+
+			if (count > 1)
+			{
+				m_command_reg = m_cmd & 0xfffc;
+				m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
+				m_remaining_commands = count - 1;
+			}
+
+			m_internal_get += 4;
+			m_args_ptr = args;
+			data.set(m_cmd & 0xfffc, vm::read32(m_args_ptr));
+			return vd1_chain_ok;
+		}
+
 		// vanillad1: flatten repeat draws (P8): VANILLAD1_FLATTEN=1 keeps the flattener open across the game's constant
 		// uploads between two draws of one mesh (the game instances by hand)
 		bool vd1_flatten_enabled()
@@ -882,6 +963,8 @@ namespace rsx
 			u64 compared = 0; // SP18=2
 			u64 differ = 0;
 			u64 last_us = 0;
+			u64 tight_taken = 0;   // X527.17e TIGHT (SP29)
+			u64 tight_rereads = 0; // its put reads (one a run, plus one where a packet reached the kept put)
 
 			bool shadow_valid = false;
 			FIFO::register_pair shadow{};
@@ -983,9 +1066,11 @@ namespace rsx
 			}
 			using F = FIFO::FIFO_control;
 			rsx_log.notice("vanillad1: FCHAIN 10s: SP18=%u packet ends %llu, chained %llu; declined: inside a packet %llu, loop work %llu, memwatch %llu, "
-				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu",
+				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu; SP29=%u (TIGHT) chained %llu, "
+				"put reads %llu",
 				mode, s.points, s.taken, s.mid, s.thread, s.why[F::vd1_chain_memwatch], s.why[F::vd1_chain_empty], s.why[F::vd1_chain_unmapped],
-				s.why[F::vd1_chain_flow], s.why[F::vd1_chain_nop], s.why[F::vd1_chain_bounds], s.compared, s.differ);
+				s.why[F::vd1_chain_flow], s.why[F::vd1_chain_nop], s.why[F::vd1_chain_bounds], s.compared, s.differ,
+				vd1::live(vd1::lf::SP29), s.tight_taken, s.tight_rereads);
 			const bool keep_shadow = s.shadow_valid;
 			const auto shadow = s.shadow;
 			const u32 shadow_count = s.shadow_count, shadow_get = s.shadow_get;
@@ -1309,8 +1394,79 @@ namespace rsx
 
 		// vanillad1: X527.17 FCHAIN (live SP18): at a packet's end (read_unsafe gave nothing), the next plain packet without leaving
 		// run_FIFO; see vd1_fchain_stats above for what makes it the same as stock's way round
+		// vanillad1: X527.17e TIGHT (live SP29), read once a run_FIFO call: 1 = the next plain packet read in place with the
+		// run's constant tests done once (profiler, Fast mode, B7) and put kept while it bounds the packets
+		// (vd1_chain_cached); on_task's per-iteration tests (cpu flags, pause lock, sync point, the 64th cycle, engine
+		// interrupt) and the puller state still checked a packet, the cycle counter stepped a packet, get released a packet.
+		// 2 = the same, get released once at the run's end (run_FIFO's own sync_get) instead of after each packet: what reads
+		// get is the guest (libgcm's wait for command space, its own polls) and, in RPCS3, is_fifo_idle (false while
+		// a run has packets left anyway), the sync point (a run never chains past a request), the FIFO restore and the
+		// debugger; a run is at most 63 packets (the 64th cycle ends it), so get trails by at most that, a few us. 3 = check:
+		// stock runs, the tight decode's prediction compared at the next read() (the FCHAIN check's counters).
+		const u32 vd1_tight = vd1::live(vd1::lf::SP29);
+		const bool vd1_tight_run_ok = vd1_tight && !m_profiler.enabled && !g_cfg.core.rsx_fifo_accuracy && vd1::live(vd1::lf::B7) == s_vd1_fifo_live;
+		u32 vd1_put = fifo_ctrl->get_pos();     // forces the first read of put
+		auto vd1_tight_next = [&](FIFO::register_pair& next) -> bool
+		{
+			auto& s = s_vd1_fc;
+			if ((++s.points & 4095) == 0)
+			{
+				vd1_fchain_log(vd1::live(vd1::lf::SP18));
+			}
+			if (fifo_ctrl->get_remaining_args_count())
+			{
+				s.mid++;
+				return false;
+			}
+			if (!vd1_tight_run_ok || state || external_interrupt_lock || sync_point_request || (m_cycles_counter & 63) == 0 ||
+				m_eng_interrupt_mask || performance_counters.state != FIFO::state::running)
+			{
+				s.thread++;
+				return false;
+			}
+			u32 count = 0;
+			if (vd1_tight == 3)
+			{
+				FIFO::register_pair shadow{};
+				u32 put_copy = vd1_put;
+				if (const u32 why = fifo_ctrl->vd1_chain_cached(shadow, false, count, put_copy, s.tight_rereads))
+				{
+					s.why[why]++;
+					return false;
+				}
+				vd1_put = put_copy;
+				s.shadow_valid = true;
+				s.shadow = shadow;
+				s.shadow_count = count;
+				s.shadow_get = fifo_ctrl->get_pos();
+				return false;
+			}
+			if (vd1_tight == 1)
+			{
+				fifo_ctrl->sync_get();
+			}
+			if (const u32 why = fifo_ctrl->vd1_chain_cached(next, true, count, vd1_put, s.tight_rereads))
+			{
+				s.why[why]++;
+				return false;
+			}
+			m_cycles_counter++;
+			s.taken++;
+			s.tight_taken++;
+			if (vd1_mcount) [[unlikely]]
+			{
+				vd1_mc_packet((next.reg & 0xffff) >> 2, count, ctrl->put & ~3);
+			}
+			return true;
+		};
+
 		auto vd1_fchain_next = [&](FIFO::register_pair& next) -> bool
 		{
+			if (vd1_tight) [[unlikely]]
+			{
+				return vd1_tight_next(next);
+			}
+
 			const u32 mode = vd1::live(vd1::lf::SP18);
 			if (!mode)
 			{
