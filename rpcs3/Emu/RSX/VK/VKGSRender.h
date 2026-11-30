@@ -295,6 +295,21 @@ private:
 
 	bool load_program();
 	void load_program_env();
+
+	// vanillad1: X527.17i BINDSKIP (live SP43): load_program_env's buffer binds, one memo per call site (VKGSRender.cpp)
+	struct vd1_bind_memo_t
+	{
+		const void* program = nullptr;
+		u32 set = 0;
+		u32 binding = umax;
+		VkBuffer buffer = VK_NULL_HANDLE;
+		u64 offset = 0;
+		u64 range = 0;
+		u64 resource = 0;
+		u64 stamp = 0;
+	};
+	std::array<vd1_bind_memo_t, 11> m_vd1_bind_memo{};
+	void vd1_bind_buffer(u32 site, const VkDescriptorBufferInfoEx& info, u32 set, u32 binding);
 	void update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_info);
 	void upload_transform_constants(const rsx::io_buffer& buffer);
 

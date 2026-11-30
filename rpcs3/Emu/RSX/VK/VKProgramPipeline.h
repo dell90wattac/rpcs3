@@ -204,7 +204,15 @@ namespace vk
 				m_descriptors_dirty[slot] = true;
 				m_descriptor_slots[slot] = data;
 				m_any_descriptors_dirty = true;
+				vd1_stamp(slot); // vanillad1: X527.17i BINDSKIP: this binding's content changed
 			}
+
+			// vanillad1: X527.17i BINDSKIP (SP43): a stamp per binding, from one counter for all tables, renewed whenever the
+			// binding's slot or (DYNUBO) its dynamic offset changes and when the table's slots are reset (init): equal stamps
+			// mean "no write since", also across a program freed and another made at the same address
+			std::vector<u64> m_vd1_slot_stamp;
+			void vd1_stamp(u32 slot);
+			u64 vd1_stamp_of(u32 slot) const { return slot < m_vd1_slot_stamp.size() ? m_vd1_slot_stamp[slot] : 0; }
 		};
 
 		enum binding_set_index : u32
@@ -251,6 +259,7 @@ namespace vk
 			std::pair<u32, u32> get_uniform_location(::glsl::program_domain domain, program_input_type type, std::string_view uniform_name);
 
 			void vd1_dynubo_decide(); // vanillad1: X527.17c DYNUBO (SP19): this program's uniform buffers dynamic or not
+			u64 vd1_slot_stamp(u32 set_id, u32 binding_point) const; // vanillad1: X527.17i BINDSKIP (SP43)
 
 			void bind_uniform(const VkDescriptorImageInfoEx& image_descriptor, u32 set_id, u32 binding_point);
 			void bind_uniform(const VkDescriptorBufferInfoEx& buffer_descriptor, u32 set_id, u32 binding_point);

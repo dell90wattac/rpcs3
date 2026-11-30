@@ -422,7 +422,11 @@ namespace vk
 					start = static_cast<u32>(d.offset);
 					d.offset = 0;
 				}
-				set.m_vd1_dyn_offsets[set.m_vd1_dyn_index[binding_point]] = start;
+				if (auto& dyn = set.m_vd1_dyn_offsets[set.m_vd1_dyn_index[binding_point]]; dyn != start)
+				{
+					dyn = start;
+					set.vd1_stamp(binding_point); // X527.17i BINDSKIP: the binding's effective content changed
+				}
 				g_vd1_dynubo.binds++;
 				if (set.m_descriptor_slots[binding_point] == d)
 				{
@@ -595,6 +599,29 @@ namespace vk
 
 			m_descriptors_dirty.resize(bind_slots_count);
 			std::fill(m_descriptors_dirty.begin(), m_descriptors_dirty.end(), false);
+
+			// vanillad1: X527.17i BINDSKIP: the slots are (re)set: every binding gets a fresh stamp
+			m_vd1_slot_stamp.assign(bind_slots_count, 0);
+			for (u32 i = 0; i < bind_slots_count; ++i)
+			{
+				vd1_stamp(i);
+			}
+		}
+
+		// vanillad1: X527.17i BINDSKIP: one counter for every table (programs are linked on worker threads too: atomic)
+		static atomic_t<u64> g_vd1_slot_stamp_next{0};
+
+		void descriptor_table_t::vd1_stamp(u32 slot)
+		{
+			if (slot < m_vd1_slot_stamp.size())
+			{
+				m_vd1_slot_stamp[slot] = ++g_vd1_slot_stamp_next;
+			}
+		}
+
+		u64 program::vd1_slot_stamp(u32 set_id, u32 binding_point) const
+		{
+			return set_id < m_sets.size() ? m_sets[set_id].vd1_stamp_of(binding_point) : 0;
 		}
 
 		VkDescriptorSet descriptor_table_t::allocate_descriptor_set()

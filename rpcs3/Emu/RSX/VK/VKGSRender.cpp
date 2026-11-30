@@ -2970,6 +2970,73 @@ bool VKGSRender::load_program()
 	return m_program != nullptr;
 }
 
+// vanillad1: X527.17i BINDSKIP (live SP43). load_program_env binds 7-8 buffers a draw; most are the very binds it made the
+// draw before (DYNUBO's windows move rarely). A bind is skipped when this call site's last bind was for the same program
+// and binding, with the same buffer, offset, range and resource id, and the binding's stamp (descriptor_table_t, renewed on
+// every write to the slot or to its dynamic offset and when the slots are reset; one counter for all programs, so a new
+// program at an old address never matches) still equals the one taken after that bind: then the slot and its dynamic
+// offset hold exactly what this bind would store, and bind_uniform would return without a change. 1 = skip; 2 = check:
+// the bind is made anyway and a skip that would have been wrong (the stamp moved: the bind changed something) is counted.
+// SP40's clauses: patch_transform_constants binds the constants window between subdraws with bind_uniform itself; a change
+// moves that binding's stamp, so the next draw's bind of site 5 is not skipped (the two cannot disagree).
+namespace
+{
+	struct vd1_bindskip_stats
+	{
+		u64 binds = 0, skipped = 0, checked = 0, wrong = 0;
+		u64 last_us = 0;
+	} s_vd1_bs;
+}
+
+void VKGSRender::vd1_bind_buffer(u32 site, const VkDescriptorBufferInfoEx& info, u32 set, u32 binding)
+{
+	const u32 mode = vd1::live(vd1::lf::SP43);
+	if (!mode)
+	{
+		m_program->bind_uniform(info, set, binding);
+		return;
+	}
+
+	auto& s = s_vd1_bs;
+	auto& memo = m_vd1_bind_memo[site];
+	s.binds++;
+
+	const u64 stamp_now = m_program->vd1_slot_stamp(set, binding);
+	const bool same = stamp_now && memo.stamp == stamp_now && memo.program == m_program && memo.set == set && memo.binding == binding &&
+		memo.buffer == info.buffer && memo.offset == info.offset && memo.range == info.range && memo.resource == info.resourceId;
+
+	if (same && mode == 1)
+	{
+		s.skipped++;
+	}
+	else
+	{
+		m_program->bind_uniform(info, set, binding);
+		const u64 stamp_after = m_program->vd1_slot_stamp(set, binding);
+		if (same)
+		{
+			s.checked++;
+			s.wrong += stamp_after != stamp_now;
+		}
+		memo = { m_program, set, binding, info.buffer, info.offset, info.range, info.resourceId, stamp_after };
+	}
+
+	if ((s.binds & 4095) == 0)
+	{
+		if (const u64 now = get_system_time(); !s.last_us)
+		{
+			s.last_us = now;
+		}
+		else if (now - s.last_us >= 10'000'000)
+		{
+			rsx_log.notice("vanillad1: BINDSKIP 10s: SP43=%u buffer binds %llu, skipped %llu; check: would skip %llu, of them wrongly %llu",
+				mode, s.binds, s.skipped, s.checked, s.wrong);
+			s = {};
+			s.last_us = now;
+		}
+	}
+}
+
 void VKGSRender::load_program_env()
 {
 	if (!m_program)
@@ -3166,40 +3233,43 @@ void VKGSRender::load_program_env()
 		}
 	}
 
-	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
-	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
-	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-	m_program->bind_uniform(m_fragment_texture_params_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->tex_param_location);
-	m_program->bind_uniform(m_raster_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->polygon_stipple_params_location);
+	// vanillad1: X527.17i BINDSKIP (live SP43): each bind through vd1_bind_buffer (site 0..10), skipped when it is the bind this
+	// site made last for the same program and binding, with the same buffer, offset, range and resource, and the binding's
+	// stamp unchanged since (nothing else wrote the slot or its dynamic offset: patch_transform_constants, emit_geometry ...)
+	vd1_bind_buffer(0, m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
+	vd1_bind_buffer(1, m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
+	vd1_bind_buffer(2, m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
+	vd1_bind_buffer(3, m_fragment_texture_params_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->tex_param_location);
+	vd1_bind_buffer(4, m_raster_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->polygon_stipple_params_location);
 
 	if (m_vs_binding_table->cbuf_location != umax)
 	{
-		m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
+		vd1_bind_buffer(5, m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
 	}
 
 	if (m_shader_interpreter.is_interpreter(m_program))
 	{
-		m_program->bind_uniform(m_vertex_instructions_buffer_info, vk::glsl::binding_set_index_vertex, m_shader_interpreter.get_vertex_instruction_location());
-		m_program->bind_uniform(m_fragment_instructions_buffer_info, vk::glsl::binding_set_index_fragment, m_shader_interpreter.get_fragment_instruction_location());
+		vd1_bind_buffer(6, m_vertex_instructions_buffer_info, vk::glsl::binding_set_index_vertex, m_shader_interpreter.get_vertex_instruction_location());
+		vd1_bind_buffer(7, m_fragment_instructions_buffer_info, vk::glsl::binding_set_index_fragment, m_shader_interpreter.get_fragment_instruction_location());
 	}
 	else if (m_fs_binding_table->cbuf_location != umax)
 	{
-		m_program->bind_uniform(m_fragment_constants_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->cbuf_location);
+		vd1_bind_buffer(7, m_fragment_constants_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->cbuf_location);
 	}
 
 	if (vk::emulate_conditional_rendering())
 	{
 		const vk::buffer& predicate = m_cond_render_buffer ? *m_cond_render_buffer : *vk::get_scratch_buffer(*m_current_command_buffer, 4, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_ACCESS_NONE);
 		const u32 offset = cond_render_ctrl.hw_cond_active ? 0 : 4;
-		m_program->bind_uniform({ predicate, offset, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
+		vd1_bind_buffer(8, { predicate, offset, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
 	}
 
 	// vanillad1: flatten repeat draws (P8): a vertex program without instancing bindings (it reads no constants) has nothing to bind
 	if ((current_vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS) &&
 		m_vs_binding_table->instanced_lut_buffer_location != umax && m_vs_binding_table->instanced_cbuf_location != umax)
 	{
-		m_program->bind_uniform(m_instancing_indirection_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_lut_buffer_location);
-		m_program->bind_uniform(m_instancing_constants_array_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_cbuf_location);
+		vd1_bind_buffer(9, m_instancing_indirection_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_lut_buffer_location);
+		vd1_bind_buffer(10, m_instancing_constants_array_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_cbuf_location);
 	}
 
 	// Clear flags
