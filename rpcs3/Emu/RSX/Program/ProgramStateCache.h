@@ -263,6 +263,7 @@ protected:
 		pipeline_properties props{};
 	};
 	std::unique_ptr<std::array<vd1_pwide_t, 256>> m_vd1_pwide;
+	std::array<u8, 64> m_vd1_pw_way{}; // X527.14g: SP4=3's replacement counter per set
 	u32 m_vd1_pw_last_vp = umax, m_vd1_pw_last_fp = umax;
 	pipeline_properties m_vd1_pw_last_props{};
 
@@ -456,15 +457,44 @@ public:
 				m_vd1_pwide = std::make_unique<std::array<vd1_pwide_t, 256>>();
 			}
 
-			vd1_pw_slot = &(*m_vd1_pwide)[vd1_pwide_index(vertex_program.id, fragment_program.id, pipeline_properties)];
-			if (vd1_pw_slot->pipe && vd1_pw_slot->vp_id == vertex_program.id && vd1_pw_slot->fp_id == fragment_program.id &&
-				vd1_pw_slot->props == pipeline_properties)
+			if (vd1_pw >= 3)
 			{
-				vd1_pw_hit = vd1_pw_slot->pipe;
+				// X527.14g: SP4=3 (4 = its check mode): 64 sets of 4 ways, the set chosen by the whole key's FNV hash (stock's
+				// own hash_struct). SP4=1's index samples 8 of the properties' ~57 words, so keys that differ only elsewhere (a
+				// blend factor, a depth function) always share a slot and evict each other: 147,542 misses of 470,084 lookups
+				// per 10 s at the plaza (100 %), mismatches 0. The way replaced on a miss rotates per set.
+				const u64 vd1_h = static_cast<u64>(rpcs3::hash_struct<pipeline_properties>(pipeline_properties)) ^
+					((u64{vertex_program.id} << 32 | fragment_program.id) * 0x9E3779B97F4A7C15ull);
+				const u32 vd1_set = static_cast<u32>((vd1_h ^ (vd1_h >> 23) ^ (vd1_h >> 41)) & 63);
+
+				for (u32 w = 0; w < 4; w++)
+				{
+					vd1_pwide_t& e = (*m_vd1_pwide)[vd1_set * 4 + w];
+					if (e.pipe && e.vp_id == vertex_program.id && e.fp_id == fragment_program.id && e.props == pipeline_properties)
+					{
+						vd1_pw_slot = &e;
+						vd1_pw_hit = e.pipe;
+						break;
+					}
+				}
+
+				if (!vd1_pw_hit)
+				{
+					vd1_pw_slot = &(*m_vd1_pwide)[vd1_set * 4 + (m_vd1_pw_way[vd1_set]++ & 3)];
+				}
+			}
+			else
+			{
+				vd1_pw_slot = &(*m_vd1_pwide)[vd1_pwide_index(vertex_program.id, fragment_program.id, pipeline_properties)];
+				if (vd1_pw_slot->pipe && vd1_pw_slot->vp_id == vertex_program.id && vd1_pw_slot->fp_id == fragment_program.id &&
+					vd1_pw_slot->props == pipeline_properties)
+				{
+					vd1_pw_hit = vd1_pw_slot->pipe;
+				}
 			}
 			m_vd1_pw_stats[vd1_pw_hit ? 1 : 2]++;
 
-			if (vd1_pw_hit && vd1_pw == 1)
+			if (vd1_pw_hit && (vd1_pw == 1 || vd1_pw == 3))
 			{
 				backend_traits::validate_pipeline_properties(vertex_program, fragment_program, pipeline_properties); // stock's side effect
 				m_cache_miss_flag = false;
