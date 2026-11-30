@@ -2893,6 +2893,13 @@ namespace rsx
 			return m_cache_update_tag.load();
 		}
 
+		// vanillad1: X527.14j RMEMO: the epoch of the 1 MiB block holding addr (X527.15's vd1_epoch: a section there made
+		// clean, reset or given resources, e.g. a texture replacement's new image, without the update tag moving)
+		u64 vd1_block_epoch(u32 addr)
+		{
+			return m_storage.block_for(addr).vd1_epoch.load();
+		}
+
 		void vd1_rb32_queue(u32 page)
 		{
 			if (m_vd1_rb32_pages.size() < 8 && std::find(m_vd1_rb32_pages.begin(), m_vd1_rb32_pages.end(), page) == m_vd1_rb32_pages.end())

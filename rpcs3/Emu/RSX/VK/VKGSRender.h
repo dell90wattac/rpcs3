@@ -91,7 +91,7 @@ private:
 		bool valid = false;
 		u32 regs[9]{};
 		u32 flags = 0;
-		u64 ctag = 0, stag = 0;
+		u64 ctag = 0, stag = 0, btag = 0; // btag: X527.14j, the section's 1 MiB block epoch (X527.15's vd1_epoch)
 		vk::texture_cache::sampled_image_descriptor desc{};
 		vk::sampler* smp = nullptr;
 		u8 lod_shift = 0;

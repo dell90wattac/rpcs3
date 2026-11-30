@@ -449,6 +449,7 @@ namespace vd1_texu
 		draws, units, skipped, by_samplers, by_regs, by_expired, uploads, memo_hits, same_image, same_sampler, same_both,
 		sampler_kept, sampler_matched, sampler_looked_up,
 		rm_hits, rm_old_cache, rm_old_surf, rm_miss, rm_stored, rm_inelig, rm_compared, rm_different, // X527.14i RMEMO
+		rm_old_block, rd_img, rd_ref, rd_ctx, rd_cls, rd_cyc, rd_xf, rd_smp, rd_sh, // X527.14j
 		count
 	};
 
@@ -473,9 +474,11 @@ namespace vd1_texu
 		if (vd1::live(vd1::lf::SP31) >= 2) // vanillad1: X527.14i RMEMO
 		{
 			rsx_log.notice("vanillad1: RMEMO 10s: SP31=%u resolves looked up %llu: hits %llu, misses: cache tag moved %llu, surface tag moved %llu, "
-				"not held %llu; stored %llu, not storable %llu; check: compared %llu, different %llu",
-				vd1::live(vd1::lf::SP31), g[rm_hits] + g[rm_old_cache] + g[rm_old_surf] + g[rm_miss], g[rm_hits], g[rm_old_cache], g[rm_old_surf],
-				g[rm_miss], g[rm_stored], g[rm_inelig], g[rm_compared], g[rm_different]);
+				"block epoch moved %llu, not held %llu; stored %llu, not storable %llu; check: compared %llu, different %llu "
+				"(image view %llu, address %llu, context %llu, format class %llu, cyclic %llu, texcoord transform %llu, sampler %llu, LOD shift %llu)",
+				vd1::live(vd1::lf::SP31), g[rm_hits] + g[rm_old_cache] + g[rm_old_surf] + g[rm_old_block] + g[rm_miss] + g[rm_compared], g[rm_hits],
+				g[rm_old_cache], g[rm_old_surf], g[rm_old_block], g[rm_miss], g[rm_stored], g[rm_inelig], g[rm_compared], g[rm_different],
+				g[rd_img], g[rd_ref], g[rd_ctx], g[rd_cls], g[rd_cyc], g[rd_xf], g[rd_smp], g[rd_sh]);
 		}
 		for (auto& v : g) v = 0;
 	}
@@ -630,12 +633,17 @@ void VKGSRender::load_texture_env()
 		// effects (X515.2's shadow note, the LOD shift record, the format-class dirty bit) still run.
 		VKGSRender::vd1_rmemo_t* vd1_rm_e = nullptr;
 		bool vd1_rm_would = false;
+		u32 r9[9]{};
+		u32 vd1_rm_flags = 0;
 		if (vd1_rm_mode >= 2)
 		{
-			u32 r9[9];
 			std::memcpy(r9, &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
 			r9[8] = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
-			const u32 flags = (vd1_af_on ? 1u : 0u) | (vd1_af_mode << 1) | (vd1_depth_on ? 0x100u : 0u);
+			// X527.14j: + the fragment program's bx2 read of this unit: stock's sRGB / SNORM view swap (and format_ex) is skipped
+			// when the program expands the unit's reads itself, so the same registers end on another view in another program
+			const u32 flags = (vd1_af_on ? 1u : 0u) | (vd1_af_mode << 1) | (vd1_depth_on ? 0x100u : 0u) |
+				(((current_fp_metadata.bx2_texture_reads_mask >> i) & 1u) << 9);
+			vd1_rm_flags = flags;
 			u64 h = 0xcbf29ce484222325ull;
 			for (u32 w : r9) h = (h ^ w) * 0x100000001b3ull;
 			vd1_rm_e = &m_vd1_rmemo[static_cast<u32>((h ^ (h >> 32)) & 255)];
@@ -644,6 +652,7 @@ void VKGSRender::load_texture_env()
 			{
 				if (vd1_rm_e->ctag != m_texture_cache.vd1_cache_tag()) vd1_texu::g[vd1_texu::rm_old_cache]++;
 				else if (vd1_rm_e->stag != m_rtts.cache_tag) vd1_texu::g[vd1_texu::rm_old_surf]++;
+				else if (vd1_rm_e->btag != m_texture_cache.vd1_block_epoch(vd1_rm_e->desc.ref_address)) vd1_texu::g[vd1_texu::rm_old_block]++;
 				else vd1_rm_would = true;
 			}
 			else
@@ -678,12 +687,8 @@ void VKGSRender::load_texture_env()
 				continue;
 			}
 
-			if (!vd1_rm_would)
-			{
-				std::memcpy(vd1_rm_e->regs, r9, sizeof(r9));
-				vd1_rm_e->flags = flags;
-				vd1_rm_e->valid = false; // filled at this unit's end below, when storable
-			}
+			// X527.14j: a miss no longer clears the slot: only a storable result replaces it (below), so the 197,200 resolves
+			// per 10 s that are not storable (render targets, small textures) stop evicting the ones that are
 		}
 
 		// Stored (or, check mode, compared) at every exit of this unit's resolve: the descriptor and sampler stock ended on
@@ -696,6 +701,8 @@ void VKGSRender::load_texture_env()
 			u32 unit;
 			const vk::texture_cache::sampled_image_descriptor* desc;
 			const rsx::fragment_texture* tex;
+			const u32* regs;
+			u32 flags;
 
 			~vd1_rm_scope_t()
 			{
@@ -703,16 +710,27 @@ void VKGSRender::load_texture_env()
 				vk::sampler* smp = self->fs_sampler_handles[unit];
 				const u8 shift = s_vd1_texrepl_shift[unit];
 
-				if (would) // check mode: the entry against what stock ended on
+				if (would) // check mode: the entry against what stock ended on, field by field
 				{
-					vd1_texu::g[vd1_texu::rm_compared]++;
-					if (e->desc.image_handle != desc->image_handle || e->desc.ref_address != desc->ref_address ||
-						e->desc.upload_context != desc->upload_context || e->desc.format_class != desc->format_class ||
-						e->desc.is_cyclic_reference != desc->is_cyclic_reference || e->smp != smp || e->lod_shift != shift ||
-						std::memcmp(&e->desc.texcoord_xform, &desc->texcoord_xform, sizeof(desc->texcoord_xform)) != 0)
-					{
-						vd1_texu::g[vd1_texu::rm_different]++;
-					}
+					namespace t = vd1_texu;
+					t::g[t::rm_compared]++;
+					const bool d_img = e->desc.image_handle != desc->image_handle;
+					const bool d_ref = e->desc.ref_address != desc->ref_address;
+					const bool d_ctx = e->desc.upload_context != desc->upload_context;
+					const bool d_cls = e->desc.format_class != desc->format_class;
+					const bool d_cyc = e->desc.is_cyclic_reference != desc->is_cyclic_reference;
+					const bool d_xf = std::memcmp(&e->desc.texcoord_xform, &desc->texcoord_xform, sizeof(desc->texcoord_xform)) != 0;
+					const bool d_smp = e->smp != smp;
+					const bool d_sh = e->lod_shift != shift;
+					if (d_img) t::g[t::rd_img]++;
+					if (d_ref) t::g[t::rd_ref]++;
+					if (d_ctx) t::g[t::rd_ctx]++;
+					if (d_cls) t::g[t::rd_cls]++;
+					if (d_cyc) t::g[t::rd_cyc]++;
+					if (d_xf) t::g[t::rd_xf]++;
+					if (d_smp) t::g[t::rd_smp]++;
+					if (d_sh) t::g[t::rd_sh]++;
+					if (d_img || d_ref || d_ctx || d_cls || d_cyc || d_xf || d_smp || d_sh) t::g[t::rm_different]++;
 					return;
 				}
 
@@ -741,15 +759,18 @@ void VKGSRender::load_texture_env()
 					static_cast<vk::cached_sampler_object_t*>(smp)->add_ref();
 					e->smp = smp;
 				}
+				std::memcpy(e->regs, regs, sizeof(e->regs));
+				e->flags = flags;
 				e->desc = *desc;
 				e->lod_shift = shift;
 				e->ctag = self->m_texture_cache.vd1_cache_tag();
 				e->stag = self->m_rtts.cache_tag;
+				e->btag = self->m_texture_cache.vd1_block_epoch(desc->ref_address); // X527.14j: the section's block (SP21's epoch)
 				e->valid = true;
 				self->m_vd1_rmemo_any = true;
 				vd1_texu::g[vd1_texu::rm_stored]++;
 			}
-		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex };
+		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex, r9, vd1_rm_flags };
 
 		// vanillad1: texture bind memo (X302)
 		bool vd1_memo_hit = false;
