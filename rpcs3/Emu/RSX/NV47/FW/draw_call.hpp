@@ -77,6 +77,7 @@ namespace rsx
 		bool primitive_barrier_enable{};   // Set once to signal that a primitive restart barrier can be inserted
 		bool is_rendering{};               // Set while we're actually pushing the draw calls to host GPU
 		bool is_trivial_instanced_draw{};  // Set if the draw call can be executed on the host GPU as a single instanced draw.
+		bool vd1_dmerge{};                 // vanillad1: X527.17h DMERGE (SP40): this clause was built by SP40's chaining (reset() clears it)
 
 		rsx::simple_array<u32> inline_vertex_array{};
 

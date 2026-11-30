@@ -3370,6 +3370,40 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 		return;
 	}
 
+	// vanillad1: X527.17h DMERGE (SP40 on, or a clause SP40 built): the patch as load_program_env uploads constants. Stock
+	// writes the new block's absolute ring offset into m_xform_constants_dynamic_offset, but every draw's layout record
+	// (update_vertex_env) reads it as an offset inside the bound window (load_program_env subtracts the window's start), and
+	// the window is not moved to the new block: the later subdraws of a clause read constants from outside it (P8's first
+	// build: VK_ERROR_DEVICE_LOST when clauses of different ranges were chained). Here the block comes from the same
+	// allocator, the window is taken around it, the offset made relative, and the window bound for the next subdraw's bind.
+	if (vd1::live(vd1::lf::SP40) || rsx::method_registers.current_draw_clause.vd1_dmerge)
+	{
+		const auto& gpu_limits = m_device->gpu().get_limits();
+		usz mem_offset = 0;
+		auto alloc_storage = [&](usz size) -> std::pair<void*, usz>
+		{
+			mem_offset = m_transform_constants_allocator->alloc_bytes(size);
+			return std::make_pair(m_transform_constants_ring_info.map(mem_offset, size), size);
+		};
+
+		auto io_buf = rsx::io_buffer(alloc_storage);
+		upload_transform_constants(io_buf);
+
+		if (!io_buf.empty())
+		{
+			m_transform_constants_ring_info.unmap();
+			m_xform_constants_dynamic_offset = mem_offset;
+			m_vertex_constants_buffer_info = m_transform_constants_ring_info.window<16>(m_xform_constants_dynamic_offset, io_buf.size(), gpu_limits.maxUniformBufferRange);
+			m_xform_constants_dynamic_offset -= m_vertex_constants_buffer_info.offset;
+
+			if (m_vs_binding_table && m_vs_binding_table->cbuf_location != umax)
+			{
+				m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
+			}
+		}
+		return;
+	}
+
 	// Buffer updates mid-pass violate the spec and destroy performance on NVIDIA
 	auto allocate_mem = [&](usz size) -> std::pair<void*, usz>
 	{

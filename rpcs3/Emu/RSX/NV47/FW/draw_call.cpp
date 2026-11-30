@@ -12,6 +12,7 @@
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 
 #include <util/serialization.hpp>
+#include "Emu/vd1_live.h" // vanillad1: X527.17h DMERGE (SP40)
 
 namespace rsx
 {
@@ -118,7 +119,7 @@ namespace rsx
 		// FIXME: This requirement can be easily lifted by chunking contiguous chunks.
 		const auto& ref = draw_command_ranges.front();
 		// vanillad1: flatten repeat draws (P8): with VANILLAD1_FLATTEN=1 a dangling trailing barrier (count 0) is no draw
-		const u32 vd1_n = rsx::FIFO::vd1_flatten_enabled() ? pass_count() : ::size32(draw_command_ranges);
+		const u32 vd1_n = (rsx::FIFO::vd1_flatten_enabled() || vd1_dmerge) ? pass_count() : ::size32(draw_command_ranges); // X527.17h: SP40's too
 		for (u32 i = 1; i < vd1_n; ++i)
 		{
 			if (draw_command_ranges[i].first != ref.first || draw_command_ranges[i].count != ref.count)
@@ -139,6 +140,7 @@ namespace rsx
 		primitive = type;
 		primitive_barrier_enable = false;
 		is_trivial_instanced_draw = false;
+		vd1_dmerge = false; // vanillad1: X527.17h DMERGE
 
 		draw_command_ranges.clear();
 		draw_command_barriers.clear();
@@ -192,7 +194,7 @@ namespace rsx
 	// vanillad1: flatten repeat draws (P8)
 	void draw_clause::vd1_execute_dangling(context* ctx) const
 	{
-		if (!rsx::FIFO::vd1_flatten_enabled())
+		if (!rsx::FIFO::vd1_flatten_enabled() && !vd1_dmerge) // X527.17h: a clause SP40 built takes P8's replay too
 		{
 			execute_pipeline_dependencies(ctx);
 			return;
@@ -245,8 +247,11 @@ namespace rsx
 			case transform_constant_load_modifier_barrier:
 			{
 				// Change the transform load target. Does not change result mask.
-				// vanillad1: flatten repeat draws (P8): stock writes the program load register; with VANILLAD1_FLATTEN=1 the constant load
-				REGS(ctx)->decode(rsx::FIFO::vd1_flatten_enabled() ? NV4097_SET_TRANSFORM_CONSTANT_LOAD : NV4097_SET_TRANSFORM_PROGRAM_LOAD, barrier.arg0);
+				// vanillad1: flatten repeat draws (P8): stock writes the program load register; with VANILLAD1_FLATTEN=1 the constant load.
+				// X527.17h DMERGE: also with SP40 on (any value) or in a clause SP40 built: the barrier is the constant load's
+				// own (set_transform_constant_load pushes it), so its value goes back to that register
+				REGS(ctx)->decode((rsx::FIFO::vd1_flatten_enabled() || vd1_dmerge || vd1::live(vd1::lf::SP40)) ?
+					NV4097_SET_TRANSFORM_CONSTANT_LOAD : NV4097_SET_TRANSFORM_PROGRAM_LOAD, barrier.arg0);
 				break;
 			}
 			case transform_constant_update_barrier:
