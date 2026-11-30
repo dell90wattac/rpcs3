@@ -804,6 +804,42 @@ void VKGSRender::load_texture_env()
 		}
 
 		if (vd1_tu) vd1_texu::g[vd1_texu::sampler_looked_up]++; // vanillad1: X527.14e TEXU
+
+		// vanillad1: X527.14g SMEMO (live SP32): per fragment unit, the last 4 samplers it used, each held with a reference of
+		// its own (so the pool keeps it), compared whole with vk::sampler::matches (the parameters get_sampler keys on). TEXU
+		// at the plaza (100 %): 475,154 pool lookups per 10 s, 197,777 units matched their current sampler; a unit cycling
+		// through a few textures misses that one-entry test and hashes the parameters into the pool every time. 1 = a hit
+		// swaps the unit's reference to it (what get_sampler does: release the previous, add one to the found); 2 = check mode
+		// (looked up, get_sampler used, a different object counted). 0 = stock.
+		const u32 vd1_sm = vd1::live(vd1::lf::SP32);
+		vk::sampler* vd1_sm_hit = nullptr;
+		if (vd1_sm)
+		{
+			for (vk::sampler* e : m_vd1_smemo[i])
+			{
+				if (e && e->matches(wrap_s, wrap_t, wrap_r, false, lod_bias, vd1_af_level, min_lod, max_lod,
+					min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
+				{
+					vd1_sm_hit = e;
+					break;
+				}
+			}
+			m_vd1_smemo_stats[vd1_sm_hit ? 0 : 1]++;
+
+			if (vd1_sm_hit && vd1_sm == 1)
+			{
+				if (fs_sampler_handles[i])
+				{
+					auto* prev = static_cast<vk::cached_sampler_object_t*>(fs_sampler_handles[i]);
+					ensure(prev->has_refs());
+					prev->release();
+				}
+				static_cast<vk::cached_sampler_object_t*>(vd1_sm_hit)->add_ref();
+				fs_sampler_handles[i] = vd1_sm_hit;
+				continue;
+			}
+		}
+
 		fs_sampler_handles[i] = vk::get_resource_manager()->get_sampler(
 			*m_device,
 			fs_sampler_handles[i],
@@ -812,6 +848,36 @@ void VKGSRender::load_texture_env()
 			lod_bias, vd1_af_level, min_lod, max_lod,
 			min_filter.filter, mag_filter, min_filter.mipmap_mode,
 			border_color, compare_enabled, depth_compare_mode);
+
+		if (vd1_sm) // vanillad1: X527.14g SMEMO: check, then remember the pool's object (a reference of the memo's own)
+		{
+			if (vd1_sm_hit && vd1_sm_hit != fs_sampler_handles[i]) m_vd1_smemo_stats[2]++;
+
+			auto& slot = m_vd1_smemo[i];
+			if (vk::sampler* got = fs_sampler_handles[i]; got && std::find(slot.begin(), slot.end(), got) == slot.end())
+			{
+				auto& victim = slot[m_vd1_smemo_next[i]++ & 3];
+				if (victim)
+				{
+					static_cast<vk::cached_sampler_object_t*>(victim)->release();
+				}
+				static_cast<vk::cached_sampler_object_t*>(got)->add_ref();
+				victim = got;
+			}
+		}
+	}
+
+	// vanillad1: X527.14g SMEMO: its 10-s line
+	if (const u32 vd1_sm = vd1::live(vd1::lf::SP32))
+	{
+		static u64 s_sm_last_us = 0;
+		if (const u64 now = get_system_time(); now - s_sm_last_us >= 10'000'000)
+		{
+			s_sm_last_us = now;
+			rsx_log.notice("vanillad1: SMEMO 10s: SP32=%u sampler lookups past the current-sampler test %u, memo hits %u, misses %u, check mismatches %u",
+				vd1_sm, m_vd1_smemo_stats[0] + m_vd1_smemo_stats[1], m_vd1_smemo_stats[0], m_vd1_smemo_stats[1], m_vd1_smemo_stats[2]);
+			m_vd1_smemo_stats[0] = m_vd1_smemo_stats[1] = m_vd1_smemo_stats[2] = 0;
+		}
 	}
 
 	for (u32 textures_ref = current_vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)

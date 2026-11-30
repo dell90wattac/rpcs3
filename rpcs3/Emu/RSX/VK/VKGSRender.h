@@ -79,6 +79,10 @@ private:
 	atomic_t<bool> m_samplers_dirty = { true };
 	std::unique_ptr<vk::sampler> m_stencil_mirror_sampler;
 	std::array<vk::sampler*, rsx::limits::fragment_textures_count> fs_sampler_handles{};
+	// vanillad1: X527.14g SMEMO (live SP32, VKDraw.cpp load_texture_env): per fragment unit, its last 4 samplers, each with a reference of its own
+	std::array<std::array<vk::sampler*, 4>, rsx::limits::fragment_textures_count> m_vd1_smemo{};
+	std::array<u32, rsx::limits::fragment_textures_count> m_vd1_smemo_next{};
+	u32 m_vd1_smemo_stats[3]{}; // hits, misses, check-mode mismatches
 	std::array<vk::sampler*, rsx::limits::vertex_textures_count> vs_sampler_handles{};
 
 	std::unique_ptr<vk::buffer_view> m_persistent_attribute_storage;
