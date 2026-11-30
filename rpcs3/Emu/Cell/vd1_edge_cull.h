@@ -13,6 +13,10 @@
 // results, w with a zero or very large exponent), the other cull loop (ctx[0x140] == 5), a transform callback, odd
 // alignment, overlapping buffers, an index outside the transformed vertices.
 //
+// With ps3 (SP37=3) it writes the list the PS3's SPU writes instead: cull modes 2 / 3 also cull backfaces, a bit RPCS3's
+// FNMS clamps drop (re/notes/X527.20/model.py checks it against the SPU code given the hardware FNMS result). Every call
+// counts the triangles kept under both rules.
+//
 // Float ops are the JIT's: fm = mulps, fma / fnms = fused (FMA host) or in double (the JIT's non-FMA path; the caller
 // passes the JIT's own choice), the reciprocal = the frest LUT + the fi integer step (the JIT leaves this loop's FI
 // unmatched: "Unmatched spu_fi found" at 0x07198), fcgt on finite values = cmpgtps, cflts = cvttps2dq with the
@@ -81,7 +85,9 @@ namespace vd1_ec
 		u32 r3 = 0;
 		u32 vertices = 0;
 		u32 triangles = 0;
-		u32 kept = 0;
+		u32 kept = 0;       // the list written (RPCS3's rule, or the PS3's with ps3)
+		u32 kept_rpcs3 = 0; // what RPCS3's execution keeps (backface never applied)
+		u32 kept_ps3 = 0;   // what the PS3's SPU keeps (modes 2 / 3 also cull backfaces)
 		u32 mode = 0;
 	};
 
@@ -217,7 +223,7 @@ namespace vd1_ec
 	};
 
 	template <bool Fma>
-	u32 run_impl(u8* ls, const input& in, result& res, scratch& w)
+	u32 run_impl(u8* ls, const input& in, result& res, scratch& w, bool ps3)
 	{
 		const u32 ctx = in.ctx;
 		const u32 mode = in.mode;
@@ -375,10 +381,17 @@ namespace vd1_ec
 		if (!_mm_testz_si128(bad, bad)) return r_unsafe;
 
 		// ---- 2. the cull masks (the loop at 0x7680), RPCS3 semantics: frustum | (safe & degenerate); the backface term
-		// reaches the mask through `fnms r87, r7, r66, r4`, which under the JIT's clamps always yields r4's bit
+		// reaches the mask through `fnms r87, r7, r66, r4`, which under the JIT's clamps always yields r4's bit.
+		// The PS3's SPU (no NaN, saturating) gives r4 | r7 there when r66 is all ones (modes 2 / 3): with ps3 the mask
+		// also takes safe & backface in those modes, where backface = fms(xB - xA, yC - yA, (yB - yA) * (xC - xA))
+		// xor the winding sign > 0 (0x787c..0x77b0; the winding: 0x80000000 in modes 1 / 3, flipped by ctx[6] >> 4 in
+		// {0, 2}). Both counts are kept whichever list is written.
 		const __m128 snap = _mm_set1_ps(ls[ctx + 0x140] == 3 || ls[ctx + 0x140] == 4 ? 2.f : 1.f);
 		const __m128 half = _mm_set1_ps(0.5f);
 		const u32 vbase = out + 16 * in.base;
+		const u32 wind = (mode == 1 || mode == 3 ? 0x80000000u : 0u) ^ ((ls[ctx + 6] >> 4) == 0 || (ls[ctx + 6] >> 4) == 2 ? 0x80000000u : 0u);
+		const __m128 wind_v = _mm_castsi128_ps(_mm_cvtsi32_si128(static_cast<s32>(wind)));
+		u32 kept_rpcs3 = 0, kept_ps3 = 0;
 		w.cull.assign(gt, 0);
 
 		for (u32 t = 0; t < 4 * gt; t++)
@@ -402,9 +415,10 @@ namespace vd1_ec
 
 			const u32 f_and = w.fl[e[0]] & w.fl[e[1]] & w.fl[e[2]];
 			const u32 f_or = w.fl[e[0]] | w.fl[e[1]] | w.fl[e[2]];
+			const bool safe = (f_and & 2) && !(f_or & 4);
 			bool culled = (f_and & 0xfc) != 0;
 
-			if (!culled && (f_and & 2) && !(f_or & 4))
+			if (!culled && safe)
 			{
 				const __m128 xs = _mm_castsi128_ps(_mm_setr_epi32(static_cast<s32>(w.sx[e[0]]), static_cast<s32>(w.sx[e[1]]), static_cast<s32>(w.sx[e[2]]), static_cast<s32>(w.sx[e[2]])));
 				const __m128 ys = _mm_castsi128_ps(_mm_setr_epi32(static_cast<s32>(w.sy[e[0]]), static_cast<s32>(w.sy[e[1]]), static_cast<s32>(w.sy[e[2]]), static_cast<s32>(w.sy[e[2]])));
@@ -415,7 +429,25 @@ namespace vd1_ec
 				culled = (qx[0] == qx[1] && qx[1] == qx[2]) || (qy[0] == qy[1] && qy[1] == qy[2]);
 			}
 
-			if (culled)
+			bool culled_ps3 = culled;
+
+			if (!culled && safe && (mode == 2 || mode == 3))
+			{
+				// fs, fs, fs, fs, fm, fms as the SPU code orders them (lane 0 only); a non-finite cross: not culled
+				const auto lane = [&](const std::vector<u32>& v, u32 i) { return _mm_castsi128_ps(_mm_cvtsi32_si128(static_cast<s32>(v[e[i]]))); };
+				const __m128 dxb = _mm_sub_ss(lane(w.sx, 1), lane(w.sx, 0));
+				const __m128 dyc = _mm_sub_ss(lane(w.sy, 2), lane(w.sy, 0));
+				const __m128 dyb = _mm_sub_ss(lane(w.sy, 1), lane(w.sy, 0));
+				const __m128 dxc = _mm_sub_ss(lane(w.sx, 2), lane(w.sx, 0));
+				const __m128 cross = fmadd<Fma>(dxb, dyc, _mm_xor_ps(_mm_mul_ss(dyb, dxc), _mm_set_ss(-0.f)));
+				const __m128 signed_cross = _mm_xor_ps(cross, wind_v);
+				culled_ps3 = _mm_cvtsi128_si32(nonfinite(cross)) == 0 && (_mm_movemask_ps(_mm_cmpgt_ss(signed_cross, _mm_setzero_ps())) & 1) != 0;
+			}
+
+			kept_rpcs3 += culled ? 0 : 1;
+			kept_ps3 += culled_ps3 ? 0 : 1;
+
+			if (ps3 ? culled_ps3 : culled)
 			{
 				w.cull[t / 4] |= static_cast<u8>(8u >> (t % 4));
 			}
@@ -498,24 +530,28 @@ namespace vd1_ec
 		res.vertices = n;
 		res.triangles = tri;
 		res.kept = kept;
+		res.kept_rpcs3 = kept_rpcs3;
+		res.kept_ps3 = kept_ps3;
 		return done;
 	}
 #endif
 
 	// Writes the function's outputs into ls (the real LS, or a copy) or nothing. use_fma: the JIT's own choice.
-	inline u32 run(u8* ls, const input& in, result& res, bool use_fma, bool cpu_ok)
+	// ps3: the list the PS3's SPU would write (backfaces culled in modes 2 / 3), not bit-exact with RPCS3's run.
+	inline u32 run(u8* ls, const input& in, result& res, bool use_fma, bool cpu_ok, bool ps3 = false)
 	{
 #ifdef VD1_EC_NATIVE
 		if (!cpu_ok) return r_cpu;
 		if (code_hash(ls) != code_hash_expected) return r_code;
 		thread_local scratch t_w;
-		return use_fma ? run_impl<true>(ls, in, res, t_w) : run_impl<false>(ls, in, res, t_w);
+		return use_fma ? run_impl<true>(ls, in, res, t_w, ps3) : run_impl<false>(ls, in, res, t_w, ps3);
 #else
 		static_cast<void>(ls);
 		static_cast<void>(in);
 		static_cast<void>(res);
 		static_cast<void>(use_fma);
 		static_cast<void>(cpu_ok);
+		static_cast<void>(ps3);
 		return r_cpu;
 #endif
 	}
