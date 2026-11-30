@@ -96,7 +96,8 @@ private:
 		vk::sampler* smp = nullptr;
 		u8 lod_shift = 0;
 	};
-	std::array<vd1_rmemo_t, 256> m_vd1_rmemo{};
+	std::array<vd1_rmemo_t, 512> m_vd1_rmemo{}; // X527.14l: 128 sets x 4 ways
+	std::array<u8, 128> m_vd1_rmemo_way{}; // X527.14l: each set's next way to replace
 	bool m_vd1_rmemo_any = false; // an entry was stored since the last emptying
 	std::array<vk::sampler*, rsx::limits::vertex_textures_count> vs_sampler_handles{};
 

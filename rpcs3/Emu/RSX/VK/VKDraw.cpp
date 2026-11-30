@@ -522,6 +522,7 @@ namespace vd1_texu
 		sampler_kept, sampler_matched, sampler_looked_up,
 		rm_hits, rm_old_cache, rm_old_surf, rm_miss, rm_stored, rm_inelig, rm_compared, rm_different, // X527.14i RMEMO
 		rm_old_block, rd_img, rd_ref, rd_ctx, rd_cls, rd_cyc, rd_xf, rd_smp, rd_sh, // X527.14j
+		rm_empties, rm_dropped, rm_evicted, // X527.14l
 		count
 	};
 
@@ -547,10 +548,12 @@ namespace vd1_texu
 		{
 			rsx_log.notice("vanillad1: RMEMO 10s: SP31=%u resolves looked up %llu: hits %llu, misses: cache tag moved %llu, surface tag moved %llu, "
 				"block epoch moved %llu, not held %llu; stored %llu, not storable %llu; check: compared %llu, different %llu "
-				"(image view %llu, address %llu, context %llu, format class %llu, cyclic %llu, texcoord transform %llu, sampler %llu, LOD shift %llu)",
+				"(image view %llu, address %llu, context %llu, format class %llu, cyclic %llu, texcoord transform %llu, sampler %llu, LOD shift %llu); "
+				"table emptied %llu times (%llu entries dropped), stores that evicted another key %llu",
 				vd1::live(vd1::lf::SP31), g[rm_hits] + g[rm_old_cache] + g[rm_old_surf] + g[rm_old_block] + g[rm_miss] + g[rm_compared], g[rm_hits],
 				g[rm_old_cache], g[rm_old_surf], g[rm_old_block], g[rm_miss], g[rm_stored], g[rm_inelig], g[rm_compared], g[rm_different],
-				g[rd_img], g[rd_ref], g[rd_ctx], g[rd_cls], g[rd_cyc], g[rd_xf], g[rd_smp], g[rd_sh]);
+				g[rd_img], g[rd_ref], g[rd_ctx], g[rd_cls], g[rd_cyc], g[rd_xf], g[rd_smp], g[rd_sh],
+				g[rm_empties], g[rm_dropped], g[rm_evicted]);
 		}
 		for (auto& v : g) v = 0;
 	}
@@ -582,8 +585,10 @@ void VKGSRender::load_texture_env()
 	if (m_vd1_rmemo_any && (vd1_rm_mode < 2 || m_samplers_dirty))
 	{
 		m_vd1_rmemo_any = false;
+		vd1_texu::g[vd1_texu::rm_empties]++; // X527.14l
 		for (auto& e : m_vd1_rmemo)
 		{
+			if (e.valid) vd1_texu::g[vd1_texu::rm_dropped]++;
 			if (e.smp)
 			{
 				static_cast<vk::cached_sampler_object_t*>(e.smp)->release();
@@ -718,9 +723,23 @@ void VKGSRender::load_texture_env()
 			vd1_rm_flags = flags;
 			u64 h = 0xcbf29ce484222325ull;
 			for (u32 w : r9) h = (h ^ w) * 0x100000001b3ull;
-			vd1_rm_e = &m_vd1_rmemo[static_cast<u32>((h ^ (h >> 32)) & 255)];
+			// X527.14l: 128 sets of 4 ways (512 entries; was 256 direct-mapped). The way: the one holding this key, else a free
+			// one, else the set's next in turn (that store then evicts another key: counted)
+			const u32 vd1_set = static_cast<u32>((h ^ (h >> 32)) & 127);
+			VKGSRender::vd1_rmemo_t* vd1_free = nullptr;
+			vd1_rm_e = nullptr;
+			for (u32 w = 0; w < 4; w++)
+			{
+				auto& c = m_vd1_rmemo[vd1_set * 4 + w];
+				if (c.valid && c.flags == flags && std::memcmp(c.regs, r9, sizeof(r9)) == 0)
+				{
+					vd1_rm_e = &c;
+					break;
+				}
+				if (!c.valid && !vd1_free) vd1_free = &c;
+			}
 
-			if (vd1_rm_e->valid && vd1_rm_e->flags == flags && std::memcmp(vd1_rm_e->regs, r9, sizeof(r9)) == 0)
+			if (vd1_rm_e)
 			{
 				if (vd1_rm_e->ctag != m_texture_cache.vd1_cache_tag()) vd1_texu::g[vd1_texu::rm_old_cache]++;
 				else if (vd1_rm_e->stag != m_rtts.cache_tag) vd1_texu::g[vd1_texu::rm_old_surf]++;
@@ -730,6 +749,7 @@ void VKGSRender::load_texture_env()
 			else
 			{
 				vd1_texu::g[vd1_texu::rm_miss]++;
+				vd1_rm_e = vd1_free ? vd1_free : &m_vd1_rmemo[vd1_set * 4 + (m_vd1_rmemo_way[vd1_set]++ & 3)];
 			}
 
 			if (vd1_rm_would && vd1_rm_mode == 2)
@@ -838,6 +858,10 @@ void VKGSRender::load_texture_env()
 					if (e->smp) static_cast<vk::cached_sampler_object_t*>(e->smp)->release();
 					static_cast<vk::cached_sampler_object_t*>(smp)->add_ref();
 					e->smp = smp;
+				}
+				if (e->valid && (e->flags != flags || std::memcmp(e->regs, regs, sizeof(e->regs)) != 0))
+				{
+					vd1_texu::g[vd1_texu::rm_evicted]++; // X527.14l: a collision: another key's entry replaced
 				}
 				std::memcpy(e->regs, regs, sizeof(e->regs));
 				e->flags = flags;
