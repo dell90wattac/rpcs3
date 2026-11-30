@@ -281,7 +281,16 @@ protected:
 		return static_cast<u32>((h ^ (h >> 29) ^ (h >> 47)) & 255);
 	}
 
+	// vanillad1: X527.14m FPCMEMO (live SP39, search_fragment_program): map elements found before, by a content index
+	struct vd1_fcmemo_t
+	{
+		const RSXFragmentProgram* key = nullptr;
+		fragment_program_type* prog = nullptr;
+	};
+	std::array<vd1_fcmemo_t, 256> m_vd1_fcmemo{};
+
 public:
+	u32 m_vd1_fc_stats[4]{};    // vanillad1: X527.14m FPCMEMO: lookups, hits, misses, check-mode mismatches
 	u32 m_vd1_pmemo_stats[3]{}; // hits, misses, check-mode mismatches (read and cleared by the backend's 10-s line)
 	u32 m_vd1_pw_stats[5]{};    // vanillad1: X527.14d PWIDE: calls, hits, misses, check-mode mismatches, same key as the previous call
 
@@ -336,6 +345,39 @@ protected:
 			return std::forward_as_tuple(*cache_hint->get_fragment_program<fragment_program_type>(), true);
 		}
 
+		// vanillad1: X527.14m FPCMEMO (live SP39): the fragment program found by content without the map's hash. FPMRU keys by
+		// guest address and hits ~0.3 % (632 of 245,000 per 10 s): Destiny writes each draw's program to a new address, so the
+		// stock search hashes the whole ucode and walks the map every time (search_fragment_program 2.2-2.5 % of the RSX thread
+		// at the cosmodrome headings). 256 entries, chosen by the length, ctrl and the first 16 ucode bytes, each a map element
+		// found before (its key, whose data is the map's own clone, and its program); a hit needs the map's own equality,
+		// fragment_program_compare, so it is the element find() returns. Elements are never moved or erased until clear(),
+		// which empties the memo too. RSX thread lookups only (a cache hint). 1 = hits returned; 2 = check mode (looked up,
+		// stock find used, a different element counted).
+		const u32 vd1_fc = cache_hint ? vd1::live(vd1::lf::SP39) : 0;
+		vd1_fcmemo_t* vd1_fc_e = nullptr;
+		fragment_program_type* vd1_fc_hit = nullptr;
+		if (vd1_fc && rsx_fp.ucode_length >= 16)
+		{
+			u32 w[4];
+			std::memcpy(w, rsx_fp.get_data(), sizeof(w));
+			u64 h = (u64{rsx_fp.ucode_length} * 0x9E3779B97F4A7C15ull) ^ (u64{rsx_fp.ctrl} * 0xC2B2AE3D27D4EB4Full);
+			for (u32 v : w) h = (h ^ v) * 0x100000001B3ull;
+			vd1_fc_e = &m_vd1_fcmemo[static_cast<u32>((h ^ (h >> 31)) & 255)];
+			m_vd1_fc_stats[0]++;
+
+			if (vd1_fc_e->key && program_hash_util::fragment_program_compare()(*vd1_fc_e->key, rsx_fp))
+			{
+				vd1_fc_hit = vd1_fc_e->prog;
+			}
+			m_vd1_fc_stats[vd1_fc_hit ? 1 : 2]++;
+
+			if (vd1_fc_hit && vd1_fc == 1)
+			{
+				rsx::program_cache_hint_t::cache_fragment_program(cache_hint, rsx_fp, vd1_fc_hit);
+				return std::forward_as_tuple(*vd1_fc_hit, true);
+			}
+		}
+
 		bool recompile = false;
 		typename binary_to_fragment_program::iterator it;
 		fragment_program_type* new_shader;
@@ -345,6 +387,12 @@ protected:
 			const auto& I = m_fragment_shader_cache.find(rsx_fp);
 			if (I != m_fragment_shader_cache.end())
 			{
+				if (vd1_fc_e) // vanillad1: X527.14m FPCMEMO: check, then remember the element
+				{
+					if (vd1_fc_hit && vd1_fc_hit != &(I->second)) m_vd1_fc_stats[3]++;
+					vd1_fc_e->key = &(I->first);
+					vd1_fc_e->prog = &(I->second);
+				}
 				rsx::program_cache_hint_t::cache_fragment_program(cache_hint, rsx_fp, &(I->second));
 				return std::forward_as_tuple(I->second, true);
 			}
@@ -652,6 +700,7 @@ public:
 		m_storage.clear();
 		for (auto& m : m_vd1_pmemo) m.pipe = nullptr; // vanillad1: X527 PMEMO
 		m_vd1_pwide.reset(); // vanillad1: X527.14d PWIDE
+		m_vd1_fcmemo.fill({}); // vanillad1: X527.14m FPCMEMO
 		m_vd1_pw_last_vp = m_vd1_pw_last_fp = umax;
 	}
 };
