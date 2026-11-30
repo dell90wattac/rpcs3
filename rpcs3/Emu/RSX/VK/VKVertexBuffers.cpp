@@ -353,6 +353,7 @@ namespace
 		u64 row = 0;         // the entry's key: a valid entry (=2: to compare) or the one being made; 0 = none
 		bool made = false;   // =1: the row was made for this draw and its slot is to be filled
 		u32 type_size = 0;
+		u32 any_now = 0;     // SP36: the dirty epoch read before this draw's validation
 	};
 	bool vd1_ix_begin(vd1_ix_state& s, const std::span<const std::byte>& src, rsx::index_array_type type, rsx::primitive_type prim,
 		bool restart, bool emulate_restart, u32 restart_index, u64& offset, u32& min_index, u32& max_index, u32& index_count);
@@ -839,6 +840,87 @@ namespace
 		return it == g_vd1_vx_emap.end() ? nullptr : &it->second;
 	}
 
+	// vanillad1: X527.15 SP36 (live): the front record of an entry the full path validated, in a 2,048-row direct-mapped table
+	// (~90 KiB, cache-resident). Build 79874637, Cosmodrome slow heading: the full path's map probe, entry and per-chunk epoch
+	// loads cost ~200 ns a draw (0.8 ms a frame at 3,746 draws) in cache misses. A record holds while no watch anywhere turned
+	// dirty (rsx::g_vd1_vx_any_epoch, moved with every chunk epoch) and no entry was erased or replaced (g_vd1_vx_map_gen): then
+	// every chunk of its entry is at the epoch it was validated at and its slot is still its own. A record's use is folded into
+	// its entry's age at the sweep, so a block drawn only through its record is never swept.
+	struct vd1_vx_front_t
+	{
+		u64 key = 0;
+		u32 kind = 0, aux = 0, n = 0;
+		u32 src[4]{}, size[4]{};
+		u32 slot = umax, total = 0;
+		u32 min_index = 0, max_index = 0, index_count = 0;
+		u32 any_epoch = 0, map_gen = 0, frame = 0;
+		u32 cfirst[4]{}, ccount[4]{};
+		u64 epoch_sum = 0; // when another watch turned dirty: the record still holds while its own chunks' epochs sum to this
+	};
+	std::array<vd1_vx_front_t, 2048> g_vd1_vx_front{};
+	u32 g_vd1_vx_map_gen = 1;
+	u64 g_vd1_vx_front_hits = 0, g_vd1_vx_front_noted = 0, g_vd1_vx_front_compared = 0, g_vd1_vx_front_different = 0;
+
+	vd1_vx_front_t& vd1_vx_front_row(u64 key)
+	{
+		return g_vd1_vx_front[(key ^ (key >> 23)) & 2047];
+	}
+
+	// The record of this exact key, valid now; nullptr otherwise
+	vd1_vx_front_t* vd1_vx_front_find(const vd1_vx_entry_t& w, u32 any_now)
+	{
+		auto& f = vd1_vx_front_row(w.key);
+		if (f.key != w.key || f.map_gen != g_vd1_vx_map_gen || f.kind != w.kind || f.aux != w.aux || f.n != w.n ||
+			std::memcmp(f.src, w.src, sizeof(w.src)) != 0 || std::memcmp(f.size, w.size, sizeof(w.size)) != 0)
+		{
+			return nullptr;
+		}
+
+		if (f.any_epoch != any_now)
+		{
+			// a watch turned dirty somewhere since: this record's own chunks decide (any_now was read before these loads)
+			const auto* ep = g_vd1_vx_epoch_store.get();
+			u64 sum = 0;
+			for (u32 b = 0; b < f.n; b++)
+			{
+				for (u32 i = 0; i < f.ccount[b]; i++)
+				{
+					sum += ep[f.cfirst[b] + i].load();
+				}
+			}
+			if (sum != f.epoch_sum)
+			{
+				return nullptr;
+			}
+			f.any_epoch = any_now;
+		}
+		return &f;
+	}
+
+	// After the full path validated (or made) the entry: any_now must have been read before that validation
+	void vd1_vx_front_note(const vd1_vx_entry_t& e, u32 any_now, u32 frame)
+	{
+		auto& f = vd1_vx_front_row(e.key);
+		f.key = e.key;
+		f.kind = e.kind;
+		f.aux = e.aux;
+		f.n = e.n;
+		std::memcpy(f.src, e.src, sizeof(f.src));
+		std::memcpy(f.size, e.size, sizeof(f.size));
+		f.slot = e.slot;
+		f.total = e.total;
+		f.min_index = e.min_index;
+		f.max_index = e.max_index;
+		f.index_count = e.index_count;
+		f.any_epoch = any_now;
+		f.map_gen = g_vd1_vx_map_gen;
+		f.frame = frame;
+		std::memcpy(f.cfirst, e.cfirst, sizeof(f.cfirst));
+		std::memcpy(f.ccount, e.ccount, sizeof(f.ccount));
+		f.epoch_sum = e.epoch_sum;
+		g_vd1_vx_front_noted++;
+	}
+
 	// The entry goes (its slot after the GPU); the reference is dead afterwards
 	void vd1_vx_erase(vd1_vx_entry_t& t)
 	{
@@ -847,6 +929,7 @@ namespace
 		if (t.slot != umax) vd1_vx_free_later(t.slot, t.total);
 		g_vd1_vx_emap.erase(key);
 		g_vd1_vx_entries_used = ::size32(g_vd1_vx_emap);
+		g_vd1_vx_map_gen++; // SP36: every front record is checked again by the full path
 	}
 
 	// Entries not drawn for more than max_age frames go: every 32 frames (age 32), or at once when the slots run out (age 2)
@@ -854,8 +937,15 @@ namespace
 	{
 		for (auto it = g_vd1_vx_emap.begin(); it != g_vd1_vx_emap.end();)
 		{
+			// SP36: a draw served by the entry's front record counts as a use of the entry
+			if (const auto& f = vd1_vx_front_row(it->first); f.key == it->first && frame - f.frame < frame - it->second.last_frame)
+			{
+				it->second.last_frame = f.frame;
+			}
+
 			if (frame - it->second.last_frame > max_age)
 			{
+				g_vd1_vx_map_gen++;
 				if (it->second.slot != umax) vd1_vx_free_later(it->second.slot, it->second.total);
 				it = g_vd1_vx_emap.erase(it);
 				g_vd1_vx_swept++;
@@ -956,9 +1046,10 @@ namespace
 		w.epoch_sum = vd1_vx_epoch_sum(w);
 
 		auto& t = g_vd1_vx_emap[w.key];
-		if (t.key && t.slot != umax)
+		if (t.key)
 		{
-			vd1_vx_free_later(t.slot, t.total); // a colliding entry (the same hash, another block) gives way
+			if (t.slot != umax) vd1_vx_free_later(t.slot, t.total); // a colliding entry (the same hash, another block) gives way
+			g_vd1_vx_map_gen++; // SP36: its front record goes with it
 		}
 		t = w;
 		g_vd1_vx_entries_used = ::size32(g_vd1_vx_emap);
@@ -993,6 +1084,21 @@ namespace
 		}
 
 		const u32 frame = g_vd1_frame;
+
+		// SP36: the front record first (=1 takes it; =2 notes its verdict and the full path decides)
+		const u32 front_mode = mode == 1 ? vd1::live(vd1::lf::SP36) : 0u;
+		const u32 any_now = rsx::g_vd1_vx_any_epoch.load(); // read before any validation below
+		vd1_vx_front_t* front = front_mode ? vd1_vx_front_find(want, any_now) : nullptr;
+		if (front && front_mode == 1)
+		{
+			front->frame = frame;
+			g_vd1_vx_front_hits++;
+			g_vd1_vxr.hits++;
+			g_vd1_vxr.hit_bytes += front->total;
+			return front->slot;
+		}
+		const u32 front_slot = front ? front->slot : umax;
+
 		if (auto* e = vd1_vx_find(want))
 		{
 			if (e->epoch_sum == vd1_vx_epoch_sum(*e))
@@ -1000,6 +1106,12 @@ namespace
 				e->last_frame = frame;
 				if (mode == 1)
 				{
+					if (front_mode == 2 && front)
+					{
+						g_vd1_vx_front_compared++;
+						if (front_slot != e->slot) g_vd1_vx_front_different++;
+					}
+					if (front_mode) vd1_vx_front_note(*e, any_now, frame);
 					g_vd1_vxr.hits++;
 					g_vd1_vxr.hit_bytes += e->total;
 					return e->slot;
@@ -1033,12 +1145,20 @@ namespace
 			vd1_vx_erase(*e);
 		}
 
+		if (front_mode == 2 && front)
+		{
+			// the record said "reuse" where the full path finds no valid entry
+			g_vd1_vx_front_compared++;
+			g_vd1_vx_front_different++;
+		}
+
 		if (!vd1_vx_seen_twice(want.key)) return umax; // a block gets a slot only at its second sighting
 		auto* e = vd1_vx_make(tc, want, frame, total, g_vd1_vxr.misses_unarmable, g_vd1_vxr.misses_slot);
 		if (!e) return umax;
 		g_vd1_vxr.misses_new++;
 
 		dp.write_vertex_data_to_memory(layout, vertex_base, vertex_count, g_vd1_vx_map + e->slot, nullptr);
+		if (front_mode) vd1_vx_front_note(*e, any_now, frame); // its chunks were armed after any_now was read: a later dirty moves it
 		return mode == 1 ? e->slot : umax;
 	}
 
@@ -1069,6 +1189,8 @@ namespace
 void vd1_vx_shutdown()
 {
 	g_vd1_vx_emap.clear();
+	g_vd1_vx_front.fill({}); // SP36
+	g_vd1_vx_map_gen++;
 	g_vd1_vx_entries_used = 0;
 	for (auto& c : g_vd1_vx_chunks) c = {};
 	g_vd1_vx_view.reset();
@@ -1122,6 +1244,24 @@ namespace
 		}
 		g_vd1_vxr.ix_eligible++;
 
+		// SP36: the front record first (=1 takes it; =2 notes its verdict and the full path decides)
+		const u32 front_mode = s.mode == 1 ? vd1::live(vd1::lf::SP36) : 0u;
+		s.any_now = rsx::g_vd1_vx_any_epoch.load();
+		vd1_vx_front_t* front = front_mode ? vd1_vx_front_find(want, s.any_now) : nullptr;
+		if (front && front_mode == 1)
+		{
+			front->frame = g_vd1_frame;
+			g_vd1_vx_front_hits++;
+			g_vd1_vxr.ix_hits++;
+			g_vd1_vxr.ix_hit_bytes += front->total;
+			offset = front->slot;
+			min_index = front->min_index;
+			max_index = front->max_index;
+			index_count = front->index_count;
+			g_vd1_ix_bind = true;
+			return true;
+		}
+
 		if (auto* e = vd1_vx_find(want))
 		{
 			if (e->epoch_sum == vd1_vx_epoch_sum(*e))
@@ -1129,6 +1269,16 @@ namespace
 				e->last_frame = g_vd1_frame;
 				if (s.mode == 1)
 				{
+					if (front_mode == 2 && front)
+					{
+						g_vd1_vx_front_compared++;
+						if (front->slot != e->slot || front->index_count != e->index_count || front->min_index != e->min_index ||
+							front->max_index != e->max_index)
+						{
+							g_vd1_vx_front_different++;
+						}
+					}
+					if (front_mode) vd1_vx_front_note(*e, s.any_now, g_vd1_frame);
 					g_vd1_vxr.ix_hits++;
 					g_vd1_vxr.ix_hit_bytes += e->total;
 					offset = e->slot;
@@ -1144,6 +1294,12 @@ namespace
 
 			g_vd1_vxr.ix_changed++;
 			vd1_vx_erase(*e);
+		}
+
+		if (front_mode == 2 && front)
+		{
+			g_vd1_vx_front_compared++;
+			g_vd1_vx_front_different++; // the record said "reuse" where the full path finds no valid entry
 		}
 
 		// remember the description for vd1_ix_make_slot (stored only at its second sighting)
@@ -1176,6 +1332,7 @@ namespace
 		e->max_index = max_index;
 		e->index_count = index_count;
 		if (s.mode == 1) g_vd1_ix_bind = true;
+		if (s.mode == 1 && vd1::live(vd1::lf::SP36)) vd1_vx_front_note(*e, s.any_now, g_vd1_frame); // SP36
 		return e->slot;
 	}
 
@@ -1303,12 +1460,14 @@ void vd1_purge_upload_caches()
 					"refused %llu, tracked %u; entries %u, slot MiB used %.1f of %u; watches dirtied by: write fault %u, read with write-back %u, "
 					"surface over it %u, unmap %u, other %u, direct %u; =2 compared %llu, different %llu; entries swept (not drawn for 32 frames) %llu, "
 					"chunks hot now %u, keys seen once (no slot until seen again) %llu; index lists (SP23=%u): eligible %llu, reuse hits %llu (%.1f MiB not converted), new %llu, changed %llu, "
-					"hot or unarmable %llu, =2 compared %llu, different %llu",
+					"hot or unarmable %llu, =2 compared %llu, different %llu; front records (SP36=%u): taken %llu, noted %llu, =2 compared %llu, different %llu",
 					vd1_vx_mode, s_frames, r.eligible, r.hits, r.hit_bytes / 1048576., r.misses_new, r.misses_changed, r.misses_unarmable, r.misses_slot,
 					r.uncacheable, r.armed, r.rearmed, r.hot, r.conflicts, tracked, g_vd1_vx_entries_used, g_vd1_vx_used / 1048576.,
 					g_vd1_vx_buf_size >> 20, by[1].load(), by[2].load(), by[3].load(), by[4].load(), by[5].load(), by[0].load(), r.compared, r.different,
 					g_vd1_vx_swept, hot_now, r.seen_once, vd1::live(vd1::lf::SP23), r.ix_eligible, r.ix_hits, r.ix_hit_bytes / 1048576., r.ix_new, r.ix_changed,
-					r.ix_unarmable, r.ix_compared, r.ix_different);
+					r.ix_unarmable, r.ix_compared, r.ix_different, vd1::live(vd1::lf::SP36), g_vd1_vx_front_hits, g_vd1_vx_front_noted, g_vd1_vx_front_compared,
+					g_vd1_vx_front_different);
+				g_vd1_vx_front_hits = g_vd1_vx_front_noted = g_vd1_vx_front_compared = g_vd1_vx_front_different = 0;
 			}
 			g_vd1_vx_swept = 0;
 			for (auto& c : rsx::g_vd1_vx_dirty_by) c = 0;

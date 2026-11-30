@@ -80,6 +80,7 @@ namespace rsx
 	// once, before any watch exists; the vertex reuse's lock-free validity)
 	inline atomic_t<u32>* g_vd1_vx_epochs = nullptr;
 	inline u32 g_vd1_vx_shift = 16;
+	inline atomic_t<u32> g_vd1_vx_any_epoch{0}; // vanillad1: X527.15 SP36: moved with every chunk epoch (any watch turned dirty)
 
 	static inline void memory_protect(const address_range32& range, utils::protection prot)
 	{
@@ -1314,6 +1315,7 @@ namespace rsx
 			{
 				g_vd1_vx_dirty_by[g_vd1_vx_cause < 6 ? g_vd1_vx_cause : 5]++;
 				if (g_vd1_vx_epochs) g_vd1_vx_epochs[get_section_base() >> g_vd1_vx_shift]++;
+				g_vd1_vx_any_epoch++; // X527.15 SP36
 			}
 
 			dirty = new_dirty;
