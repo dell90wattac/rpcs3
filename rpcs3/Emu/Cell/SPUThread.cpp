@@ -5469,8 +5469,77 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 	return busy_waiting_switch;
 }
 
+// vanillad1: X527.15 SP38 (live, counters only): what "SPU Verification" costs and how often it finds code changed. The recompiled
+// code checksums a function's LS words at every entry through the dispatcher (SPULLVMRecompiler.cpp, main_func: about one
+// iteration a 64 bytes, added to spu_thread::block_counter on a pass; block_failure++ when the words differ and the dispatcher
+// looks up other code). Per SPU thread, every 1,024 MFC commands, the two counters' growth and the GETs into LS are added to
+// these; one "vanillad1: spu code check 10s" line every 10 s while on.
+namespace vd1_spuchk
+{
+	atomic_t<u64> s_iter{0}, s_fail{0}, s_gets{0}, s_get_bytes{0}, s_lists{0}, s_getllar{0}, s_cmds{0};
+	atomic_t<u64> s_last_ms{0};
+
+	void tick(spu_thread& spu)
+	{
+		thread_local u64 t_counter = umax, t_failure = 0;
+		thread_local u64 t_gets = 0, t_get_bytes = 0, t_lists = 0, t_getllar = 0;
+		thread_local u32 t_calls = 0;
+
+		switch (spu.ch_mfc_cmd.cmd)
+		{
+		case MFC_GET_CMD:
+		case MFC_GETB_CMD:
+		case MFC_GETF_CMD: t_gets++; t_get_bytes += spu.ch_mfc_cmd.size; break;
+		case MFC_GETL_CMD:
+		case MFC_GETLB_CMD:
+		case MFC_GETLF_CMD: t_lists++; break;
+		case MFC_GETLLAR_CMD: t_getllar++; break;
+		default: break;
+		}
+
+		if (++t_calls & 1023)
+		{
+			return;
+		}
+
+		if (t_counter != umax)
+		{
+			s_iter += spu.block_counter - t_counter;
+			s_fail += spu.block_failure - t_failure;
+		}
+		t_counter = spu.block_counter;
+		t_failure = spu.block_failure;
+		s_gets += std::exchange(t_gets, 0);
+		s_get_bytes += std::exchange(t_get_bytes, 0);
+		s_lists += std::exchange(t_lists, 0);
+		s_getllar += std::exchange(t_getllar, 0);
+		s_cmds += 1024;
+
+		const u64 now = get_system_time() / 1000;
+		const u64 last = s_last_ms.load();
+		if (!last)
+		{
+			s_last_ms.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last >= 10'000 && s_last_ms.compare_and_swap_test(last, now))
+		{
+			const u64 iter = s_iter.exchange(0), fail = s_fail.exchange(0);
+			spu_log.notice("vanillad1: spu code check 10s: SP38=%u checksum iterations %llu (~%.1f MiB of LS words checked), code changed at entry %llu; "
+				"MFC commands %llu: GETs %llu (%.1f MiB into LS), list GETs %llu, GETLLAR %llu", vd1::live(vd1::lf::SP38), iter, iter * 64 / 1048576.,
+				fail, s_cmds.exchange(0), s_gets.exchange(0), s_get_bytes.exchange(0) / 1048576., s_lists.exchange(0), s_getllar.exchange(0));
+		}
+	}
+}
+
 bool spu_thread::process_mfc_cmd()
 {
+	if (vd1::live(vd1::lf::SP38)) [[unlikely]] // vanillad1: X527.15 SP38: counters
+	{
+		vd1_spuchk::tick(*this);
+	}
+
 	// Stall infinitely if MFC queue is full
 	while (mfc_size >= 16) [[unlikely]]
 	{
