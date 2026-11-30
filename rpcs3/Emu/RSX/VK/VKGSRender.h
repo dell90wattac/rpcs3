@@ -36,6 +36,9 @@ namespace vk
 }
 
 void vd1_purge_upload_caches(); // vanillad1: index and multi-block vertex caches (X302): VKVertexBuffers.cpp
+void vd1_vx_shutdown();         // vanillad1: X527.15 SP24: VKVertexBuffers.cpp
+// vanillad1: X527.21 OFFSCREEN (SP48): VKVertexBuffers.cpp; true = this draw is proven wholly outside its view
+bool vd1_off_draw(u32 mode, u32 gate, bool depth_only, vk::texture_cache& tc, const vk::render_device& dev, u64 max_view);
 
 class VKGSRender : public GSRender, public ::rsx::reports::ZCULL_control
 {
@@ -56,6 +59,15 @@ private:
 	const VKFragmentProgram *m_fragment_prog = nullptr;
 	const VKVertexProgram *m_vertex_prog = nullptr;
 	vk::glsl::program *m_program = nullptr;
+	// vanillad1: X527.14n PGSAME (live SP45, load_program): the previous lookup's topology, restart flag and render pass;
+	// whether the properties were decoded again since; whether that lookup left them as they were (a pipeline found)
+	bool m_vd1_pg_decoded = true, m_vd1_pg_valid = false;
+	VkPrimitiveTopology m_vd1_pg_topology{};
+	VkBool32 m_vd1_pg_restart{};
+	u64 m_vd1_pg_rp = 0;
+	// vanillad1: X527.14p PHASE (live SP47, VKDraw.cpp end()): set while end() times a draw; the inner steps add their ticks here
+	bool m_vd1_ph_on = false;
+	u64 m_vd1_ph_inner[6]{}; // texture resolves (upload_texture), get_current_*_program, the pipeline lookup, its compile / link, vertex upload, program bind
 	vk::glsl::program *m_prev_program = nullptr;
 	vk::pipeline_props m_pipeline_properties;
 
@@ -78,10 +90,34 @@ private:
 	atomic_t<bool> m_samplers_dirty = { true };
 	std::unique_ptr<vk::sampler> m_stencil_mirror_sampler;
 	std::array<vk::sampler*, rsx::limits::fragment_textures_count> fs_sampler_handles{};
+	// vanillad1: X527.14g SMEMO (live SP32, VKDraw.cpp load_texture_env): per fragment unit, its last 4 samplers, each with a reference of its own
+	std::array<std::array<vk::sampler*, 4>, rsx::limits::fragment_textures_count> m_vd1_smemo{};
+	std::array<u32, rsx::limits::fragment_textures_count> m_vd1_smemo_next{};
+	u32 m_vd1_smemo_stats[3]{}; // hits, misses, check-mode mismatches
+	// vanillad1: X527.14i RMEMO (live SP31=2, 3 = check; VKDraw.cpp load_texture_env): a fragment unit's whole resolve by its
+	// 9 registers: the finished descriptor and its sampler (a reference of the memo's own), valid while the texture cache's
+	// update tag and the surface store's cache tag are those it was stored with; emptied whenever the samplers are dirty
+	struct vd1_rmemo_t
+	{
+		bool valid = false;
+		u32 regs[9]{};
+		u32 flags = 0;
+		u64 ctag = 0, stag = 0, btag = 0; // btag: X527.14j, the section's 1 MiB block epoch (X527.15's vd1_epoch)
+		std::vector<u8> bytes; // X527.14m (SP31 = 4 / 5): a texture under 8,192 texels: the 4 KiB from its address at the store
+		vk::texture_cache::sampled_image_descriptor desc{};
+		vk::sampler* smp = nullptr;
+		u8 lod_shift = 0;
+	};
+	std::array<vd1_rmemo_t, 512> m_vd1_rmemo{}; // X527.14l: 128 sets x 4 ways
+	std::array<u8, 128> m_vd1_rmemo_way{}; // X527.14l: each set's next way to replace
+	bool m_vd1_rmemo_any = false; // an entry was stored since the last emptying
 	std::array<vk::sampler*, rsx::limits::vertex_textures_count> vs_sampler_handles{};
 
 	std::unique_ptr<vk::buffer_view> m_persistent_attribute_storage;
 	std::unique_ptr<vk::buffer_view> m_volatile_attribute_storage;
+	vk::buffer_view* m_vd1_vx_bind = nullptr; // vanillad1: X527.15 SP24: this draw's persistent blocks from the slot buffer (VKVertexBuffers.cpp)
+	u64 m_vd1_dm_bound[2]{}; // vanillad1: X527.17j DMERGE review 1: the persistent / volatile views bound for this SP40 clause
+	VkBuffer m_vd1_ix_buffer = VK_NULL_HANDLE; // vanillad1: X527.15 SP23=3: this draw's index list from the slot buffer
 
 	VkDependencyInfoKHR m_async_compute_dependency_info {};
 	VkMemoryBarrier2KHR m_async_compute_memory_barrier {};
@@ -271,6 +307,21 @@ private:
 
 	bool load_program();
 	void load_program_env();
+
+	// vanillad1: X527.17i BINDSKIP (live SP43): load_program_env's buffer binds, one memo per call site (VKGSRender.cpp)
+	struct vd1_bind_memo_t
+	{
+		const void* program = nullptr;
+		u32 set = 0;
+		u32 binding = umax;
+		VkBuffer buffer = VK_NULL_HANDLE;
+		u64 offset = 0;
+		u64 range = 0;
+		u64 resource = 0;
+		u64 stamp = 0;
+	};
+	std::array<vd1_bind_memo_t, 12> m_vd1_bind_memo{};
+	void vd1_bind_buffer(u32 site, const VkDescriptorBufferInfoEx& info, u32 set, u32 binding);
 	void update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_info);
 	void upload_transform_constants(const rsx::io_buffer& buffer);
 

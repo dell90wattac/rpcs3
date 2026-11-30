@@ -1,8 +1,13 @@
 #include "stdafx.h"
 #include "Emu/vd1_live.h"
+#include "Emu/Cell/timers.hpp" // vanillad1: X527.14c SP3
+#include "Emu/Memory/vm.h"     // vanillad1: X527.14m RMEMO
+#include <algorithm>
+#include <unordered_map>
 #include "../Common/BufferUtils.h"
 #include "../Program/GLSLCommon.h"
 #include "../rsx_methods.h"
+#include "../vd1_offscreen.h" // vanillad1: X527.21 OFFSCREEN (SP48)
 
 #include "VKAsyncScheduler.h"
 #include "VKGSRender.h"
@@ -10,9 +15,231 @@
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
 #include <vulkan/vulkan_core.h>
+#include "util/tsc.hpp"     // vanillad1: X527.17f PSTAGE
+#include "util/sysinfo.hpp"
 
 namespace
 {
+	// vanillad1: X527.17f PSTAGE (live SP20=1), counting only: per draw, the dirty bits that ran the program stage, its
+	// cycles (analyse_current_rsx_pipeline + load_program), and whether the result changed. A 10-s line.
+	struct vd1_pstage_stats
+	{
+		u64 draws = 0, ran = 0, same = 0;
+		u64 fp_ucode = 0, vp_ucode = 0, fp_state = 0, vp_state = 0, config = 0, instancing = 0;
+		u64 cycles = 0, cycles_same = 0, cycles_idle = 0;
+		u64 last_us = 0;
+	};
+	vd1_pstage_stats s_vd1_ps;
+
+	// vanillad1: X527.17g DRAWCLASS (live SP34=1), counting only: the cost of a draw a merge could absorb. A draw is "clean"
+	// when it enters VKGSRender::end with no program, pipeline-config or texture dirty bit and no fragment texture marked
+	// dirty: the same program, pipeline and textures as the draw before it, only constants, ranges, index address or
+	// vertex offsets changed (draw_merge.md: ~70 % of a plaza frame by the capture). Per class: draws and end()'s cycles; a
+	// clean draw right after another draw is "absorbable" (it would join the previous draw's merged run). A 10-s line.
+	// X527.17h fix: build 83e2d805 read "clean 0" on every draw. The texture test looked at all 16 units' m_textures_dirty,
+	// but load_texture_env clears only the units the fragment program references: a unit written once and never sampled
+	// stays dirty for good. Now only the referenced units count, and each reason a draw is not clean is counted on its own
+	// (the line names them), so a bit that is set on every draw shows.
+	enum vd1_dc_reason : u32
+	{
+		dc_fp_ucode, dc_vp_ucode, dc_fp_state, dc_vp_state, dc_instancing, dc_config, dc_ftex_state, dc_vtex_state, dc_samplers,
+		dc_texture, dc_reasons
+	};
+
+	struct vd1_drawclass_stats
+	{
+		u64 draws = 0, clean = 0, absorbable = 0, cycles = 0, cycles_clean = 0, cycles_absorbable = 0;
+		u64 why[dc_reasons] = {};
+		u64 last_us = 0;
+		bool prev_drawn = false;
+	};
+	vd1_drawclass_stats s_vd1_dc;
+
+	void vd1_drawclass_note(bool clean, u64 cycles)
+	{
+		auto& s = s_vd1_dc;
+		s.draws++;
+		s.cycles += cycles;
+		if (clean)
+		{
+			s.clean++;
+			s.cycles_clean += cycles;
+			if (s.prev_drawn)
+			{
+				s.absorbable++;
+				s.cycles_absorbable += cycles;
+			}
+		}
+		s.prev_drawn = true;
+		if (s.draws & 1023)
+		{
+			return;
+		}
+		const u64 now = get_system_time();
+		if (!s.last_us)
+		{
+			s.last_us = now;
+			return;
+		}
+		if (now - s.last_us < 10'000'000)
+		{
+			return;
+		}
+		const double ms_per_cycle = 1000.0 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+		const double us_clean = s.clean ? static_cast<double>(s.cycles_clean) * ms_per_cycle * 1000.0 / static_cast<double>(s.clean) : 0.0;
+		const double us_other = (s.draws > s.clean) ? static_cast<double>(s.cycles - s.cycles_clean) * ms_per_cycle * 1000.0 /
+			static_cast<double>(s.draws - s.clean) : 0.0;
+		rsx_log.notice("vanillad1: DRAWCLASS 10s: draws %llu, clean %llu (absorbable %llu); end() %.1f ms in all, clean draws %.1f ms "
+			"(%.2f us each), absorbable %.1f ms, the others %.2f us each; not clean by (a draw can have several): fp ucode %llu, "
+			"vp ucode %llu, fp state %llu, vp state %llu, instancing %llu, pipeline config %llu, fragment texture state %llu, "
+			"vertex texture state %llu, samplers %llu, a referenced texture %llu",
+			s.draws, s.clean, s.absorbable, static_cast<double>(s.cycles) * ms_per_cycle, static_cast<double>(s.cycles_clean) * ms_per_cycle,
+			us_clean, static_cast<double>(s.cycles_absorbable) * ms_per_cycle, us_other,
+			s.why[dc_fp_ucode], s.why[dc_vp_ucode], s.why[dc_fp_state], s.why[dc_vp_state], s.why[dc_instancing], s.why[dc_config],
+			s.why[dc_ftex_state], s.why[dc_vtex_state], s.why[dc_samplers], s.why[dc_texture]);
+		const bool prev = s.prev_drawn;
+		s = {};
+		s.last_us = now;
+		s.prev_drawn = prev;
+	}
+
+	struct vd1_drawclass_guard
+	{
+		bool on = false;
+		bool clean = false;
+		u64 t0 = 0;
+
+		~vd1_drawclass_guard()
+		{
+			if (on)
+			{
+				vd1_drawclass_note(clean, utils::get_tsc() - t0);
+			}
+		}
+	};
+
+	// vanillad1: X527.14p PHASE (live SP47=1), counting only: where end() spends a draw, for clean draws (DRAWCLASS's
+	// definition) and the others, and the others again by four of their reasons (a draw with several counts in each). Per
+	// row: draws and tsc ticks per phase; the inner steps come from VKGSRender::m_vd1_ph_inner and the program cache's
+	// search ticks. A draw end() leaves early (no program, an offscreen skip) is counted apart. One 10-s line in us per draw.
+	namespace vd1_phase
+	{
+		enum : u32 { analyse, textures, program, env, barriers, bind, geometry, rest, top_count };
+		enum : u32 { in_resolve, in_get, in_lookup, in_compile, in_vertex, in_bind, in_search, inner_count };
+		enum : u32 { row_clean, row_other, row_fp_ucode, row_fp_state, row_texture, row_config, row_count };
+
+		struct row_t
+		{
+			u64 draws = 0;
+			u64 top[top_count] = {};
+			u64 inner[inner_count] = {};
+		};
+
+		struct stats_t
+		{
+			row_t rows[row_count];
+			u64 early = 0;
+			u64 last_us = 0;
+			u64 draws = 0;
+		};
+		stats_t s_stats;
+
+		std::string row_text(const char* name, const row_t& r, double us_per_tick)
+		{
+			if (!r.draws)
+			{
+				return fmt::format(" | %s 0", name);
+			}
+			const double k = us_per_tick / static_cast<double>(r.draws);
+			u64 total = 0;
+			for (u64 v : r.top) total += v;
+			return fmt::format(" | %s %llu draws: analyse %.2f, textures %.2f (resolve %.2f), program %.2f (get %.2f, searches %.2f, lookup %.2f, "
+				"compile %.2f), env %.2f, barriers %.2f, bind %.2f, geometry %.2f (vertex upload %.2f, program bind %.2f), rest %.2f, total %.2f",
+				name, r.draws, r.top[analyse] * k, r.top[textures] * k, r.inner[in_resolve] * k, r.top[program] * k, r.inner[in_get] * k,
+				r.inner[in_search] * k, r.inner[in_lookup] * k, r.inner[in_compile] * k, r.top[env] * k, r.top[barriers] * k, r.top[bind] * k,
+				r.top[geometry] * k, r.inner[in_vertex] * k, r.inner[in_bind] * k, r.top[rest] * k, total * k);
+		}
+
+		void tick()
+		{
+			auto& s = s_stats;
+			if (++s.draws & 1023)
+			{
+				return;
+			}
+			const u64 now = get_system_time();
+			if (!s.last_us)
+			{
+				s.last_us = now;
+				return;
+			}
+			if (now - s.last_us < 10'000'000)
+			{
+				return;
+			}
+			const double us_per_tick = 1'000'000.0 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+			std::string text = fmt::format("vanillad1: PHASE 10s: SP47=%u us per draw; draws left early %llu", vd1::live(vd1::lf::SP47), s.early);
+			static constexpr const char* names[row_count] = { "clean", "not clean", "fp ucode", "fp state", "a referenced texture", "pipeline config" };
+			for (u32 r = 0; r < row_count; r++)
+			{
+				text += row_text(names[r], s.rows[r], us_per_tick);
+			}
+			rsx_log.notice("%s", text);
+			s = {};
+			s.last_us = now;
+		}
+	}
+
+	void vd1_pstage_note(u32 bits, u64 cycles, bool same)
+	{
+		auto& s = s_vd1_ps;
+		s.draws++;
+		s.cycles += cycles;
+		constexpr u32 stage_bits = rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty;
+		if (bits & stage_bits)
+		{
+			s.ran++;
+			s.fp_ucode += !!(bits & rsx::pipeline_state::fragment_program_ucode_dirty);
+			s.vp_ucode += !!(bits & rsx::pipeline_state::vertex_program_ucode_dirty);
+			s.fp_state += !!(bits & rsx::pipeline_state::fragment_program_state_dirty);
+			s.vp_state += !!(bits & rsx::pipeline_state::vertex_program_state_dirty);
+			s.config += !!(bits & rsx::pipeline_state::pipeline_config_dirty);
+			s.instancing += !!(bits & rsx::pipeline_state::xform_instancing_state_dirty);
+			if (same)
+			{
+				s.same++;
+				s.cycles_same += cycles;
+			}
+		}
+		else
+		{
+			s.cycles_idle += cycles;
+		}
+		if (s.draws & 1023)
+		{
+			return;
+		}
+		const u64 now = get_system_time();
+		if (!s.last_us)
+		{
+			s.last_us = now;
+			return;
+		}
+		if (now - s.last_us < 10'000'000)
+		{
+			return;
+		}
+		const double ms_per_cycle = 1000.0 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+		rsx_log.notice("vanillad1: PSTAGE 10s: draws %llu, the stage ran %llu (fragment ucode %llu, vertex ucode %llu, fragment state %llu, "
+			"vertex state %llu, pipeline config %llu, instancing %llu), of them with the same pipeline and programs after %llu; stage time "
+			"%.1f ms, of it in runs that changed nothing %.1f ms, in draws with no stage bit %.1f ms",
+			s.draws, s.ran, s.fp_ucode, s.vp_ucode, s.fp_state, s.vp_state, s.config, s.instancing, s.same,
+			static_cast<double>(s.cycles) * ms_per_cycle, static_cast<double>(s.cycles_same) * ms_per_cycle,
+			static_cast<double>(s.cycles_idle) * ms_per_cycle);
+		s = {};
+		s.last_us = now;
+	}
+
 	// vanillad1: X467.3 VANILLAD1_AF_WORLD: the config's Anisotropic Filter Override only where the world needs it (the stock
 	// override on every sampler turns Destiny's HUD text into blocks). 0 / unset = stock; 1 = only samplers that filter
 	// linearly over a mip chain; 2 = 1, and only in draws with the depth test on (3D geometry, not the HUD's 2D draws).
@@ -375,8 +602,61 @@ static std::array<vd1_texture_memo_slot, rsx::limits::fragment_textures_count>& 
 	return *s_memo;
 }
 
+// vanillad1: X527.14e TEXU (live SP31, counts only): the fragment units' work in load_texture_env. RSX thread only.
+namespace vd1_texu
+{
+	enum : u32
+	{
+		draws, units, skipped, by_samplers, by_regs, by_expired, uploads, memo_hits, same_image, same_sampler, same_both,
+		sampler_kept, sampler_matched, sampler_looked_up,
+		rm_hits, rm_old_cache, rm_old_surf, rm_miss, rm_stored, rm_inelig, rm_compared, rm_different, // X527.14i RMEMO
+		rm_old_block, rd_img, rd_ref, rd_ctx, rd_cls, rd_cyc, rd_xf, rd_smp, rd_sh, // X527.14j
+		rm_empties, rm_dropped, rm_evicted, // X527.14l
+		rm_old_bytes, // X527.14m
+		count
+	};
+
+	static u64 g[count]{};
+	static u64 s_last_us = 0;
+
+	static void tick()
+	{
+		const u64 now = get_system_time();
+		if (now - s_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		s_last_us = now;
+		rsx_log.notice("vanillad1: TEXU 10s: SP31=%u draws %llu, referenced units %llu: unchanged (stock skip) %llu; resolved again %llu "
+			"(samplers dirty %llu, registers written %llu, descriptor expired %llu): texture cache lookups %llu, bind memo hits %llu; "
+			"ended on the same image %llu, the same sampler %llu, both %llu; sampler: kept as is %llu, matched %llu, looked up %llu",
+			vd1::live(vd1::lf::SP31), g[draws], g[units], g[skipped], g[by_samplers] + g[by_regs] + g[by_expired], g[by_samplers], g[by_regs],
+			g[by_expired], g[uploads], g[memo_hits], g[same_image], g[same_sampler], g[same_both], g[sampler_kept], g[sampler_matched],
+			g[sampler_looked_up]);
+		if (vd1::live(vd1::lf::SP31) >= 2) // vanillad1: X527.14i RMEMO
+		{
+			rsx_log.notice("vanillad1: RMEMO 10s: SP31=%u resolves looked up %llu: hits %llu, misses: cache tag moved %llu, surface tag moved %llu, "
+				"block epoch moved %llu, not held %llu; stored %llu, not storable %llu; check: compared %llu, different %llu "
+				"(image view %llu, address %llu, context %llu, format class %llu, cyclic %llu, texcoord transform %llu, sampler %llu, LOD shift %llu); "
+				"table emptied %llu times (%llu entries dropped), stores that evicted another key %llu; under-8192-texel texture bytes changed %llu",
+				vd1::live(vd1::lf::SP31), g[rm_hits] + g[rm_old_cache] + g[rm_old_surf] + g[rm_old_block] + g[rm_old_bytes] + g[rm_miss] + g[rm_compared], g[rm_hits],
+				g[rm_old_cache], g[rm_old_surf], g[rm_old_block], g[rm_miss], g[rm_stored], g[rm_inelig], g[rm_compared], g[rm_different],
+				g[rd_img], g[rd_ref], g[rd_ctx], g[rd_cls], g[rd_cyc], g[rd_xf], g[rd_smp], g[rd_sh],
+				g[rm_empties], g[rm_dropped], g[rm_evicted], g[rm_old_bytes]);
+		}
+		for (auto& v : g) v = 0;
+	}
+}
+
 void VKGSRender::load_texture_env()
 {
+	if (vd1::live(vd1::lf::SP31)) // vanillad1: X527.14e TEXU
+	{
+		vd1_texu::g[vd1_texu::draws]++;
+		vd1_texu::tick();
+	}
+
 	// vanillad1: texture bind memo (X302)
 	const bool vd1_memo_on = vd1::live(vd1::lf::E6) != 0;
 	auto& vd1_memo = vd1_texture_memo();
@@ -386,6 +666,25 @@ void VKGSRender::load_texture_env()
 		{
 			slot.used = 0;
 			slot.next = 0;
+		}
+	}
+
+	// vanillad1: X527.14i RMEMO (SP31 >= 2): emptied when the samplers are dirty (faults, blits, every frame) or when off; the
+	// entries' sampler references are given back
+	const u32 vd1_rm_mode = vd1::live(vd1::lf::SP31);
+	if (m_vd1_rmemo_any && (vd1_rm_mode < 2 || m_samplers_dirty))
+	{
+		m_vd1_rmemo_any = false;
+		vd1_texu::g[vd1_texu::rm_empties]++; // X527.14l
+		for (auto& e : m_vd1_rmemo)
+		{
+			if (e.valid) vd1_texu::g[vd1_texu::rm_dropped]++;
+			if (e.smp)
+			{
+				static_cast<vk::cached_sampler_object_t*>(e.smp)->release();
+				e.smp = nullptr;
+			}
+			e.valid = false;
 		}
 	}
 
@@ -437,11 +736,46 @@ void VKGSRender::load_texture_env()
 		const auto& tex = rsx::method_registers.fragment_textures[i];
 		const auto previous_format_class = fs_sampler_state[i]->format_class;
 
+		// vanillad1: X527.14e TEXU (live SP31, counts only): why each referenced unit is resolved again, and whether the
+		// resolve ended where it started (the same image view, address, context and sampler object: work that changed nothing)
+		const bool vd1_tu = vd1::live(vd1::lf::SP31) != 0;
+		const bool vd1_tu_samplers = vd1_tu && m_samplers_dirty;
+		const bool vd1_tu_regs = vd1_tu && m_textures_dirty[i];
+		if (vd1_tu) vd1_texu::g[vd1_texu::units]++;
+
 		if (!m_samplers_dirty &&
 			!m_textures_dirty[i] &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
+			if (vd1_tu) vd1_texu::g[vd1_texu::skipped]++;
 			continue;
+		}
+
+		struct vd1_tu_scope_t
+		{
+			bool on;
+			const vk::texture_cache::sampled_image_descriptor* desc;
+			vk::sampler* const* handle;
+			vk::image_view* img;
+			u32 ref;
+			u32 ctx;
+			const vk::sampler* smp;
+
+			~vd1_tu_scope_t()
+			{
+				if (!on) return;
+				const bool same_img = desc->image_handle == img && desc->ref_address == ref && static_cast<u32>(desc->upload_context) == ctx;
+				const bool same_smp = *handle == smp;
+				if (same_img) vd1_texu::g[vd1_texu::same_image]++;
+				if (same_smp) vd1_texu::g[vd1_texu::same_sampler]++;
+				if (same_img && same_smp) vd1_texu::g[vd1_texu::same_both]++;
+			}
+		} vd1_tu_scope{ vd1_tu, sampler_state, &fs_sampler_handles[i], sampler_state->image_handle, sampler_state->ref_address,
+			static_cast<u32>(sampler_state->upload_context), fs_sampler_handles[i] };
+
+		if (vd1_tu)
+		{
+			vd1_texu::g[vd1_tu_samplers ? vd1_texu::by_samplers : vd1_tu_regs ? vd1_texu::by_regs : vd1_texu::by_expired]++;
 		}
 
 		const bool is_sampler_dirty = m_textures_dirty[i];
@@ -453,6 +787,241 @@ void VKGSRender::load_texture_env()
 			vk::vd1_shadow::clear(i); // vanillad1: X515.2
 			continue;
 		}
+
+		// vanillad1: X527.14i RMEMO (live SP31 = 2, 3 = check mode): the unit's whole resolve remembered by its 9 registers (the
+		// address, format, size, wrap, filters, LOD, border and pitch words) and the AF override's inputs: the finished descriptor
+		// (after the sRGB / SNORM view swap and format_ex) and its sampler. TEXU at the plaza (100 %): 675,401 of 681,772 resolves
+		// per 10 s are units whose registers changed, ~70 distinct textures a frame over ~2,900 unit references. A hit holds while
+		// the texture cache's update tag (any classification, flush, lock or new section moves it) and the surface store's cache
+		// tag (any render target set-up) are those it was stored with, and the memo is emptied whenever the samplers are dirty,
+		// as the X302 bind memo is. Only shader_read, non-cyclic results of at least 8,192 texels (no hash-guarded section: stock
+		// guards a section under 4 KiB by hash, which raises no fault), not a TINYTEX hot one, and whose memory no bound render
+		// target overlaps. A hit skips upload_texture, the view swap, the sampler build and get_sampler; the per-unit side
+		// effects (X515.2's shadow note, the LOD shift record, the format-class dirty bit) still run.
+		VKGSRender::vd1_rmemo_t* vd1_rm_e = nullptr;
+		bool vd1_rm_would = false;
+		u32 r9[9]{};
+		u32 vd1_rm_flags = 0;
+
+		// X527.14o (SP31 = 4 / 5): a texture under 8,192 texels whose section is under 4 KiB (stock guards it by a hash of its
+		// bytes) has its bytes copied here, BEFORE stock's lookup and upload, so the copy is never newer than the uploaded
+		// image; the store below refuses it when the bytes moved meanwhile. Its address and length are stock's own:
+		// rsx::get_address(offset, location) and get_texture_size, as upload_texture's shader_read range.
+		std::array<u8, 4096> vd1_rm_pre;
+		u32 vd1_rm_pre_addr = 0, vd1_rm_pre_len = 0;
+		bool vd1_rm_pre_ok = false; // under 8,192 texels and storable by its bytes (or by its tags, at 4 KiB or more)
+		if (vd1_rm_mode >= 2)
+		{
+			std::memcpy(r9, &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
+			r9[8] = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
+			// X527.14j: + the fragment program's bx2 read of this unit: stock's sRGB / SNORM view swap (and format_ex) is skipped
+			// when the program expands the unit's reads itself, so the same registers end on another view in another program
+			const u32 flags = (vd1_af_on ? 1u : 0u) | (vd1_af_mode << 1) | (vd1_depth_on ? 0x100u : 0u) |
+				(((current_fp_metadata.bx2_texture_reads_mask >> i) & 1u) << 9);
+			vd1_rm_flags = flags;
+			u64 h = 0xcbf29ce484222325ull;
+			for (u32 w : r9) h = (h ^ w) * 0x100000001b3ull;
+			// X527.14l: 128 sets of 4 ways (512 entries; was 256 direct-mapped). The way: the one holding this key, else a free
+			// one, else the set's next in turn (that store then evicts another key: counted)
+			const u32 vd1_set = static_cast<u32>((h ^ (h >> 32)) & 127);
+			VKGSRender::vd1_rmemo_t* vd1_free = nullptr;
+			vd1_rm_e = nullptr;
+			for (u32 w = 0; w < 4; w++)
+			{
+				auto& c = m_vd1_rmemo[vd1_set * 4 + w];
+				if (c.valid && c.flags == flags && std::memcmp(c.regs, r9, sizeof(r9)) == 0)
+				{
+					vd1_rm_e = &c;
+					break;
+				}
+				if (!c.valid && !vd1_free) vd1_free = &c;
+			}
+
+			if (vd1_rm_e)
+			{
+				if (vd1_rm_e->ctag != m_texture_cache.vd1_cache_tag()) vd1_texu::g[vd1_texu::rm_old_cache]++;
+				else if (vd1_rm_e->stag != m_rtts.cache_tag) vd1_texu::g[vd1_texu::rm_old_surf]++;
+				else if (vd1_rm_e->btag != m_texture_cache.vd1_block_epoch(vd1_rm_e->desc.ref_address)) vd1_texu::g[vd1_texu::rm_old_block]++;
+				// X527.14m (SP31 = 4 / 5): a texture under 8,192 texels may sit in a hash-guarded section (stock: under 4 KiB, no
+				// fault on a write, its bytes compared at each lookup): its entry holds the 4 KiB from its address, compared here
+				// X527.14o: only the texture's own bytes (its section's length, under 4 KiB), and only while they are still mapped
+				// (an unmapping elsewhere moves neither tag): never a read past the range proven readable
+				else if (!vd1_rm_e->bytes.empty() &&
+					(!vm::check_addr(vd1_rm_e->desc.ref_address, vm::page_readable, ::size32(vd1_rm_e->bytes)) ||
+					std::memcmp(vd1_rm_e->bytes.data(), vm::get_super_ptr<u8>(vd1_rm_e->desc.ref_address), vd1_rm_e->bytes.size()) != 0))
+					vd1_texu::g[vd1_texu::rm_old_bytes]++;
+				else vd1_rm_would = true;
+			}
+			else
+			{
+				vd1_texu::g[vd1_texu::rm_miss]++;
+				vd1_rm_e = vd1_free ? vd1_free : &m_vd1_rmemo[vd1_set * 4 + (m_vd1_rmemo_way[vd1_set]++ & 3)];
+			}
+
+			if (vd1_rm_would && (vd1_rm_mode == 2 || vd1_rm_mode == 4))
+			{
+				vd1_texu::g[vd1_texu::rm_hits]++;
+				*sampler_state = vd1_rm_e->desc;
+				if (vk::vd1_shadow::on() && vk::vd1_shadow::note(i, *sampler_state, tex))
+				{
+					m_graphics_state |= rsx::pipeline_state::fragment_program_state_dirty | rsx::pipeline_state::fragment_constants_dirty;
+				}
+				s_vd1_texrepl_shift[i] = vd1_rm_e->lod_shift;
+				if (!is_sampler_dirty && sampler_state->format_class != previous_format_class)
+				{
+					m_graphics_state |= rsx::fragment_program_state_dirty;
+				}
+				if (fs_sampler_handles[i] != vd1_rm_e->smp)
+				{
+					if (fs_sampler_handles[i])
+					{
+						auto* prev = static_cast<vk::cached_sampler_object_t*>(fs_sampler_handles[i]);
+						ensure(prev->has_refs());
+						prev->release();
+					}
+					static_cast<vk::cached_sampler_object_t*>(vd1_rm_e->smp)->add_ref();
+					fs_sampler_handles[i] = vd1_rm_e->smp;
+				}
+				continue;
+			}
+
+			// X527.14j: a miss no longer clears the slot: only a storable result replaces it (below), so the 197,200 resolves
+			// per 10 s that are not storable (render targets, small textures) stop evicting the ones that are
+		}
+
+		// X527.14o: the copy (see vd1_rm_pre above), after the memo's own hit has returned and before stock's lookup below
+		if (vd1_rm_mode >= 4 && vd1_rm_e && !vd1_rm_would && u64{tex.width()} * tex.height() < 8192)
+		{
+			const u32 len = static_cast<u32>(rsx::get_texture_size(tex));
+			vd1_rm_pre_addr = rsx::get_address(tex.offset(), tex.location());
+			if (len >= 4096)
+			{
+				vd1_rm_pre_ok = true; // page-guarded: a CPU write faults and moves the cache tag
+			}
+			else if (len && vd1_rm_pre_addr && vm::check_addr(vd1_rm_pre_addr, vm::page_readable, len))
+			{
+				std::memcpy(vd1_rm_pre.data(), vm::get_super_ptr<u8>(vd1_rm_pre_addr), len);
+				vd1_rm_pre_len = len;
+				vd1_rm_pre_ok = true;
+			}
+		}
+
+		// Stored (or, check mode, compared) at every exit of this unit's resolve: the descriptor and sampler stock ended on
+		struct vd1_rm_scope_t
+		{
+			VKGSRender* self;
+			VKGSRender::vd1_rmemo_t* e;
+			bool would;
+			u32 mode;
+			u32 unit;
+			const vk::texture_cache::sampled_image_descriptor* desc;
+			const rsx::fragment_texture* tex;
+			const u32* regs;
+			u32 flags;
+			const u8* pre;   // X527.14o: the bytes copied before stock's lookup
+			u32 pre_addr;
+			u32 pre_len;     // 0 = no copy (a section of 4 KiB or more, or none taken)
+			bool pre_ok;
+
+			~vd1_rm_scope_t()
+			{
+				if (!e) return;
+				vk::sampler* smp = self->fs_sampler_handles[unit];
+				const u8 shift = s_vd1_texrepl_shift[unit];
+
+				if (would) // check mode: the entry against what stock ended on, field by field
+				{
+					namespace t = vd1_texu;
+					t::g[t::rm_compared]++;
+					const bool d_img = e->desc.image_handle != desc->image_handle;
+					const bool d_ref = e->desc.ref_address != desc->ref_address;
+					const bool d_ctx = e->desc.upload_context != desc->upload_context;
+					const bool d_cls = e->desc.format_class != desc->format_class;
+					const bool d_cyc = e->desc.is_cyclic_reference != desc->is_cyclic_reference;
+					// X527.14k: the transform compared by what is used: scale, bias and the clamp flag, the clamp bounds only when it
+					// is set. sampled_image_descriptor's constructor writes scale, bias and clamp = false but never clamp_min /
+					// clamp_max, so an unclamped descriptor carries whatever bytes the temporary held: the whole-struct memcmp
+					// counted those (build 8: all 8,925 differences of 261,633 were this field and nothing else)
+					const auto& xa = e->desc.texcoord_xform;
+					const auto& xb = desc->texcoord_xform;
+					const bool d_xf = std::memcmp(xa.scale, xb.scale, sizeof(xa.scale)) != 0 || std::memcmp(xa.bias, xb.bias, sizeof(xa.bias)) != 0 ||
+						xa.clamp != xb.clamp || (xa.clamp && (std::memcmp(xa.clamp_min, xb.clamp_min, sizeof(xa.clamp_min)) != 0 ||
+							std::memcmp(xa.clamp_max, xb.clamp_max, sizeof(xa.clamp_max)) != 0));
+					const bool d_smp = e->smp != smp;
+					const bool d_sh = e->lod_shift != shift;
+					if (d_img) t::g[t::rd_img]++;
+					if (d_ref) t::g[t::rd_ref]++;
+					if (d_ctx) t::g[t::rd_ctx]++;
+					if (d_cls) t::g[t::rd_cls]++;
+					if (d_cyc) t::g[t::rd_cyc]++;
+					if (d_xf) t::g[t::rd_xf]++;
+					if (d_smp) t::g[t::rd_smp]++;
+					if (d_sh) t::g[t::rd_sh]++;
+					if (d_img || d_ref || d_ctx || d_cls || d_cyc || d_xf || d_smp || d_sh) t::g[t::rm_different]++;
+					return;
+				}
+
+				bool overlap = false;
+				const u32 len = std::max<u32>(tex->pitch(), tex->width() * 16u) * std::max<u32>(tex->height(), 1u) * std::max<u32>(tex->depth(), 1u) * 6u;
+				const auto range = utils::address_range32::start_length(desc->ref_address, std::max<u32>(len, 1u));
+				for (const auto& rt : self->m_rtts.m_bound_render_targets)
+				{
+					if (auto s = std::get<1>(rt); s && s->get_memory_range().overlaps(range)) overlap = true;
+				}
+				if (auto ds = std::get<1>(self->m_rtts.m_bound_depth_stencil); ds && ds->get_memory_range().overlaps(range)) overlap = true;
+
+				// X527.14o: SP31 = 4 / 5 also store a texture under 8,192 texels: by its tags when its section is 4 KiB or more
+				// (page-guarded), else by the copy of its bytes taken before stock's lookup, refused when the address is another
+				// or the bytes moved since (a write in that window would leave the copy newer than the uploaded image)
+				const bool wide = mode >= 4;
+				const bool under = u64{tex->width()} * tex->height() < 8192;
+				bool bytes_ok = !under;
+				if (under && wide && pre_ok && desc->ref_address == pre_addr)
+				{
+					bytes_ok = !pre_len || (vm::check_addr(pre_addr, vm::page_readable, pre_len) &&
+						std::memcmp(pre, vm::get_super_ptr<u8>(pre_addr), pre_len) == 0);
+				}
+				const bool storable = smp && desc->image_handle && !desc->is_cyclic_reference &&
+					desc->upload_context == rsx::texture_upload_context::shader_read &&
+					bytes_ok && !overlap &&
+					!(vd1::live(vd1::lf::TINYTEX) != 2 && rsx::vd1_tinytex::is_hot(desc->ref_address));
+				if (!storable)
+				{
+					vd1_texu::g[vd1_texu::rm_inelig]++;
+					return;
+				}
+
+				if (e->smp != smp)
+				{
+					if (e->smp) static_cast<vk::cached_sampler_object_t*>(e->smp)->release();
+					static_cast<vk::cached_sampler_object_t*>(smp)->add_ref();
+					e->smp = smp;
+				}
+				if (e->valid && (e->flags != flags || std::memcmp(e->regs, regs, sizeof(e->regs)) != 0))
+				{
+					vd1_texu::g[vd1_texu::rm_evicted]++; // X527.14l: a collision: another key's entry replaced
+				}
+				std::memcpy(e->regs, regs, sizeof(e->regs));
+				e->flags = flags;
+				e->desc = *desc;
+				e->lod_shift = shift;
+				e->ctag = self->m_texture_cache.vd1_cache_tag();
+				e->stag = self->m_rtts.cache_tag;
+				e->btag = self->m_texture_cache.vd1_block_epoch(desc->ref_address); // X527.14j: the section's block (SP21's epoch)
+				if (under && pre_len) // X527.14o: the section's own bytes, as copied before the lookup (and still equal)
+				{
+					e->bytes.assign(pre, pre + pre_len);
+				}
+				else
+				{
+					e->bytes.clear();
+				}
+				e->valid = true;
+				self->m_vd1_rmemo_any = true;
+				vd1_texu::g[vd1_texu::rm_stored]++;
+			}
+		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex, r9, vd1_rm_flags,
+			vd1_rm_pre.data(), vd1_rm_pre_addr, vd1_rm_pre_len, vd1_rm_pre_ok };
 
 		// vanillad1: texture bind memo (X302)
 		bool vd1_memo_hit = false;
@@ -468,6 +1037,7 @@ void VKGSRender::load_texture_env()
 				{
 					*sampler_state = slot.entries[n].desc;
 					vd1_memo_hit = true;
+					if (vd1_tu) vd1_texu::g[vd1_texu::memo_hits]++; // vanillad1: X527.14e TEXU
 					break;
 				}
 			}
@@ -475,7 +1045,10 @@ void VKGSRender::load_texture_env()
 
 		if (!vd1_memo_hit)
 		{
+			const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 			*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
+			if (m_vd1_ph_on) m_vd1_ph_inner[0] += utils::get_tsc() - vd1_ph_t;
+			if (vd1_tu) vd1_texu::g[vd1_texu::uploads]++; // vanillad1: X527.14e TEXU
 
 			// vanillad1: X527.14 TINYTEX (not 2): a hash-guarded texture is never memoised (a CPU write to it marks nothing dirty)
 			if (vd1_memo_on && sampler_state->image_handle && !sampler_state->is_cyclic_reference &&
@@ -524,6 +1097,7 @@ void VKGSRender::load_texture_env()
 			if (sampler_state->format_ex && !vd1_shift_changed)
 			{
 				// Nothing to change, use cached sampler
+				if (vd1_tu) vd1_texu::g[vd1_texu::sampler_kept]++; // vanillad1: X527.14e TEXU
 				continue;
 			}
 		}
@@ -721,7 +1295,45 @@ void VKGSRender::load_texture_env()
 			fs_sampler_handles[i]->matches(wrap_s, wrap_t, wrap_r, false, lod_bias, vd1_af_level, min_lod, max_lod,
 				min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
 		{
+			if (vd1_tu) vd1_texu::g[vd1_texu::sampler_matched]++; // vanillad1: X527.14e TEXU
 			continue;
+		}
+
+		if (vd1_tu) vd1_texu::g[vd1_texu::sampler_looked_up]++; // vanillad1: X527.14e TEXU
+
+		// vanillad1: X527.14g SMEMO (live SP32): per fragment unit, the last 4 samplers it used, each held with a reference of
+		// its own (so the pool keeps it), compared whole with vk::sampler::matches (the parameters get_sampler keys on). TEXU
+		// at the plaza (100 %): 475,154 pool lookups per 10 s, 197,777 units matched their current sampler; a unit cycling
+		// through a few textures misses that one-entry test and hashes the parameters into the pool every time. 1 = a hit
+		// swaps the unit's reference to it (what get_sampler does: release the previous, add one to the found); 2 = check mode
+		// (looked up, get_sampler used, a different object counted). 0 = stock.
+		const u32 vd1_sm = vd1::live(vd1::lf::SP32);
+		vk::sampler* vd1_sm_hit = nullptr;
+		if (vd1_sm)
+		{
+			for (vk::sampler* e : m_vd1_smemo[i])
+			{
+				if (e && e->matches(wrap_s, wrap_t, wrap_r, false, lod_bias, vd1_af_level, min_lod, max_lod,
+					min_filter.filter, mag_filter, min_filter.mipmap_mode, border_color, compare_enabled, depth_compare_mode))
+				{
+					vd1_sm_hit = e;
+					break;
+				}
+			}
+			m_vd1_smemo_stats[vd1_sm_hit ? 0 : 1]++;
+
+			if (vd1_sm_hit && vd1_sm == 1)
+			{
+				if (fs_sampler_handles[i])
+				{
+					auto* prev = static_cast<vk::cached_sampler_object_t*>(fs_sampler_handles[i]);
+					ensure(prev->has_refs());
+					prev->release();
+				}
+				static_cast<vk::cached_sampler_object_t*>(vd1_sm_hit)->add_ref();
+				fs_sampler_handles[i] = vd1_sm_hit;
+				continue;
+			}
 		}
 
 		fs_sampler_handles[i] = vk::get_resource_manager()->get_sampler(
@@ -732,6 +1344,36 @@ void VKGSRender::load_texture_env()
 			lod_bias, vd1_af_level, min_lod, max_lod,
 			min_filter.filter, mag_filter, min_filter.mipmap_mode,
 			border_color, compare_enabled, depth_compare_mode);
+
+		if (vd1_sm) // vanillad1: X527.14g SMEMO: check, then remember the pool's object (a reference of the memo's own)
+		{
+			if (vd1_sm_hit && vd1_sm_hit != fs_sampler_handles[i]) m_vd1_smemo_stats[2]++;
+
+			auto& slot = m_vd1_smemo[i];
+			if (vk::sampler* got = fs_sampler_handles[i]; got && std::find(slot.begin(), slot.end(), got) == slot.end())
+			{
+				auto& victim = slot[m_vd1_smemo_next[i]++ & 3];
+				if (victim)
+				{
+					static_cast<vk::cached_sampler_object_t*>(victim)->release();
+				}
+				static_cast<vk::cached_sampler_object_t*>(got)->add_ref();
+				victim = got;
+			}
+		}
+	}
+
+	// vanillad1: X527.14g SMEMO: its 10-s line
+	if (const u32 vd1_sm = vd1::live(vd1::lf::SP32))
+	{
+		static u64 s_sm_last_us = 0;
+		if (const u64 now = get_system_time(); now - s_sm_last_us >= 10'000'000)
+		{
+			s_sm_last_us = now;
+			rsx_log.notice("vanillad1: SMEMO 10s: SP32=%u sampler lookups past the current-sampler test %u, memo hits %u, misses %u, check mismatches %u",
+				vd1_sm, m_vd1_smemo_stats[0] + m_vd1_smemo_stats[1], m_vd1_smemo_stats[0], m_vd1_smemo_stats[1], m_vd1_smemo_stats[2]);
+			m_vd1_smemo_stats[0] = m_vd1_smemo_stats[1] = m_vd1_smemo_stats[2] = 0;
+		}
 	}
 
 	for (u32 textures_ref = current_vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
@@ -1285,7 +1927,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	// Programs data is dependent on vertex state
+	const u64 vd1_ph_t0 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 	auto upload_info = upload_vertex_data();
+	if (m_vd1_ph_on) m_vd1_ph_inner[4] += utils::get_tsc() - vd1_ph_t0;
 	if (!upload_info.vertex_draw_count)
 	{
 		// Malformed vertex setup; abort
@@ -1334,7 +1978,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		m_current_command_buffer->flags |= (vk::command_buffer::cb_has_occlusion_task | vk::command_buffer::cb_has_open_query);
 	}
 
-	VkDescriptorBufferViewEx persistent_buffer = m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view;
+	// vanillad1: X527.15 SP24: a draw whose persistent blocks were reused reads them from the slot buffer's view
+	VkDescriptorBufferViewEx persistent_buffer = m_vd1_vx_bind ? *m_vd1_vx_bind :
+		(m_persistent_attribute_storage ? *m_persistent_attribute_storage : *null_buffer_view);
 	VkDescriptorBufferViewEx volatile_buffer = m_volatile_attribute_storage ? *m_volatile_attribute_storage : *null_buffer_view;
 	bool update_descriptors = false;
 
@@ -1350,10 +1996,23 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	// Update vertex fetch parameters
 	update_vertex_env(sub_index, upload_info);
 
+	// vanillad1: X527.17j DMERGE review 1: in a clause SP40 built, each subdraw's upload can switch views (SP24's slot view for a
+	// reused block, the ring view for a miss, a re-created ring view): bind again whenever a view differs from the one bound
+	// (stock binds once a clause; its multi-subdraw clauses are rare)
+	if (draw_call.vd1_dmerge && !update_descriptors &&
+		(persistent_buffer.resourceId != m_vd1_dm_bound[0] || volatile_buffer.resourceId != m_vd1_dm_bound[1]))
+	{
+		update_descriptors = true;
+	}
+
 	if (update_descriptors)
 	{
+		m_vd1_dm_bound[0] = persistent_buffer.resourceId;
+		m_vd1_dm_bound[1] = volatile_buffer.resourceId;
+		const u64 vd1_ph_t1 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 		m_program->bind_uniform(persistent_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
 		m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
+		if (m_vd1_ph_on) m_vd1_ph_inner[5] += utils::get_tsc() - vd1_ph_t1;
 	}
 
 	bool reload_state = (!m_current_draw.subdraw_id++);
@@ -1400,7 +2059,9 @@ void VKGSRender::emit_geometry(u32 sub_index)
 
 	// Bind both pipe and descriptors in one go
 	// FIXME: We only need to rebind the pipeline when reload state is set. Flags?
+	const u64 vd1_ph_t2 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
+	if (m_vd1_ph_on) m_vd1_ph_inner[5] += utils::get_tsc() - vd1_ph_t2;
 
 	if (reload_state)
 	{
@@ -1460,7 +2121,8 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		const VkIndexType index_type = std::get<1>(*upload_info.index_info);
 		const VkDeviceSize offset = std::get<0>(*upload_info.index_info);
 
-		vkCmdBindIndexBuffer(*m_current_command_buffer, m_index_buffer_ring_info.heap->value, offset, index_type);
+		// vanillad1: X527.15 SP23=3: an unchanged index list reused from the slot buffer
+		vkCmdBindIndexBuffer(*m_current_command_buffer, m_vd1_ix_buffer ? m_vd1_ix_buffer : m_index_buffer_ring_info.heap->value, offset, index_type);
 
 		if (draw_call.is_trivial_instanced_draw)
 		{
@@ -1555,6 +2217,102 @@ void VKGSRender::end()
 		return;
 	}
 
+	// vanillad1: X527.17g DRAWCLASS (live SP34=1): this draw's class and end()'s cycles, noted when end() returns
+	vd1_drawclass_guard vd1_dc;
+	if (vd1::live(vd1::lf::SP34) == 1) [[unlikely]]
+	{
+		const u32 bits = static_cast<u32>(m_graphics_state.load());
+		bool tex = false;
+		for (u32 mask = current_fp_metadata.referenced_textures_mask, i = 0; mask; mask >>= 1, ++i)
+		{
+			tex = tex || ((mask & 1) && m_textures_dirty[i]);
+		}
+		bool vtex = false;
+		for (u32 mask = current_vp_metadata.referenced_textures_mask, i = 0; mask && i < 4; mask >>= 1, ++i)
+		{
+			vtex = vtex || ((mask & 1) && m_vertex_textures_dirty[i]);
+		}
+		const bool reason[dc_reasons] =
+		{
+			!!(bits & rsx::pipeline_state::fragment_program_ucode_dirty), !!(bits & rsx::pipeline_state::vertex_program_ucode_dirty),
+			!!(bits & rsx::pipeline_state::fragment_program_state_dirty), !!(bits & rsx::pipeline_state::vertex_program_state_dirty),
+			!!(bits & rsx::pipeline_state::xform_instancing_state_dirty), !!(bits & rsx::pipeline_state::pipeline_config_dirty),
+			!!(bits & rsx::pipeline_state::fragment_texture_state_dirty),
+			// X527.17k: build 12 read vertex_texture_state_dirty on every draw: no backend code clears that bit (only composite
+			// masks set it). Now: a vertex texture unit the vertex program samples is marked dirty (m_vertex_textures_dirty,
+			// which load_texture_env clears); a program that samples none never counts (a changed program counts as vp ucode)
+			vtex,
+			m_samplers_dirty.load(), tex
+		};
+		vd1_dc.on = true;
+		vd1_dc.clean = true;
+		for (u32 r = 0; r < dc_reasons; ++r)
+		{
+			s_vd1_dc.why[r] += reason[r];
+			vd1_dc.clean = vd1_dc.clean && !reason[r];
+		}
+		vd1_dc.t0 = utils::get_tsc();
+	}
+
+	// vanillad1: X527.14p PHASE (live SP47=1, vd1_phase above): the draw's rows and its phase stamps; the guard adds them up
+	// when end() returns (a draw that leaves before its geometry counts as "left early")
+	struct vd1_ph_guard_t
+	{
+		VKGSRender* self = nullptr;
+		u32 rows = 0;  // bit per vd1_phase row
+		u64 st[9] = {};  // stamps: start, then the end of each of the first seven phases (0 = not reached)
+		~vd1_ph_guard_t()
+		{
+			if (!self) return;
+			namespace p = vd1_phase;
+			self->m_vd1_ph_on = false;
+			self->m_prog_buffer->m_vd1_ph_on = false;
+			const u64 t_end = utils::get_tsc();
+			if (!st[7])
+			{
+				p::s_stats.early++;
+			}
+			else
+			{
+				const u64 inner[p::inner_count] = { self->m_vd1_ph_inner[0], self->m_vd1_ph_inner[1], self->m_vd1_ph_inner[2], self->m_vd1_ph_inner[3],
+					self->m_vd1_ph_inner[4], self->m_vd1_ph_inner[5], self->m_prog_buffer->m_vd1_ph_search };
+				for (u32 r = 0; r < p::row_count; r++)
+				{
+					if (!(rows & (1u << r))) continue;
+					auto& row = p::s_stats.rows[r];
+					row.draws++;
+					for (u32 k = 0; k < 7; k++) row.top[k] += st[k + 1] - st[k];
+					row.top[p::rest] += t_end - st[7];
+					for (u32 k = 0; k < p::inner_count; k++) row.inner[k] += inner[k];
+				}
+			}
+			self->m_prog_buffer->m_vd1_ph_search = 0;
+			p::tick();
+		}
+	} vd1_ph;
+	if (vd1::live(vd1::lf::SP47) == 1) [[unlikely]]
+	{
+		const u32 bits = static_cast<u32>(m_graphics_state.load());
+		bool tex = false;
+		for (u32 mask = current_fp_metadata.referenced_textures_mask, i = 0; mask; mask >>= 1, ++i)
+		{
+			tex = tex || ((mask & 1) && m_textures_dirty[i]);
+		}
+		const bool fp_u = !!(bits & rsx::pipeline_state::fragment_program_ucode_dirty);
+		const bool fp_s = !!(bits & rsx::pipeline_state::fragment_program_state_dirty);
+		const bool cfg = !!(bits & rsx::pipeline_state::pipeline_config_dirty);
+		const bool clean = !(bits & (rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
+			rsx::pipeline_state::fragment_texture_state_dirty)) && !m_samplers_dirty.load() && !tex;
+		namespace p = vd1_phase;
+		vd1_ph.rows = (clean ? 1u << p::row_clean : 1u << p::row_other) | (fp_u ? 1u << p::row_fp_ucode : 0u) |
+			(fp_s ? 1u << p::row_fp_state : 0u) | (tex ? 1u << p::row_texture : 0u) | (cfg ? 1u << p::row_config : 0u);
+		vd1_ph.self = this;
+		m_vd1_ph_on = true;
+		for (auto& v : m_vd1_ph_inner) v = 0;
+		m_prog_buffer->m_vd1_ph_search = 0;
+		vd1_ph.st[0] = utils::get_tsc();
+	}
+
 	m_profiler.start();
 
 	// Check for frame resource status here because it is possible for an async flip to happen between begin/end
@@ -1574,14 +2332,124 @@ void VKGSRender::end()
 		m_current_frame->flags &= ~frame_context_state::dirty;
 	}
 
+	// vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h, VKVertexBuffers.cpp vd1_off_draw): is this draw provably
+	// wholly outside its view? The prover's verdict for the draw's vertex program, then its position box through that
+	// program with the draw's constants (two lines every 10 s). The renderer's own reasons not to skip a draw are found
+	// here and counted there. 1 = such a draw is not drawn (below); 2 = counted only; 0 = stock: this one flag load.
+	if (const u32 vd1_off = vd1::live(vd1::lf::SP48)) [[unlikely]]
+	{
+		const auto vd1_ds = std::get<1>(m_rtts.m_bound_depth_stencil);
+		bool vd1_depth_only = vd1_ds != nullptr; // no colour target: a shadow or depth pre-pass (the line's split)
+		bool vd1_inherits = vd1_ds && !vd1_ds->old_contents.empty();
+		for (auto& rtt : m_rtts.m_bound_render_targets)
+		{
+			if (auto surface = std::get<1>(rtt))
+			{
+				vd1_depth_only = false;
+				vd1_inherits = vd1_inherits || !surface->old_contents.empty();
+			}
+		}
+
+		const auto& r = rsx::method_registers;
+		u32 vd1_gate = rsx::vd1_off::g_none;
+		if (capture_current_frame)
+		{
+			vd1_gate = rsx::vd1_off::g_capture;
+		}
+		else if (m_active_query_info ||
+			(m_current_command_buffer->flags & (vk::command_buffer::cb_load_occluson_task | vk::command_buffer::cb_has_open_query)))
+		{
+			vd1_gate = rsx::vd1_off::g_query;
+		}
+		else if (vd1::live(vd1::lf::SP2) || vd1::live(vd1::lf::SP3))
+		{
+			vd1_gate = rsx::vd1_off::g_probe;
+		}
+		else if (m_graphics_state.test(rsx::zeta_address_cyclic_barrier))
+		{
+			vd1_gate = rsx::vd1_off::g_barrier;
+		}
+		else if (vd1_inherits)
+		{
+			vd1_gate = rsx::vd1_off::g_inherit;
+		}
+		else if (r.clip_planes_mask())
+		{
+			vd1_gate = rsx::vd1_off::g_clip_planes;
+		}
+		else if (r.current_draw_clause.classify_mode() != rsx::primitive_class::polygon ||
+			r.polygon_mode_front() != rsx::polygon_mode::fill || r.polygon_mode_back() != rsx::polygon_mode::fill)
+		{
+			vd1_gate = rsx::vd1_off::g_polygon;
+		}
+
+		if (vd1_off_draw(vd1_off, vd1_gate, vd1_depth_only, m_texture_cache, *m_device, m_texbuffer_view_size) && vd1_off == 1)
+		{
+			// The skip. No fragment of this draw exists on the host, so nothing it would record is recorded: no texture or
+			// program work, no environment, no bind, no geometry. Every dirty bit stays set: the next draw that is drawn loads
+			// what this one would have, from the same registers. What a drawn draw leaves behind besides pixels is kept:
+			//   - begin() dropped m_program when a pipeline bit was dirty; nothing reloads it here, so it is put back (the bits
+			//     are still set: the next begin() drops it again, with m_prev_program as stock would have it);
+			//   - the bound surfaces' write barriers (nothing to inherit and no cyclic barrier: the gates above) and their
+			//     write marking, in stock's order around the subdraw bookkeeping of a draw that draws nothing
+			//     (execute_nop_draw, as stock's own "program not ready" path).
+			if (!m_program && (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits))
+			{
+				m_program = m_prev_program;
+			}
+
+			if (vd1_ds)
+			{
+				vd1_ds->write_barrier(*m_current_command_buffer);
+			}
+
+			for (auto& rtt : m_rtts.m_bound_render_targets)
+			{
+				if (auto surface = std::get<1>(rtt))
+				{
+					surface->write_barrier(*m_current_command_buffer);
+				}
+			}
+
+			execute_nop_draw();
+			m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
+			rsx::thread::end();
+			return;
+		}
+	}
+
+	// vanillad1: X527.17f PSTAGE (live SP20=1): the per-draw program stage's ceiling for a memo. Counted per draw: which
+	// dirty bits made the stage run (analyse_current_rsx_pipeline's prefetches, load_program's lookup), its cycles, and
+	// whether its result (the pipeline and both programs) came out the same as the last draw's: a stage that ran and
+	// changed nothing is what any memo of the stage could save, at most. Counting only.
+	const bool vd1_ps = vd1::live(vd1::lf::SP33) == 1;
+	const u32 vd1_ps_bits = vd1_ps ? static_cast<u32>(m_graphics_state.load()) : 0u;
+	const auto* vd1_ps_prog = m_program;
+	const auto* vd1_ps_vp = m_vertex_prog;
+	const auto* vd1_ps_fp = m_fragment_prog;
+	const u64 vd1_ps_t0 = vd1_ps ? utils::get_tsc() : 0;
+
 	analyse_current_rsx_pipeline();
+	if (vd1_ph.self) vd1_ph.st[1] = utils::get_tsc(); // vanillad1: X527.14p PHASE
+
+	const u64 vd1_ps_t1 = vd1_ps ? utils::get_tsc() : 0;
 
 	m_frame_stats.setup_time += m_profiler.duration();
 
 	load_texture_env();
+	if (vd1_ph.self) vd1_ph.st[2] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
-	if (!load_program())
+	const u64 vd1_ps_t2 = vd1_ps ? utils::get_tsc() : 0;
+	const bool vd1_ps_ok = load_program();
+	if (vd1_ph.self) vd1_ph.st[3] = utils::get_tsc(); // vanillad1: X527.14p PHASE
+	if (vd1_ps) [[unlikely]]
+	{
+		vd1_pstage_note(vd1_ps_bits, (vd1_ps_t1 - vd1_ps_t0) + (utils::get_tsc() - vd1_ps_t2),
+			vd1_ps_ok && m_program == vd1_ps_prog && m_vertex_prog == vd1_ps_vp && m_fragment_prog == vd1_ps_fp);
+	}
+
+	if (!vd1_ps_ok)
 	{
 		// Program is not ready, skip drawing this
 		std::this_thread::yield();
@@ -1593,12 +2461,13 @@ void VKGSRender::end()
 
 	// Load program execution environment
 	load_program_env();
+	if (vd1_ph.self) vd1_ph.st[4] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.setup_time += m_profiler.duration();
 
 	// vanillad1: X527.14b HOVER (live SP2): could this draw's state overwrite the whole surface? (no blend, alpha test, KIL,
 	// depth or stencil test; every colour channel written; scissor and viewport covering the clip). The geometry is not known
 	// here: a "full" draw is a candidate for a dead hand-over, not a proof.
-	if (vd1::live(vd1::lf::SP2)) [[unlikely]]
+	if (vd1::live(vd1::lf::SP2) || vd1::live(vd1::lf::SP3)) [[unlikely]]
 	{
 		const auto& r = rsx::method_registers;
 		const bool vd1_full = m_draw_fbo && !r.blend_enabled() && !r.alpha_test_enabled() && !(r.shader_control() & 0x80u) && /* RSX_SHADER_CONTROL_USES_KIL */
@@ -1608,7 +2477,70 @@ void VKGSRender::end()
 			m_scissor.extent.width >= m_draw_fbo->width() && m_scissor.extent.height >= m_draw_fbo->height() &&
 			r.viewport_origin_x() == 0 && r.viewport_origin_y() == 0 &&
 			r.viewport_width() >= r.surface_clip_width() && r.viewport_height() >= r.surface_clip_height();
-		vk::vd1_hover::g_draw_state.store(vd1_full ? 2u : 1u);
+
+		if (vd1::live(vd1::lf::SP2))
+		{
+			vk::vd1_hover::g_draw_state.store(vd1_full ? 2u : 1u);
+		}
+
+		// vanillad1: X527.14c SP3 (live, a probe that only counts): the draws that are the first use of an inherited surface with
+		// full-surface state, by vertex program, vertex count, primitive and target size, the 12 commonest every 10 s (the step
+		// before an exact carry-over skip: which full-screen passes these are, and whether a handful of programs cover them)
+		if (vd1_full && vd1::live(vd1::lf::SP3))
+		{
+			bool vd1_inherits = false;
+			for (auto& rtt : m_rtts.m_bound_render_targets)
+			{
+				if (auto surface = std::get<1>(rtt); surface && !surface->old_contents.empty())
+				{
+					vd1_inherits = true;
+					break;
+				}
+			}
+
+			struct vd1_sp3_key
+			{
+				u64 vp; u32 count; u32 prim; u32 w; u32 h;
+				bool operator==(const vd1_sp3_key&) const = default;
+			};
+			struct vd1_sp3_hash
+			{
+				usz operator()(const vd1_sp3_key& k) const { return static_cast<usz>(k.vp ^ (u64{k.count} << 32) ^ (u64{k.prim} << 56) ^ (u64{k.w} << 16) ^ k.h); }
+			};
+			static std::unordered_map<vd1_sp3_key, u32, vd1_sp3_hash> s_sp3; // RSX thread only
+			static u64 s_sp3_last_us = 0;
+			static u32 s_sp3_total = 0;
+
+			if (vd1_inherits)
+			{
+				// X527.14f: get_elements_count() reads get_range(), which ensures a current pass, and none has begun here (the RSX
+				// thread's fatal "Verification failed (object: 0x0)" on build 5b6caf4e); get_subranges() and pass_count() ensure
+				// too. No draw-clause count is read before emit_geometry: the slot carries the draw command instead (1 array,
+				// 2 inlined array, 3 indexed) in the "verts" field's place.
+				const u32 vd1_verts = static_cast<u32>(r.current_draw_clause.command);
+
+				const vd1_sp3_key k{ static_cast<u64>(program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(current_vertex_program)),
+					vd1_verts, static_cast<u32>(r.current_draw_clause.primitive), m_draw_fbo->width(), m_draw_fbo->height() };
+				s_sp3[k]++;
+				s_sp3_total++;
+			}
+
+			if (const u64 now = get_system_time(); now - s_sp3_last_us >= 10'000'000)
+			{
+				s_sp3_last_us = now;
+				std::vector<std::pair<vd1_sp3_key, u32>> rows(s_sp3.begin(), s_sp3.end());
+				std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+				std::string top;
+				for (usz i = 0; i < rows.size() && i < 12; i++)
+				{
+					const auto& [key, n] = rows[i];
+					fmt::append(top, " | vp %016llx n=%u cmd %u prim %u %ux%u", key.vp, n, key.count, key.prim, key.w, key.h);
+				}
+				rsx_log.notice("vanillad1: SP3 10s: full-surface-state draws first using an inherited surface %u (%u kinds):%s", s_sp3_total, ::size32(rows), top);
+				s_sp3.clear();
+				s_sp3_total = 0;
+			}
+		}
 	}
 
 	// Apply write memory barriers
@@ -1640,6 +2572,7 @@ void VKGSRender::end()
 	vk::vd1_hover::g_draw_state.store(0); // vanillad1: X527.14b HOVER
 
 	m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
+	if (vd1_ph.self) vd1_ph.st[5] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 
 	m_frame_stats.setup_time += m_profiler.duration();
 
@@ -1677,6 +2610,7 @@ void VKGSRender::end()
 	}
 
 	m_texture_cache.release_uncached_temporary_subresources();
+	if (vd1_ph.self) vd1_ph.st[6] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
 	u32 sub_index = 0;               // RSX subdraw ID
@@ -1700,6 +2634,7 @@ void VKGSRender::end()
 		}
 	}
 	while (draw_call.next());
+	if (vd1_ph.self) vd1_ph.st[7] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 
 	if (m_current_command_buffer->flags & vk::command_buffer::cb_has_conditional_render)
 	{

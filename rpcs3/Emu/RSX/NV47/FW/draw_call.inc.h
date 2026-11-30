@@ -19,7 +19,8 @@ namespace rsx
 		index_base_modifier_barrier,
 		vertex_array_offset_modifier_barrier,
 		transform_constant_load_modifier_barrier,
-		transform_constant_update_barrier
+		transform_constant_update_barrier,
+		vd1_index_array_barrier // vanillad1: X527.17k DMERGE SP40=4: an index array address (index 0) or DMA / type (1) change
 	};
 
 	enum command_execution_flags : u32

@@ -23,7 +23,8 @@ namespace rsx
 		blit_engine_src = 2,
 		blit_engine_dst = 4,
 		framebuffer_storage = 8,
-		dma = 16
+		dma = 16,
+		vd1_vertex = 32 // vanillad1: X527.15 SP24: a 64 KiB watch over vertex data (no image, read-only, never looked up)
 	};
 
 	enum texture_colorspace : u32

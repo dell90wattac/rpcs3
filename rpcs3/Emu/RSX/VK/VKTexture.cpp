@@ -15,6 +15,7 @@
 #include "Utilities/deferred_op.hpp"
 #include "Emu/Cell/timers.hpp" // vanillad1: X527.14 DSHRINK
 #include "Emu/vd1_live.h"      // vanillad1: X527.14 DSHRINK
+#include "vd1_typeless_fast.h" // vanillad1: X527.18 TLFAST (SP25)
 #include <atomic>
 #include <mutex>
 
@@ -463,6 +464,21 @@ namespace vk
 			}
 		}
 
+		// vanillad1: X527.18 TLFAST (live SP25, vd1_typeless_fast.h): an 8-bit RGBA source into a 16-bit-component format (the
+		// halves swap) read as a sampled image by one compute pass: no copy out (and none in for a storable destination)
+		vk::viewable_image* vd1_tl_src = nullptr;
+		const u32 vd1_tl = vd1::live(vd1::lf::SP25);
+		if (vd1_tl)
+		{
+			vd1_tlfast::log();
+			vd1_tl_src = vd1_tlfast::eligible(src, dst, src_rect, dst_rect, mip_layers, src_transfer_mask, dst_transfer_mask);
+			if (vd1_tl_src && vd1_tl == 1)
+			{
+				vd1_tlfast::convert(cmd, vd1_tl_src, dst, src_rect, dst_rect, mip_layers, true);
+				return;
+			}
+		}
+
 		if (vk::is_renderpass_open(cmd))
 		{
 			vk::end_renderpass(cmd);
@@ -570,6 +586,11 @@ namespace vk
 
 		src->pop_layout(cmd);
 		if (src != dst) dst->pop_layout(cmd);
+
+		if (vd1_tl == 2 && vd1_tl_src)
+		{
+			vd1_tlfast::run_check(cmd, vd1_tl_src, dst, src_rect, dst_rect, mip_layers); // vanillad1: X527.18 TLFAST check mode
+		}
 	}
 
 	void copy_image(const vk::command_buffer& cmd,
@@ -658,7 +679,7 @@ namespace vk
 	// when the GPU is done (the destination is what the readback then writes to guest memory, unchanged). 0 = stock.
 	namespace vd1_dshrink
 	{
-		static std::atomic<u32> g_eligible{0}, g_shrunk{0}, g_noblit{0}, g_checks{0}, g_equal{0}, g_diff{0}, g_diff_bytes{0};
+		static std::atomic<u32> g_eligible{0}, g_shrunk{0}, g_noblit{0}, g_checks{0}, g_equal{0}, g_diff{0}, g_diff_bytes{0}, g_linear{0};
 		static std::atomic<u64> g_last_log{0};
 
 		struct check_t
@@ -709,9 +730,9 @@ namespace vk
 				return;
 			}
 
-			rsx_log.notice("vanillad1: DSHRINK 10s: SP1=%u depth->colour NEAREST shrinks %u, shrunk first %u, no depth blit on this card %u; "
-				"check: compared %u, equal %u, different %u (differing bytes in the last %u)",
-				vd1::live(vd1::lf::SP1), g_eligible.exchange(0), g_shrunk.exchange(0), g_noblit.exchange(0), g_checks.exchange(0),
+			rsx_log.notice("vanillad1: DSHRINK 10s: SP1=%u depth->colour NEAREST shrinks %u, shrunk first %u, no depth blit on this card %u, "
+				"LINEAR (no VANILLAD1_HANDOFF_NEAREST: not ours) %u; check: compared %u, equal %u, different %u (differing bytes in the last %u)",
+				vd1::live(vd1::lf::SP1), g_eligible.exchange(0), g_shrunk.exchange(0), g_noblit.exchange(0), g_linear.exchange(0), g_checks.exchange(0),
 				g_equal.exchange(0), g_diff.exchange(0), g_diff_bytes.load());
 		}
 
@@ -849,6 +870,43 @@ namespace vk
 		}
 	}
 
+	// vanillad1: X527.14c DSHRINK at the readback (VKTextureCache.h copy_texture): src = the depth surface a colour section still
+	// has to inherit, dst = the readback's guest-size target. Shrink first: true = recorded (SP1=1), false = do the stock path.
+	bool vd1_dshrink_copy(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect)
+	{
+		vd1_dshrink::g_eligible++;
+		vd1_dshrink::log();
+
+		if (!vd1_dshrink::blit_supported(src->format()))
+		{
+			vd1_dshrink::g_noblit++;
+			return false;
+		}
+
+		if (!vd1_dshrink::shrink_first(cmd, src, dst, src_rect, dst_rect, {}, u8{0}, u8{0}))
+		{
+			return false;
+		}
+
+		vd1_dshrink::g_shrunk++;
+		return true;
+	}
+
+	// SP1=2 at the readback: after the stock path wrote dst, compare it with the shrink-first path (one call in 30)
+	void vd1_dshrink_check(const vk::command_buffer& cmd, vk::image* src, vk::image* dst, const coord3i& src_rect, const coord3i& dst_rect)
+	{
+		vd1_dshrink::g_eligible++;
+		vd1_dshrink::log();
+
+		if (!vd1_dshrink::blit_supported(src->format()))
+		{
+			vd1_dshrink::g_noblit++;
+			return;
+		}
+
+		vd1_dshrink::run_check(cmd, src, dst, src_rect, dst_rect, {});
+	}
+
 	void copy_scaled_image(const vk::command_buffer& cmd,
 		vk::image* src, vk::image* dst,
 		const coord3i& src_rect, const coord3i& dst_rect,
@@ -937,6 +995,15 @@ namespace vk
 		// Most depth/stencil formats cannot be scaled using hw blit
 		if (src->format() != dst->format())
 		{
+			// vanillad1: X527.14c DSHRINK: a LINEAR shrink of depth/stencil into colour (no VANILLAD1_HANDOFF_NEAREST: the stock
+			// blit blends packed depth bytes, so no exact shrink-first exists) is counted, so the 10-s line shows why nothing acted
+			if (vd1::live(vd1::lf::SP1) && filter != VK_FILTER_NEAREST && (src->aspect() & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+				dst->aspect() == VK_IMAGE_ASPECT_COLOR_BIT && (dst_rect.width < src_rect.width || dst_rect.height < src_rect.height))
+			{
+				vd1_dshrink::g_linear++;
+				vd1_dshrink::log();
+			}
+
 			// vanillad1: X527.14 DSHRINK (live SP1, vd1_dshrink above): a NEAREST shrink of depth/stencil into colour
 			if (const u32 vd1_ds = vd1::live(vd1::lf::SP1); vd1_ds && filter == VK_FILTER_NEAREST &&
 				(src->aspect() & VK_IMAGE_ASPECT_DEPTH_BIT) && dst->aspect() == VK_IMAGE_ASPECT_COLOR_BIT &&

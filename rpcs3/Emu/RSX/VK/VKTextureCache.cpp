@@ -1546,7 +1546,7 @@ namespace vk
 			fmt::throw_exception("Unexpected upload context 0x%x", u32(context));
 		}
 
-		update_cache_tag();
+		update_cache_tag(8);
 		return &region;
 	}
 
@@ -1573,7 +1573,7 @@ namespace vk
 		}
 
 		no_access_range = region.get_min_max(no_access_range, rsx::section_bounds::locked_range);
-		update_cache_tag();
+		update_cache_tag(9);
 		return &region;
 	}
 

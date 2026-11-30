@@ -15,7 +15,85 @@
 #include <thread>
 #include <deque>
 
+#include "Emu/vd1_live.h" // vanillad1 (X527.16c): SP26 / SP27
+
 LOG_CHANNEL(sys_timer);
+
+// vanillad1 (X527.16c): SP26=1 (live) counts every sys_timer_usleep: the time asked (after the addend) against the time it
+// took from the call to the end of the host wait (lv2_obj::sleep, then lv2_obj::wait_timeout), by size class. The run-queue
+// wait after it (PPU Threads = 2) is not in it. With "Sleep Timers Accuracy: Usleep Only" (the play config) a usleep of 500 us
+// or less is a std::this_thread::yield() loop until the time has passed, and a longer one an OS wait on whole 0.5 ms quanta
+// (the host timer's resolution) followed by that loop: the loop overshoots only when a yield hands the core to another ready
+// thread, the OS wait when the 0.5 ms timer carries the wake past the deadline. SP27 (lv2.cpp, wait_timeout) is the fix.
+// 10-s line "vanillad1: usleep 10s": calls, and per size class: calls, mean asked, mean taken, mean and largest overshoot.
+namespace vd1_usleep
+{
+	constexpr u64 s_bound[8]{10, 20, 50, 100, 200, 500, 1000, u64{umax}};
+	constexpr const char* s_name[8]{"<=10", "<=20", "<=50", "<=100", "<=200", "<=500", "<=1000", ">1000"};
+	static atomic_t<u64> s_n[8]{}, s_req[8]{}, s_act[8]{}, s_max[8]{};
+	static atomic_t<u64> s_last_us{0};
+
+	static void add(u64 req, u64 act)
+	{
+		usz i = 0;
+
+		while (req > s_bound[i])
+		{
+			i++;
+		}
+
+		const u64 over = act > req ? act - req : 0;
+		s_n[i]++;
+		s_req[i] += req;
+		s_act[i] += act;
+		s_max[i].fetch_op([&](u64& v)
+		{
+			if (v < over)
+			{
+				v = over;
+				return true;
+			}
+
+			return false;
+		});
+
+		const u64 now = get_system_time();
+		const u64 last = s_last_us.load();
+
+		if (!last)
+		{
+			s_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		const double secs = (now - last) / 1e6;
+		std::string out;
+		u64 total = 0;
+
+		for (usz k = 0; k < 8; k++)
+		{
+			const u64 n = s_n[k].exchange(0);
+			const u64 rq = s_req[k].exchange(0);
+			const u64 ac = s_act[k].exchange(0);
+			const u64 mx = s_max[k].exchange(0);
+
+			if (!n)
+			{
+				continue;
+			}
+
+			total += n;
+			fmt::append(out, "; %s us: %llu calls, asked %.1f us, took %.1f us, over %.1f us (max %llu)", s_name[k], n, 1. * rq / n, 1. * ac / n, ac > rq ? 1. * (ac - rq) / n : 0., mx);
+		}
+
+		sys_timer.warning("vanillad1: usleep 10s: SP27=%u: %llu calls (%.0f a second)%s (%.1f s)", vd1::live(vd1::lf::SP27), total, total / secs, out, secs);
+	}
+}
 
 struct lv2_timer_thread
 {
@@ -467,11 +545,19 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 			sleep_time = std::max<u64>(1, utils::sub_saturate<u64>(sleep_time, -add_time));
 		}
 
+		// vanillad1 (X527.16c): SP26 counts (see vd1_usleep above)
+		const u64 vd1_t0 = vd1::live(vd1::lf::SP26) ? get_system_time() : 0;
+
 		lv2_obj::sleep(ppu, g_cfg.core.sleep_timers_accuracy < sleep_timers_accuracy_level::_usleep ? sleep_time : 0);
 
 		if (!lv2_obj::wait_timeout(sleep_time, &ppu, true, true))
 		{
 			ppu.state += cpu_flag::again;
+		}
+
+		if (vd1_t0)
+		{
+			vd1_usleep::add(sleep_time, get_system_time() - vd1_t0);
 		}
 	}
 	else

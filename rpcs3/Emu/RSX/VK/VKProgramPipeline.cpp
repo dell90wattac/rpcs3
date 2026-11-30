@@ -9,6 +9,9 @@
 #include "../Program/SPIRVCommon.h"
 #include "Emu/vd1_live.h" // vanillad1: X527.17 DSMRU (SP17)
 
+#include <algorithm>
+#include <array>
+
 namespace vk
 {
 	namespace glsl
@@ -328,14 +331,119 @@ namespace vk
 			m_sets[set_id].notify_descriptor_slot_updated(binding_point, image_descriptor);
 		}
 
-		void program::bind_uniform(const VkDescriptorBufferInfoEx &buffer_descriptor, u32 set_id, u32 binding_point)
+		// vanillad1: X527.17c DYNUBO (live SP19, read as each program's layout is made: set it at the boot,
+		// VANILLAD1_LIVE_SET=SP19=1). The uniform buffers' descriptors carry the ring heap's window (data_heap::window:
+		// the 64 KiB partition the data lies in, or its exact range at a partition's edge), and the draw's place in the
+		// window goes in a push constant. The window moves with the ring, so the sets change though the buffer does not
+		// (X527.17 SP17=2: most of DSMRU's misses). With SP19 a graphics program's uniform buffers are
+		// UNIFORM_BUFFER_DYNAMIC: a bind writes {buffer, 0, the window's range} and the window's start becomes the
+		// binding's dynamic offset, given at vkCmdBindDescriptorSets (program::bind). The shader reads buffer + start +
+		// its push-constant place, byte for byte what the stock descriptor gave (same buffer, same start, same range,
+		// the same alignment rule: minUniformBufferOffsetAlignment applies to both); a VK_WHOLE_SIZE range keeps its
+		// offset in the descriptor (dynamic offset 0). Declined (stock layout): compute programs, a uniform buffer
+		// array, more uniform buffers than maxDescriptorSetUniformBuffersDynamic. SP19=2 also checks every dynamic
+		// offset's alignment at each bind (a count; never seen = the rule holds).
+		namespace
 		{
-			if (m_sets[set_id].m_descriptor_slots[binding_point] == buffer_descriptor)
+			struct vd1_dynubo_stats
+			{
+				u64 programs = 0, declined_limit = 0, declined_array = 0, binds = 0, kept = 0, misaligned = 0, set_binds = 0;
+				u32 max_ubos = 0;
+			};
+			vd1_dynubo_stats g_vd1_dynubo;
+		}
+
+		void program::vd1_dynubo_decide()
+		{
+			if (!vd1::live(vd1::lf::SP19) || !std::holds_alternative<VkGraphicsPipelineCreateInfo>(m_info) || !g_render_device)
 			{
 				return;
 			}
 
-			m_sets[set_id].notify_descriptor_slot_updated(binding_point, buffer_descriptor);
+			u32 ubos = 0;
+			for (const auto& set : m_sets)
+			{
+				for (const auto& input : set.m_inputs[input_type_uniform_buffer])
+				{
+					ubos++;
+					if (input.name.find('[') != std::string::npos)
+					{
+						g_vd1_dynubo.declined_array++;
+						return;
+					}
+				}
+			}
+
+			if (!ubos)
+			{
+				return;
+			}
+
+			if (ubos > g_render_device->gpu().get_limits().maxDescriptorSetUniformBuffersDynamic)
+			{
+				g_vd1_dynubo.declined_limit++;
+				return;
+			}
+
+			for (auto& set : m_sets)
+			{
+				set.m_vd1_dyn = !!set.m_device;
+			}
+			g_vd1_dynubo.programs++;
+			g_vd1_dynubo.max_ubos = std::max(g_vd1_dynubo.max_ubos, ubos);
+		}
+
+		std::string vd1_dynubo_take()
+		{
+			auto& d = g_vd1_dynubo;
+			std::string out = fmt::format("programs made dynamic %llu (up to %u uniform buffers), declined: over the device's limit %llu, "
+				"an array %llu; dynamic binds %llu, of them with the slot unchanged %llu; descriptor set binds with offsets %llu; "
+				"SP19=2 misaligned offsets %llu", d.programs, d.max_ubos, d.declined_limit, d.declined_array, d.binds, d.kept, d.set_binds,
+				d.misaligned);
+			const u64 programs = d.programs;
+			const u32 max_ubos = d.max_ubos;
+			d = {};
+			d.programs = programs;      // made once, at the layout: the total, not per 10 s
+			d.max_ubos = max_ubos;
+			return out;
+		}
+
+		void program::bind_uniform(const VkDescriptorBufferInfoEx &buffer_descriptor, u32 set_id, u32 binding_point)
+		{
+			auto& set = m_sets[set_id];
+			if (set.m_vd1_dyn && binding_point < set.m_vd1_dyn_index.size() && set.m_vd1_dyn_index[binding_point] >= 0) [[unlikely]]
+			{
+				// vanillad1: X527.17c DYNUBO: the window's start as the dynamic offset, the descriptor from 0
+				VkDescriptorBufferInfoEx d = buffer_descriptor;
+				u32 start = 0;
+				if (d.range != VK_WHOLE_SIZE)
+				{
+					ensure(d.offset <= u32{umax});
+					start = static_cast<u32>(d.offset);
+					d.offset = 0;
+				}
+				if (auto& dyn = set.m_vd1_dyn_offsets[set.m_vd1_dyn_index[binding_point]]; dyn != start)
+				{
+					dyn = start;
+					set.vd1_stamp(binding_point); // X527.17i BINDSKIP: the binding's effective content changed
+				}
+				g_vd1_dynubo.binds++;
+				if (set.m_descriptor_slots[binding_point] == d)
+				{
+					g_vd1_dynubo.kept++;
+					return;
+				}
+
+				set.notify_descriptor_slot_updated(binding_point, d);
+				return;
+			}
+
+			if (set.m_descriptor_slots[binding_point] == buffer_descriptor)
+			{
+				return;
+			}
+
+			set.notify_descriptor_slot_updated(binding_point, buffer_descriptor);
 		}
 
 		void program::bind_uniform(const VkDescriptorBufferViewEx& buffer_view, u32 set_id, u32 binding_point)
@@ -365,6 +473,8 @@ namespace vk
 
 			rsx::simple_array<VkPushConstantRange> push_constants{};
 			rsx::simple_array<VkDescriptorSetLayout> set_layouts{};
+
+			vd1_dynubo_decide();
 
 			for (auto& set : m_sets)
 			{
@@ -403,6 +513,9 @@ namespace vk
 		{
 			VkDescriptorSet bind_sets[binding_set_index_max_enum];
 			unsigned count = 0;
+			std::array<u32, 32> vd1_offsets;     // vanillad1: X527.17c DYNUBO: set 0's dynamic offsets, then set 1's
+			u32 vd1_n = 0;
+			bool vd1_dyn = false;
 
 			for (auto& set : m_sets)
 			{
@@ -412,9 +525,35 @@ namespace vk
 				}
 
 				bind_sets[count++] = set.commit();   // Commit variable changes and return handle to the new set
+
+				if (set.m_vd1_dyn) [[unlikely]]
+				{
+					vd1_dyn = true;
+					for (const u32 o : set.m_vd1_dyn_offsets)
+					{
+						if (vd1_n < vd1_offsets.size()) // the device limit (vd1_dynubo_decide) keeps it far below
+						{
+							vd1_offsets[vd1_n++] = o;
+						}
+					}
+				}
 			}
 
 			cmd.bind_pipeline(m_pipeline, bind_point);
+			if (vd1_dyn) [[unlikely]]
+			{
+				if (vd1::live(vd1::lf::SP19) == 2)
+				{
+					const u64 align = std::max<u64>(g_render_device->gpu().get_limits().minUniformBufferOffsetAlignment, 1);
+					for (u32 i = 0; i < vd1_n; ++i)
+					{
+						g_vd1_dynubo.misaligned += (vd1_offsets[i] % align) != 0;
+					}
+				}
+				g_vd1_dynubo.set_binds++;
+				cmd.bind_descriptor_sets({ bind_sets, count }, { vd1_offsets.data(), vd1_n }, bind_point, m_pipeline_layout);
+				return *this;
+			}
 			cmd.bind_descriptor_sets({ bind_sets, count }, bind_point, m_pipeline_layout);
 			return *this;
 		}
@@ -460,6 +599,29 @@ namespace vk
 
 			m_descriptors_dirty.resize(bind_slots_count);
 			std::fill(m_descriptors_dirty.begin(), m_descriptors_dirty.end(), false);
+
+			// vanillad1: X527.17i BINDSKIP: the slots are (re)set: every binding gets a fresh stamp
+			m_vd1_slot_stamp.assign(bind_slots_count, 0);
+			for (u32 i = 0; i < bind_slots_count; ++i)
+			{
+				vd1_stamp(i);
+			}
+		}
+
+		// vanillad1: X527.17i BINDSKIP: one counter for every table (programs are linked on worker threads too: atomic)
+		static atomic_t<u64> g_vd1_slot_stamp_next{0};
+
+		void descriptor_table_t::vd1_stamp(u32 slot)
+		{
+			if (slot < m_vd1_slot_stamp.size())
+			{
+				m_vd1_slot_stamp[slot] = ++g_vd1_slot_stamp_next;
+			}
+		}
+
+		u64 program::vd1_slot_stamp(u32 set_id, u32 binding_point) const
+		{
+			return set_id < m_sets.size() ? m_sets[set_id].vd1_stamp_of(binding_point) : 0;
 		}
 
 		VkDescriptorSet descriptor_table_t::allocate_descriptor_set()
@@ -675,8 +837,17 @@ namespace vk
 			cacheable = true;
 
 			const u64 gen = m_descriptor_pool->vd1_generation();
-			for (const auto& e : m_vd1_mru)
+			if (mode == 4)
 			{
+				vd1_why(gen); // X527.17c: which slots made this commit, and what a dynamic offset would have saved (SP17=4, was 2)
+			}
+			for (usz n = 0; n < m_vd1_mru_hash.size(); ++n)
+			{
+				if (m_vd1_mru_hash[n] != h) // X527.17l: the hashes first (one contiguous array; 0 = empty also fails mostly)
+				{
+					continue;
+				}
+				const auto& e = m_vd1_mru[n];
 				if (e.set == VK_NULL_HANDLE || e.hash != h || e.written.size() != m_descriptor_slots.size())
 				{
 					continue;
@@ -700,20 +871,185 @@ namespace vk
 				}
 
 				g_vd1_dsmru[dsmru_hits]++;
-				return mode == 1 ? e.set : VK_NULL_HANDLE;
+				return mode != 4 ? e.set : VK_NULL_HANDLE; // X527.17l: 1, 2, 3 reuse; 4 checks
 			}
 
 			g_vd1_dsmru[dsmru_misses]++;
 			return VK_NULL_HANDLE;
 		}
 
-		void descriptor_table_t::vd1_mru_record(u64 hash)
+		void descriptor_table_t::vd1_mru_record(u32 mode, u64 hash)
 		{
-			auto& e = m_vd1_mru[m_vd1_mru_next++ % vd1_mru_size];
+			// X527.17l: the capacity follows the switch; the arrays only grow (a smaller value then cycles over its first
+			// entries; the others stay exact and are still found until their subpool retires)
+			const u32 cap = vd1_mru_capacity(mode);
+			if (m_vd1_mru.size() < cap)
+			{
+				m_vd1_mru.resize(cap);
+				m_vd1_mru_hash.resize(cap, 0);
+			}
+			const u32 n = m_vd1_mru_next++ % cap;
+			auto& e = m_vd1_mru[n];
+			const u64 gen = m_descriptor_pool->vd1_generation();
+			if (e.set != VK_NULL_HANDLE && e.generation == gen)
+			{
+				g_vd1_dsmru[dsmru_evicted_valid]++;
+			}
 			e.set = m_descriptor_set.value();
-			e.generation = m_descriptor_pool->vd1_generation();
+			e.generation = gen;
 			e.hash = hash;
 			e.written.assign(m_descriptor_slots.begin(), m_descriptor_slots.end());
+			m_vd1_mru_hash[n] = hash;
+		}
+
+		// vanillad1: X527.17c, SP17=2's miss reasons. Each commit that needs a set (a slot changed since the last one) is
+		// diffed against the slots of the table's previous commit: every changed slot is counted by its input's name and
+		// the kind of change; a commit whose only changes are buffer offsets (same buffer, same range) is what DYNUBO
+		// (SP19) takes away; and the MRU is searched again with buffer offsets ignored: a hit there is what DSMRU would
+		// find with dynamic offsets. Check mode only: names compared as text, a few dozen entries.
+		namespace
+		{
+			enum vd1_change : u32 { chg_offset, chg_buffer, chg_image, chg_sampler, chg_layout, chg_texel, chg_type, chg_kinds };
+			constexpr const char* vd1_change_names[chg_kinds] = { "offset", "buffer", "image", "sampler", "layout", "texel", "type" };
+
+			struct vd1_why_entry
+			{
+				std::string name;
+				u32 kind;
+				u64 n;
+			};
+
+			struct vd1_why_stats
+			{
+				u64 commits = 0, diffed = 0, offset_only = 0, mru_if_dynamic = 0, mru_now = 0;
+				u64 changed_hist[5] = {};    // 1, 2, 3, 4-7, 8+ slots changed
+				std::vector<vd1_why_entry> by_slot;
+			};
+
+			vd1_why_stats g_vd1_why;
+
+			u32 vd1_change_kind(const descriptor_slot_t& a, const descriptor_slot_t& b)
+			{
+				if (a.index() != b.index())
+				{
+					return chg_type;
+				}
+				if (const auto pb = std::get_if<VkDescriptorBufferInfoEx>(&a))
+				{
+					const auto qb = std::get_if<VkDescriptorBufferInfoEx>(&b);
+					return (pb->resourceId == qb->resourceId && pb->buffer == qb->buffer && pb->range == qb->range) ? chg_offset : chg_buffer;
+				}
+				if (const auto pi = std::get_if<VkDescriptorImageInfoEx>(&a))
+				{
+					const auto qi = std::get_if<VkDescriptorImageInfoEx>(&b);
+					if (pi->resourceId != qi->resourceId || pi->imageView != qi->imageView)
+					{
+						return chg_image;
+					}
+					return pi->sampler != qi->sampler ? chg_sampler : chg_layout;
+				}
+				return std::get_if<VkDescriptorBufferViewEx>(&a) ? chg_texel : chg_type;
+			}
+
+			bool vd1_slot_equal_but_offset(const descriptor_slot_t& a, const descriptor_slot_t& b)
+			{
+				if (const auto pb = std::get_if<VkDescriptorBufferInfoEx>(&a))
+				{
+					const auto qb = std::get_if<VkDescriptorBufferInfoEx>(&b);
+					return qb && pb->resourceId == qb->resourceId && pb->buffer == qb->buffer && pb->range == qb->range;
+				}
+				return vd1_slot_equal(a, b);
+			}
+		}
+
+		std::string_view descriptor_table_t::vd1_slot_name(u32 slot) const
+		{
+			for (const auto& type_arr : m_inputs)
+			{
+				for (const auto& input : type_arr)
+				{
+					if (input.location == slot && input.type != input_type_push_constant)
+					{
+						return input.name;
+					}
+				}
+			}
+			return "?";
+		}
+
+		void descriptor_table_t::vd1_why(u64 gen)
+		{
+			auto& w = g_vd1_why;
+			w.commits++;
+			if (m_vd1_prev_slots.size() == m_descriptor_slots.size())
+			{
+				w.diffed++;
+				u32 changed = 0;
+				bool offset_only = true;
+				for (u32 i = 0; i < ::size32(m_descriptor_slots); ++i)
+				{
+					if (vd1_slot_equal(m_vd1_prev_slots[i], m_descriptor_slots[i]))
+					{
+						continue;
+					}
+					changed++;
+					const u32 kind = vd1_change_kind(m_vd1_prev_slots[i], m_descriptor_slots[i]);
+					offset_only = offset_only && kind == chg_offset;
+					const std::string_view name = vd1_slot_name(i);
+					auto it = std::find_if(w.by_slot.begin(), w.by_slot.end(), [&](const vd1_why_entry& e) { return e.kind == kind && e.name == name; });
+					if (it == w.by_slot.end())
+					{
+						w.by_slot.push_back({ std::string(name), kind, 0 });
+						it = w.by_slot.end() - 1;
+					}
+					it->n++;
+				}
+				w.offset_only += changed && offset_only;
+				w.changed_hist[changed <= 3 ? (changed ? changed - 1 : 0) : changed < 8 ? 3 : 4] += changed ? 1 : 0;
+			}
+
+			for (const auto& e : m_vd1_mru)
+			{
+				if (e.set == VK_NULL_HANDLE || e.generation != gen || e.written.size() != m_descriptor_slots.size())
+				{
+					continue;
+				}
+				bool exact = true, loose = true;
+				for (usz i = 0; i < m_descriptor_slots.size() && loose; ++i)
+				{
+					exact = exact && vd1_slot_equal(e.written[i], m_descriptor_slots[i]);
+					loose = vd1_slot_equal_but_offset(e.written[i], m_descriptor_slots[i]);
+				}
+				if (loose)
+				{
+					w.mru_if_dynamic++;
+					w.mru_now += exact;
+					break;
+				}
+			}
+
+			m_vd1_prev_slots.assign(m_descriptor_slots.begin(), m_descriptor_slots.end());
+		}
+
+		std::string vd1_dsmru_why_take()
+		{
+			auto& w = g_vd1_why;
+			if (!w.commits)
+			{
+				return {};
+			}
+			std::sort(w.by_slot.begin(), w.by_slot.end(), [](const vd1_why_entry& a, const vd1_why_entry& b) { return a.n > b.n; });
+			std::string out = fmt::format("commits %llu (diffed %llu): only buffer offsets changed %llu (%.1f %%); MRU hit with offsets ignored %llu "
+				"(%.1f %%, exact %llu); slots changed 1/2/3/4-7/8+: %llu/%llu/%llu/%llu/%llu; by slot:", w.commits, w.diffed, w.offset_only,
+				w.diffed ? 100.0 * static_cast<double>(w.offset_only) / static_cast<double>(w.diffed) : 0.0, w.mru_if_dynamic,
+				100.0 * static_cast<double>(w.mru_if_dynamic) / static_cast<double>(w.commits), w.mru_now,
+				w.changed_hist[0], w.changed_hist[1], w.changed_hist[2], w.changed_hist[3], w.changed_hist[4]);
+			for (usz i = 0; i < w.by_slot.size() && i < 14; ++i)
+			{
+				fmt::append(out, " %s/%s %llu", w.by_slot[i].name, vd1_change_names[w.by_slot[i].kind], w.by_slot[i].n);
+			}
+			w = {};
+			return out;
 		}
 
 		VkDescriptorSet descriptor_table_t::commit()
@@ -763,7 +1099,7 @@ namespace vk
 
 			if (vd1_cacheable) // vanillad1: X527.17 DSMRU: this set now holds exactly the slots
 			{
-				vd1_mru_record(vd1_hash);
+				vd1_mru_record(vd1::live(vd1::lf::SP17), vd1_hash);
 			}
 
 			return m_descriptor_set.value();
@@ -810,6 +1146,10 @@ namespace vk
 				}
 
 				VkDescriptorType type = to_descriptor_type(type_arr.front().type);
+				if (m_vd1_dyn && type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) // vanillad1: X527.17c DYNUBO (SP19)
+				{
+					type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+				}
 				m_descriptor_pool_sizes.push_back({ .type = type });
 
 				for (const auto& input : type_arr)
@@ -839,7 +1179,24 @@ namespace vk
 				m_descriptor_types[i] = descriptor_type_map[i];
 			}
 
-			m_descriptor_set_layout = vk::descriptors::create_layout(bindings);
+			// vanillad1: X527.17c DYNUBO: each dynamic binding's place among the offsets vkCmdBindDescriptorSets takes
+			// (ordered by binding number within the set: Vulkan's rule)
+			m_vd1_dyn_index.assign(m_descriptor_types.size(), -1);
+			m_vd1_dyn_offsets.clear();
+			for (u32 i = 0; m_vd1_dyn && i < ::size32(m_descriptor_types); ++i)
+			{
+				if (m_descriptor_types[i] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+				{
+					m_vd1_dyn_index[i] = static_cast<s32>(m_vd1_dyn_offsets.size());
+					m_vd1_dyn_offsets.push_back(0);
+				}
+			}
+
+			if (m_vd1_dyn)      // a layout with a dynamic binding may have no update-after-bind ones: the writes go at once
+			{
+				m_descriptor_set.vd1_no_update_after_bind();
+			}
+			m_descriptor_set_layout = vk::descriptors::create_layout(bindings, m_vd1_dyn);
 		}
 
 		void descriptor_table_t::create_descriptor_pool()

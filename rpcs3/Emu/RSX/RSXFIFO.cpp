@@ -9,10 +9,16 @@
 #include "Emu/Memory/vm_reservation.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "NV47/HW/context.h"
+#include "NV47/HW/nv4097.h" // vanillad1: X527.16g SP42 (the pure setters' addresses)
+#include "gcm_printing.h" // vanillad1: X527.17d MCOUNT (method names)
+#include "vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 
 #include "util/asm.hpp"
 
 #include <thread>
+#include <algorithm>
+#include <cstring>
+#include <vector>
 
 using spu_rdata_t = std::byte[128];
 
@@ -592,6 +598,87 @@ namespace rsx
 			return vd1_chain_ok;
 		}
 
+		// vanillad1: X527.17e TIGHT (live SP30): vd1_chain's steps with the put the caller read last. A packet that lies before
+		// that put is valid to read (the producer wrote it before it published that put, and cannot have overwritten it:
+		// it waits for get, which has not passed it); only when a packet would reach the kept put is put read again (the
+		// same read_put<true> read() uses), and the stock rule applied to the fresh value. So the same packets are taken
+		// and declined as by vd1_chain, with one load of the shared control line a run instead of one a packet.
+		u32 FIFO_control::vd1_chain_cached(register_pair& data, bool commit, u32& count, u32& put, u64& rereads)
+		{
+			if (m_memwatch_addr)
+			{
+				return vd1_chain_memwatch;
+			}
+
+			if (put == m_internal_get)
+			{
+				put = read_put();
+				rereads++;
+				if (put == m_internal_get)
+				{
+					return vd1_chain_empty;
+				}
+			}
+
+			const u32 addr = m_iotable->get_addr(m_internal_get);
+
+			if (addr == umax)
+			{
+				return vd1_chain_unmapped;
+			}
+
+			const u32 cmd = vm::read32(addr);
+
+			if (cmd & RSX_METHOD_NON_METHOD_CMD_MASK)
+			{
+				return vd1_chain_flow;
+			}
+
+			count = (cmd >> 18) & 0x7ff;
+
+			if (!count)
+			{
+				return vd1_chain_nop;
+			}
+
+			if (put - m_internal_get <= 4 * count)
+			{
+				put = read_put();
+				rereads++;
+				if (put - m_internal_get <= 4 * count)
+				{
+					return vd1_chain_bounds;
+				}
+			}
+
+			const u32 args = m_iotable->get_addr(m_internal_get + 4);
+
+			if (args == umax)
+			{
+				return vd1_chain_unmapped;
+			}
+
+			if (!commit)
+			{
+				data.set(cmd & 0xfffc, vm::read32(args));
+				return vd1_chain_ok;
+			}
+
+			m_cmd = cmd;
+
+			if (count > 1)
+			{
+				m_command_reg = m_cmd & 0xfffc;
+				m_command_inc = ((m_cmd & RSX_METHOD_NON_INCREMENT_CMD_MASK) == RSX_METHOD_NON_INCREMENT_CMD) ? 0 : 4;
+				m_remaining_commands = count - 1;
+			}
+
+			m_internal_get += 4;
+			m_args_ptr = args;
+			data.set(m_cmd & 0xfffc, vm::read32(m_args_ptr));
+			return vd1_chain_ok;
+		}
+
 		// vanillad1: flatten repeat draws (P8): VANILLAD1_FLATTEN=1 keeps the flattener open across the game's constant
 		// uploads between two draws of one mesh (the game instances by hand)
 		bool vd1_flatten_enabled()
@@ -635,6 +722,296 @@ namespace rsx
 			return s_off.find(what) != std::string::npos;
 		}
 
+		// vanillad1: X527.17h DMERGE (live SP40). The game draws ~70 % of a frame as runs of draws that differ from the draw before
+		// only in transform constants, the draw range, the index address or vertex offsets (re/notes/X527.17/draw_merge.md). RPCS3
+		// can draw such a run as ONE clause: the flattener keeps the clause open across the END (FIFO_DRAW_BARRIER), the RSX stays
+		// "in begin/end", so the handlers of constant data (set_transform_constant), the constant load and the vertex data
+		// offsets / bases turn the writes into execution barriers (push_draw_parameter_change), each draw becomes its own pass,
+		// and the backend draws the passes one after another with the barriers applied in order between them (emit_geometry,
+		// execute_pipeline_dependencies): the same draws, in the same order, with the same values; what is saved is the per-draw
+		// walk of rsx::thread::end / VKGSRender::end. The rules that keep it exact:
+		// - a run goes on only if an execution barrier came since the END: every chained draw then starts its own pass (no draw
+		//   is merged into, reordered within or dropped as a duplicate of the previous draw's ranges);
+		// - between the END and the next BEGIN only: transform constant data; the constant load (a changed value is a barrier,
+		//   replayed into the right register: stage 1); vertex data array offsets and the vertex data base offset / index
+		//   (barriers); the index array address / DMA and any register without a handler only when rewritten with the value it
+		//   holds (no effect: dropped); INVALIDATE_* (stock ignores them). Anything else ends the run first (the clause is drawn
+		//   before that command is decoded), counted by kind;
+		// - the same primitive as the run's; at most vd1m_run_cap draws; the run's FIFO span at most vd1m_span_cap bytes;
+		// - stage 1's fixes: the constant-load replay register and patch_transform_constants' window (P8's device loss).
+		// SP40=3 keeps only constant data (a changed load or vertex offset ends the run): the safer first stage to try.
+		// SP40=4 (X527.17k) = 1 + a changed index array address or DMA / type as a barrier (nv4097 vd1_set_index_array defers it
+		// in an SP40 clause; the replay sets the registers before the subdraw; get_raw_index_array and the visitor read them
+		// per subdraw, so each subdraw uploads and binds its own indices, as a separate draw does; no instancing).
+		// X527.17j, agent 20's review (re/notes/X527.20/review_sp40.md):
+		// - 2: an SP40 clause copies its constant words (draw_call.cpp vd1_insert_constants_copy), never read from the FIFO again;
+		// - 3: once a load / vertex change is deferred in the open clause, those 19 registers hold old values (the handler rolls
+		//   them back): a write of one is then never dropped, and constant data end the run unless the packet fits under both
+		//   the old and the pending load (set_transform_constant clamps with the old one);
+		// - 4: one clause, one draw kind: a chained draw with the other DRAW_* draws the clause first (EMIT_BARRIER);
+		// - 5: a BEGIN chains only if the open clause really ends in a barrier's empty range (a write the handler dropped, out
+		//   of range, inserted none: the draw would join the pass before, or be dropped as a duplicate).
+		constexpr u32 vd1m_run_cap = 64;
+		constexpr u32 vd1m_span_cap = 256 * 1024;
+		constexpr u32 vd1m_load_fits = 460; // (load + id) * 4 + count + sub <= load * 4 + 32 <= 468 * 4 (set_transform_constant::impl)
+
+		static bool vd1m_is_param(u32 reg)
+		{
+			return reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ||
+				(reg >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET && reg < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 16) ||
+				reg == NV4097_SET_VERTEX_DATA_BASE_OFFSET || reg == NV4097_SET_VERTEX_DATA_BASE_INDEX;
+		}
+
+		enum vd1m_kind : u32
+		{
+			vd1m_k_drop,        // no effect: removed from the FIFO
+			vd1m_k_constants,   // constant data: a barrier
+			vd1m_k_load,        // a changed constant load: a barrier (SP40=1)
+			vd1m_k_vertex,      // a changed vertex data offset / base: a barrier (SP40=1)
+			vd1m_k_index,       // breakers from here on
+			vd1m_k_format,
+			vd1m_k_program,
+			vd1m_k_texture,
+			vd1m_k_state,
+			vd1m_k_count
+		};
+
+		enum vd1m_reason : u32
+		{
+			vd1m_r_primitive = vd1m_k_count, vd1m_r_no_barrier, vd1m_r_run_cap, vd1m_r_span_cap, vd1m_r_draw_kind, vd1m_r_count
+		};
+
+		struct vd1m_stats_t
+		{
+			u64 blocks = 0, absorbed = 0, absorbed_constants_only = 0, runs = 0, longest = 0;
+			u64 why[vd1m_r_count] = {};
+			u64 last_us = 0;
+			// SP40=2's own tracking of the stream (the flattener's for 1 / 3)
+			bool between = false, barrier = false, needs_full = false;
+			u32 breaker = 0, prim = 0, run = 0, run_pos = 0;
+			bool held = false, load_held = false; // X527.17j review 3 / 4, as the flattener's
+			u32 load_value = 0, load_old = 0, draw_reg = 0;
+			// X527.17k: BEGINs 1 refuses for an index array change alone that 4 would chain (1's runs and caps); breaker4 = the
+			// gap's first breaker other than the index array
+			u64 with_index = 0;
+			u32 breaker4 = 0;
+		};
+
+		vd1m_stats_t g_vd1m;
+
+		u32 vd1m_mode()
+		{
+			return vd1::live(vd1::lf::SP40);
+		}
+
+		static u32 vd1m_classify(u32 reg, u32 value, const u32* regs)
+		{
+			if (reg >= NV4097_SET_TRANSFORM_CONSTANT && reg < NV4097_SET_TRANSFORM_CONSTANT + 32)
+			{
+				return vd1m_k_constants;
+			}
+
+			const bool same = regs[reg] == value;
+
+			if (reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD)
+			{
+				return same ? vd1m_k_drop : vd1m_k_load;
+			}
+
+			if ((reg >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET && reg < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 16) ||
+				reg == NV4097_SET_VERTEX_DATA_BASE_OFFSET || reg == NV4097_SET_VERTEX_DATA_BASE_INDEX)
+			{
+				return same ? vd1m_k_drop : vd1m_k_vertex;
+			}
+
+			if (reg == NV4097_SET_INDEX_ARRAY_ADDRESS || reg == NV4097_SET_INDEX_ARRAY_DMA)
+			{
+				return same ? vd1m_k_drop : vd1m_k_index;
+			}
+
+			if (same && !rsx::methods[reg])
+			{
+				return vd1m_k_drop; // a plain register rewritten with its own value: decode stores the same, no signal
+			}
+
+			if (reg >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT && reg < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 16)
+			{
+				return vd1m_k_format;
+			}
+
+			if (reg == NV4097_SET_SHADER_PROGRAM || reg == NV4097_SET_SHADER_CONTROL || reg == NV4097_SET_TRANSFORM_PROGRAM_LOAD ||
+				reg == NV4097_SET_TRANSFORM_PROGRAM_START || (reg >= NV4097_SET_TRANSFORM_PROGRAM && reg < NV4097_SET_TRANSFORM_PROGRAM + 32))
+			{
+				return vd1m_k_program;
+			}
+
+			if ((reg >= NV4097_SET_TEXTURE_OFFSET && reg < NV4097_SET_TEXTURE_OFFSET + 16 * 8) ||
+				(reg >= NV4097_SET_TEXTURE_CONTROL3 && reg < NV4097_SET_TEXTURE_CONTROL3 + 16) ||
+				(reg >= NV4097_SET_TEXTURE_CONTROL2 && reg < NV4097_SET_TEXTURE_CONTROL2 + 16) ||
+				(reg >= NV4097_SET_VERTEX_TEXTURE_OFFSET && reg < NV4097_SET_VERTEX_TEXTURE_OFFSET + 4 * 8))
+			{
+				return vd1m_k_texture;
+			}
+
+			return vd1m_k_state;
+		}
+
+		// A BEGIN that would chain or not: counted (both the flattener's runs under SP40=1 / 3 and SP40=2's observation)
+		static void vd1m_note_begin(bool chained, u32 reason, bool constants_only, u32 run)
+		{
+			auto& s = g_vd1m;
+			if ((++s.blocks & 4095) == 0)
+			{
+				vd1m_log();
+			}
+			if (chained)
+			{
+				s.absorbed++;
+				s.absorbed_constants_only += constants_only;
+				s.runs += run == 2;
+				s.longest = std::max<u64>(s.longest, run);
+			}
+			else if (reason < vd1m_r_count)
+			{
+				s.why[reason]++;
+			}
+		}
+
+		void vd1m_observe(u32 reg, u32 value, const u32* regs, u32 pos)
+		{
+			auto& s = g_vd1m;
+			if (reg == NV4097_SET_BEGIN_END)
+			{
+				if (!value)
+				{
+					s.between = true;
+					s.barrier = s.needs_full = false;
+					s.breaker = s.breaker4 = 0;
+					return;
+				}
+
+				bool chained = false;
+				u32 reason = vd1m_r_count;
+				if (s.between)
+				{
+					if (s.breaker) reason = s.breaker;
+					else if (s.prim != value) reason = vd1m_r_primitive;
+					else if (!s.barrier) reason = vd1m_r_no_barrier;
+					else if (s.run >= vd1m_run_cap) reason = vd1m_r_run_cap;
+					else if (pos - s.run_pos > vd1m_span_cap) reason = vd1m_r_span_cap;
+					else chained = true;
+
+					// X527.17k: SP40=4 would chain it (the index change is its barrier)
+					s.with_index += reason == vd1m_k_index && !s.breaker4 && s.prim == value && s.run < vd1m_run_cap &&
+						pos - s.run_pos <= vd1m_span_cap;
+				}
+
+				if (chained)
+				{
+					s.run++;
+				}
+				else
+				{
+					s.run = 1;
+					s.run_pos = pos;
+					s.held = s.load_held = false;
+					s.draw_reg = 0;
+					s.load_old = regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD]; // what a held clause's register would keep
+				}
+				vd1m_note_begin(chained, reason, !s.needs_full, s.run);
+				s.prim = value;
+				s.between = false;
+				return;
+			}
+
+			if (reg == NV4097_DRAW_ARRAYS || reg == NV4097_DRAW_INDEX_ARRAY)
+			{
+				// X527.17j review 4: a chained draw of the other kind draws the clause first
+				if (!s.between && s.draw_reg && reg != s.draw_reg && s.run > 1)
+				{
+					s.absorbed -= s.absorbed > 0;
+					s.why[vd1m_r_draw_kind]++;
+					s.run = 1;
+					s.run_pos = pos;
+					s.held = s.load_held = false;
+					s.load_old = regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD];
+					s.draw_reg = reg;
+				}
+				else if (!s.between && !s.draw_reg)
+				{
+					s.draw_reg = reg;
+				}
+				return;
+			}
+
+			if (!s.between || s.breaker4) // X527.17k: an index array breaker alone: go on looking (for with_index)
+			{
+				return;
+			}
+
+			if (reg == NV4097_INVALIDATE_VERTEX_FILE || reg == NV4097_INVALIDATE_VERTEX_FILE + 1 || reg == NV4097_INVALIDATE_VERTEX_FILE + 2 ||
+				reg == NV4097_INVALIDATE_VERTEX_CACHE_FILE || reg == NV4097_INVALIDATE_L2 || reg == NV4097_INVALIDATE_ZCULL)
+			{
+				return; // the flattener's always_ignore set
+			}
+
+			u32 k = vd1m_classify(reg, value, regs);
+			if (k == vd1m_k_drop && s.held && vd1m_is_param(reg))
+			{
+				k = reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ? vd1m_k_load : vd1m_k_vertex; // review 3: never "same, drop"
+			}
+			switch (k)
+			{
+			case vd1m_k_drop: break;
+			case vd1m_k_constants:
+				if (s.load_held && std::max(s.load_old, s.load_value) > vd1m_load_fits)
+				{
+					s.breaker = s.breaker ? s.breaker : vd1m_k_load; // review 3: the packet may not fit under the old or the pending load
+					s.breaker4 = vd1m_k_load;
+					break;
+				}
+				s.barrier = true;
+				break;
+			case vd1m_k_load:
+				s.load_held = true;
+				s.load_value = value;
+				[[fallthrough]];
+			case vd1m_k_vertex: s.barrier = true; s.needs_full = true; s.held = true; break;
+			case vd1m_k_index: s.breaker = s.breaker ? s.breaker : k; break; // SP40=1's breaker, SP40=4's barrier
+			default: s.breaker = s.breaker ? s.breaker : k; s.breaker4 = k; break;
+			}
+		}
+
+		void vd1m_log()
+		{
+			auto& s = g_vd1m;
+			const u64 now = get_system_time();
+			if (!s.last_us)
+			{
+				s.last_us = now;
+				return;
+			}
+			if (now - s.last_us < 10'000'000)
+			{
+				return;
+			}
+			rsx_log.notice("vanillad1: DMERGE 10s: SP40=%u draws %llu, absorbed into the draw before %llu (of them with constants only %llu), "
+				"runs of 2+ %llu, longest %llu; not chained by: primitive %llu, no barrier %llu, constant load %llu, vertex offset %llu, "
+				"index array %llu, vertex format %llu, program %llu, texture %llu, other state %llu, run cap %llu, FIFO span cap %llu, "
+				"draw kind %llu; would chain with index array (SP40=4, under SP40=2) %llu",
+				vd1m_mode(), s.blocks, s.absorbed, s.absorbed_constants_only, s.runs, s.longest, s.why[vd1m_r_primitive], s.why[vd1m_r_no_barrier],
+				s.why[vd1m_k_load], s.why[vd1m_k_vertex], s.why[vd1m_k_index], s.why[vd1m_k_format], s.why[vd1m_k_program],
+				s.why[vd1m_k_texture], s.why[vd1m_k_state], s.why[vd1m_r_run_cap], s.why[vd1m_r_span_cap], s.why[vd1m_r_draw_kind],
+				s.with_index);
+			const vd1m_stats_t keep = s;
+			s = {};
+			s.last_us = now;
+			s.between = keep.between; s.barrier = keep.barrier; s.needs_full = keep.needs_full;
+			s.breaker = keep.breaker; s.prim = keep.prim; s.run = keep.run; s.run_pos = keep.run_pos;
+			s.held = keep.held; s.load_held = keep.load_held; s.load_value = keep.load_value; s.load_old = keep.load_old;
+			s.draw_reg = keep.draw_reg; s.breaker4 = keep.breaker4;
+		}
+
 		void flattening_helper::reset(bool _enabled)
 		{
 			enabled = _enabled;
@@ -665,6 +1042,18 @@ namespace rsx
 			}
 			for (u32& s : vd1_stat) s = 0;
 			for (u32& s : vd1_pstat) s = 0;
+
+			// vanillad1: X527.17h DMERGE: with SP40=1 / 3 the flattener is on whatever the draw count and stays on (stock turns it
+			// off when it collapsed under 500 draws a frame, and on only above 2,000: neither fits a live A/B)
+			if (const u32 vd1m = vd1m_mode(); (vd1m == 1 || vd1m == 3 || vd1m == 4) && fifo_hint != optimization_hint::application_not_compatible)
+			{
+				if (!enabled)
+				{
+					rsx_log.notice("vanillad1: DMERGE: FIFO flattener on (SP40=%u)", vd1m);
+				}
+				reset(true);
+				return;
+			}
 
 			if (!enabled)
 			{
@@ -745,6 +1134,9 @@ namespace rsx
 		flatten_op flattening_helper::test(register_pair& command, const u32* regs, u64 vd1_range)
 		{
 			u32 flush_cmd = ~0u;
+			const u32 vd1m_now = vd1m_mode();                       // vanillad1: X527.17h DMERGE (SP40)
+			const bool vd1m_on = vd1m_now == 1 || vd1m_now == 3 || vd1m_now == 4; // X527.17k: 4 = 1 + index array changes
+			const bool vd1m_full = vd1m_now == 1 || vd1m_now == 4;
 			switch (const u32 reg = (command.reg >> 2))
 			{
 			case NV4097_SET_BEGIN_END:
@@ -759,6 +1151,42 @@ namespace rsx
 						// New primitive block
 						deferred_primitive = command.value;
 						vd1_last_range = (command.value == 5u) ? vd1_range : 0; // vanillad1: flatten repeat draws (P8)
+						if (vd1m_on) // X527.17h DMERGE: a run starts (the reason the last one ended was counted at its breaker)
+						{
+							vd1m_run = 1;
+							vd1m_run_pos = vd1m_pos;
+							vd1m_note_begin(false, vd1m_r_count, false, 1);
+						}
+						vd1m_barrier = vd1m_needs_full = false;
+						vd1m_clear_clause(); // X527.17j: a new clause
+					}
+					// vanillad1: X527.17h DMERGE (SP40=1 / 3): chain this draw into the open clause only by the rules above
+					// (a barrier since the END, the same primitive, the caps); else draw the clause first, as stock does
+					// when the primitive changes
+					else if (vd1m_on)
+					{
+						u32 reason = vd1m_r_count;
+						if (deferred_primitive != command.value) reason = vd1m_r_primitive;
+						else if (!vd1m_barrier || !vd1m_open_barrier) reason = vd1m_r_no_barrier; // X527.17j review 5: one inserted
+						else if (vd1m_run >= vd1m_run_cap) reason = vd1m_r_run_cap;
+						else if (vd1m_pos - vd1m_run_pos > vd1m_span_cap) reason = vd1m_r_span_cap;
+
+						if (reason == vd1m_r_count)
+						{
+							vd1m_run++;
+							vd1m_touched = true;
+							vd1m_note_begin(true, 0, !vd1m_needs_full, vd1m_run);
+							command.reg = FIFO_DISABLED_COMMAND;
+						}
+						else
+						{
+							vd1m_note_begin(false, reason, false, 1);
+							flush_cmd = command.value;
+							vd1m_run = 1;
+							vd1m_run_pos = vd1m_pos;
+							vd1_last_range = (command.value == 5u) ? vd1_range : 0;
+						}
+						vd1m_barrier = vd1m_needs_full = false;
 					}
 					// vanillad1: flatten repeat draws (P8): with the env a repeat chains only if constants came since the END, the primitive is a
 					// triangle list (no restart barriers) and the next block's draw words are one range equal to the last
@@ -789,6 +1217,8 @@ namespace rsx
 					command.reg = FIFO_DRAW_BARRIER;
 					draw_count++;
 					vd1_constants_seen = false; // vanillad1: flatten repeat draws (P8)
+					vd1m_barrier = vd1m_needs_full = false; // vanillad1: X527.17h DMERGE: what comes until the next BEGIN decides
+					vd1m_touched = vd1m_touched || vd1m_on;  // the open clause is SP40's (its later constants become barriers)
 				}
 				else
 				{
@@ -803,6 +1233,24 @@ namespace rsx
 			case NV4097_DRAW_INDEX_ARRAY:
 			{
 				// TODO: Check type
+				// vanillad1: X527.17j DMERGE review 4: the handlers set the command for the whole clause: a chained draw of the
+				// other kind draws the clause first (END, BEGIN, then this word into the new clause; the gap's barriers dangle
+				// and are replayed in order)
+				if (vd1m_on && in_begin_end && deferred_primitive)
+				{
+					if (vd1m_draw_reg && reg != vd1m_draw_reg && vd1m_run > 1)
+					{
+						g_vd1m.absorbed -= g_vd1m.absorbed > 0;
+						g_vd1m.why[vd1m_r_draw_kind]++;
+						vd1m_run = 1;
+						vd1m_run_pos = vd1m_pos;
+						flush_cmd = deferred_primitive; // vd1m_draw_reg is set to this word after the flush below
+					}
+					else if (!vd1m_draw_reg)
+					{
+						vd1m_draw_reg = reg;
+					}
+				}
 				break;
 			}
 			default:
@@ -813,6 +1261,73 @@ namespace rsx
 					{
 						// Always ignore
 						command.reg = FIFO_DISABLED_COMMAND;
+					}
+					// vanillad1: X527.17h DMERGE (SP40=1 / 3): between an END and the next BEGIN, by vd1m_classify: dropped (no
+					// effect), passed on as a barrier (the RSX is still in begin/end: the handler defers it), or the run ends here
+					// (the clause is drawn before this command is decoded: EMIT_END)
+					else if (regs && !in_begin_end && vd1m_on)
+					{
+						u32 k = vd1m_classify(reg, command.value, regs);
+						bool vd1m_cut = false; // constant data that must end the run (review 3)
+						if (k == vd1m_k_drop && vd1m_held && vd1m_is_param(reg))
+						{
+							// X527.17j review 3: the register holds its old value while a change sits in a barrier: an A -> B -> A
+							// return to A must be passed on, never dropped
+							k = reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ? vd1m_k_load : vd1m_k_vertex;
+						}
+						if (k == vd1m_k_drop && vd1m_index_held && (reg == NV4097_SET_INDEX_ARRAY_ADDRESS || reg == NV4097_SET_INDEX_ARRAY_DMA))
+						{
+							k = vd1m_k_index; // X527.17k SP40=4: the same rule for the index array registers
+						}
+						if (k == vd1m_k_constants && vd1m_load_held &&
+							std::max(regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD], vd1m_load_value) > vd1m_load_fits)
+						{
+							// X527.17j review 3: set_transform_constant clamps with the old load: end the run unless the packet
+							// fits under both
+							k = vd1m_k_load;
+							vd1m_cut = true;
+						}
+						switch (k)
+						{
+						case vd1m_k_drop:
+							command.reg = FIFO_DISABLED_COMMAND;
+							break;
+						case vd1m_k_constants:
+							vd1m_barrier = true;
+							break;
+						case vd1m_k_load:
+						case vd1m_k_vertex:
+							if (vd1m_full && !vd1m_cut)
+							{
+								vd1m_barrier = true;
+								vd1m_needs_full = true;
+								vd1m_held = true;
+								if (reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD)
+								{
+									vd1m_load_held = true;
+									vd1m_load_value = command.value;
+								}
+								break;
+							}
+							g_vd1m.why[k]++;
+							flush_cmd = 0u;
+							break;
+						case vd1m_k_index:
+							// X527.17k SP40=4: a changed index array address or DMA / type is a barrier too (vd1_set_index_array
+							// defers it in this SP40 clause; each subdraw uploads its own indices, as separate draws do)
+							if (vd1m_now == 4)
+							{
+								vd1m_barrier = true;
+								vd1m_needs_full = true;
+								vd1m_index_held = true;
+								break;
+							}
+							[[fallthrough]];
+						default:
+							g_vd1m.why[k]++;
+							flush_cmd = 0u;
+							break;
+						}
 					}
 					// vanillad1: flatten repeat draws (P8): between an END and the next BEGIN the game sends constant data and
 					// re-sends the constant load and the index array with their old values: neither
@@ -850,6 +1365,14 @@ namespace rsx
 				draw_count = 0;
 				deferred_primitive = flush_cmd;
 
+				// vanillad1: X527.17j DMERGE: the clause is drawn here: what was held in it is applied (review 3 / 4); a draw
+				// word that caused this flush is the new clause's kind
+				vd1m_clear_clause();
+				if (const u32 vd1_reg = command.reg >> 2; vd1_reg == NV4097_DRAW_ARRAYS || vd1_reg == NV4097_DRAW_INDEX_ARRAY)
+				{
+					vd1m_draw_reg = vd1_reg;
+				}
+
 				return in_begin_end ? EMIT_BARRIER : EMIT_END;
 			}
 
@@ -866,6 +1389,90 @@ namespace rsx
 	// plain packet, declined for anything else); the same loop body then runs the same handlers in the same order with the
 	// same arguments. SP18=2 = check: stock runs, and at each packet end the shadow decode's prediction is compared with what
 	// read() reads next. 0 = stock (one live-flag load a packet end).
+	// vanillad1 (X527.16g): SP42 (live, read once a run_FIFO call): a register write whose value the register already holds
+	// skips the decode and the handler when the handler is a pure state setter or there is none. MCOUNT (SP20) at the
+	// Cosmodrome's slow heading: 14.8 M of 33.9 M words per 10 s already held (7.8 M of them with a handler). Pure = the
+	// handler returns at once when the value equals the latch and does nothing else: set_surface_dirty_bit,
+	// set_surface_format (it compares the low 16 bits: equal when all 32 are), set_surface_options_dirty_bit,
+	// set_color_mask, set_stencil_op, set_aa_control, set_face_property, set_blend_equation, set_blend_factor,
+	// set_shading_mode. No handler: decode stores the same value (the latch is read only by the same word's handler, and
+	// the no-handler path raises state signals only when the latch differs). Not pure, never skipped: set_begin_end, the
+	// draws, the transform constants / program / constant load, the vertex data, set_vertex_array_offset and the base
+	// offsets (push_draw_parameter_change: a change may sit in a pending barrier, so it cannot test the latch),
+	// check_index_array_dma, the texture dirty bits (a volatile texture unit is dirtied even when equal), the shader
+	// program, labels, semaphores, notify, reports, clears, zcull, NV308A / NV3089 / NV0039, flips, user commands.
+	// The capture, the flattener, the label batching and MCOUNT run before the skip as before.
+	// 1 = skip; 2 = count only (what 1 would skip); 0 = stock. Line every 10 s: "vanillad1: HELD 10s".
+	namespace
+	{
+		struct vd1_held_stats
+		{
+			u64 words = 0, pure = 0, none = 0, last_us = 0;
+		};
+
+		vd1_held_stats s_vd1_held; // the RSX thread only
+
+		// 1 = a pure state setter, 2 = no handler, 0 = anything else
+		const std::array<u8, 0x10000 / 4>& vd1_held_table()
+		{
+			static const std::array<u8, 0x10000 / 4> table = []()
+			{
+				std::array<u8, 0x10000 / 4> t{};
+				const rsx_method_t pure[] =
+				{
+					&nv4097::set_surface_dirty_bit, &nv4097::set_surface_format, &nv4097::set_surface_options_dirty_bit,
+					&nv4097::set_color_mask, &nv4097::set_stencil_op, &nv4097::set_aa_control, &nv4097::set_face_property,
+					&nv4097::set_blend_equation, &nv4097::set_blend_factor, &nv4097::set_shading_mode,
+				};
+
+				for (usz i = 0; i < t.size(); i++)
+				{
+					if (!methods[i])
+					{
+						t[i] = 2;
+						continue;
+					}
+
+					for (const rsx_method_t p : pure)
+					{
+						if (methods[i] == p)
+						{
+							t[i] = 1;
+							break;
+						}
+					}
+				}
+
+				return t;
+			}();
+
+			return table;
+		}
+
+		void vd1_held_log(u32 mode)
+		{
+			auto& h = s_vd1_held;
+			const u64 now = get_system_time();
+
+			if (!h.last_us)
+			{
+				h.last_us = now;
+				return;
+			}
+
+			if (now - h.last_us < 10'000'000)
+			{
+				return;
+			}
+
+			const double secs = (now - h.last_us) / 1e6;
+			rsx_log.warning("vanillad1: HELD 10s: SP42=%u: words %llu, held and %s %llu (%.1f %%: pure setters %llu, no handler %llu) (%.1f s)",
+				mode, h.words, mode == 1 ? "skipped" : "skippable", h.pure + h.none, h.words ? 100. * (h.pure + h.none) / h.words : 0., h.pure, h.none, secs);
+			h = {};
+			h.last_us = now;
+		}
+	}
+
 	namespace
 	{
 		struct vd1_fchain_stats
@@ -878,6 +1485,8 @@ namespace rsx
 			u64 compared = 0; // SP18=2
 			u64 differ = 0;
 			u64 last_us = 0;
+			u64 tight_taken = 0;   // X527.17e TIGHT (SP30)
+			u64 tight_rereads = 0; // its put reads (one a run, plus one where a packet reached the kept put)
 
 			bool shadow_valid = false;
 			FIFO::register_pair shadow{};
@@ -886,6 +1495,83 @@ namespace rsx
 		};
 
 		vd1_fchain_stats s_vd1_fc;
+
+		// vanillad1: X527.17d MCOUNT (live SP20=1): what the FIFO's packets are. Per method register: packets that start
+		// on it, words written to it, words that wrote the value it already held (decode's latch would equal the value);
+		// packets by word count; how often the producer's put had moved since the last packet read it. A 10-s line, the
+		// top 20 methods by words. Counting only (nothing changes); off = one live-flag load a packet.
+		struct vd1_mc_entry
+		{
+			u32 packets, words, same;
+		};
+
+		struct vd1_mcount_stats
+		{
+			vd1_mc_entry by_reg[0x10000 / 4];
+			u64 packets, words, same, same_handled, handled, single, two_to_four, five_plus, put_moved, put_reads;
+			u64 last_us;
+		};
+
+		vd1_mcount_stats* s_vd1_mcount = nullptr;      // made at the first use (~200 KB)
+
+		vd1_mcount_stats& vd1_mc()
+		{
+			if (!s_vd1_mcount)
+			{
+				s_vd1_mcount = new vd1_mcount_stats{};
+			}
+			return *s_vd1_mcount;
+		}
+
+		void vd1_mc_packet(u32 reg, u32 count, u32 put)
+		{
+			auto& m = vd1_mc();
+			static u32 s_last_put = 0;
+			m.put_reads++;
+			m.put_moved += put != s_last_put;
+			s_last_put = put;
+			m.packets++;
+			m.by_reg[reg & 0x3fff].packets++;
+			(count <= 1 ? m.single : count <= 4 ? m.two_to_four : m.five_plus)++;
+		}
+
+		void vd1_mc_log()
+		{
+			auto& m = vd1_mc();
+			const u64 now = get_system_time();
+			if (!m.last_us)
+			{
+				m.last_us = now;
+				return;
+			}
+			if (now - m.last_us < 10'000'000)
+			{
+				return;
+			}
+			std::vector<u32> regs;
+			for (u32 r = 0; r < 0x4000; ++r)
+			{
+				if (m.by_reg[r].words || m.by_reg[r].packets)
+				{
+					regs.push_back(r);
+				}
+			}
+			std::sort(regs.begin(), regs.end(), [&](u32 a, u32 b) { return m.by_reg[a].words > m.by_reg[b].words; });
+			std::string top, name;
+			for (usz i = 0; i < regs.size() && i < 20; ++i)
+			{
+				const u32 r = regs[i];
+				const auto got = rsx::get_method_name(r, name);
+				fmt::append(top, " %s:%u/%u/%u", std::string(got.second.empty() ? std::string_view(name) : got.second),
+					m.by_reg[r].packets, m.by_reg[r].words, m.by_reg[r].same);
+			}
+			rsx_log.notice("vanillad1: MCOUNT 10s: packets %llu (1 word %llu, 2-4 %llu, 5+ %llu), words %llu, already held %llu "
+				"(of the words with a handler %llu: %llu); put had moved at %llu of %llu packet reads; %u methods; top (packets/words/held):%s",
+				m.packets, m.single, m.two_to_four, m.five_plus, m.words, m.same, m.handled, m.same_handled, m.put_moved, m.put_reads,
+				::size32(regs), top);
+			std::memset(static_cast<void*>(&m), 0, sizeof(m));
+			m.last_us = now;
+		}
 
 		void vd1_fchain_log(u32 mode)
 		{
@@ -902,9 +1588,11 @@ namespace rsx
 			}
 			using F = FIFO::FIFO_control;
 			rsx_log.notice("vanillad1: FCHAIN 10s: SP18=%u packet ends %llu, chained %llu; declined: inside a packet %llu, loop work %llu, memwatch %llu, "
-				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu",
+				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu; SP30=%u (TIGHT) chained %llu, "
+				"put reads %llu",
 				mode, s.points, s.taken, s.mid, s.thread, s.why[F::vd1_chain_memwatch], s.why[F::vd1_chain_empty], s.why[F::vd1_chain_unmapped],
-				s.why[F::vd1_chain_flow], s.why[F::vd1_chain_nop], s.why[F::vd1_chain_bounds], s.compared, s.differ);
+				s.why[F::vd1_chain_flow], s.why[F::vd1_chain_nop], s.why[F::vd1_chain_bounds], s.compared, s.differ,
+				vd1::live(vd1::lf::SP30), s.tight_taken, s.tight_rereads);
 			const bool keep_shadow = s.shadow_valid;
 			const auto shadow = s.shadow;
 			const u32 shadow_count = s.shadow_count, shadow_get = s.shadow_get;
@@ -917,8 +1605,80 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X527.18 SPLIT (live SP41, vd1_rsx_split.h): one method word before its dispatch: what kind of stop it would be for a
+	// decode thread, and (SP41=2) its trip through the queue
+	static void vd1_split_word(u32 reg, u32 value, u32 mode)
+	{
+		auto& c = vd1_split::ctr();
+		c.words++;
+		switch (reg)
+		{
+		case NV406E_SEMAPHORE_ACQUIRE: c.acquires++; break;
+		case NV406E_SEMAPHORE_RELEASE:
+		case NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE:
+		case NV4097_TEXTURE_READ_SEMAPHORE_RELEASE: c.releases++; break;
+		case NV406E_SET_REFERENCE: c.references++; break;
+		case NV4097_GET_REPORT: c.reports++; break;
+		case NV0039_BUFFER_NOTIFY:
+		case NV3089_IMAGE_IN: c.transfers++; break;
+		case GCM_FLIP_COMMAND: c.flips++; break;
+		default: break;
+		}
+
+		if (mode == 2)
+		{
+			auto& q = vd1_split::word_queue();
+			vd1_split::method_word w{};
+			if (q.push({ reg, value }) && q.pop(w))
+			{
+				c.queue_words++;
+				c.queue_differ += (w.reg != reg || w.value != value) ? 1u : 0u;
+			}
+		}
+	}
+
+	// vanillad1: X527.18 SPLIT: a run_FIFO call that dispatched methods ends; the line every 10 s
+	static void vd1_split_run_done(u64 t0)
+	{
+		auto& c = vd1_split::ctr();
+		c.fifo_tsc += utils::get_tsc() - t0;
+
+		const u64 now = get_system_time();
+		if (!c.last_log_us)
+		{
+			c.last_log_us = now;
+			return;
+		}
+		if (now - c.last_log_us < 10'000'000)
+		{
+			return;
+		}
+
+		const f64 secs = static_cast<f64>(now - c.last_log_us) / 1e6;
+		const f64 ms_per_tick = 1000. / static_cast<f64>(utils::get_tsc_freq());
+		const auto ms = [&](u64 t) { return static_cast<f64>(t) * ms_per_tick / secs; }; // ms of the thread a second
+		const u64 flush_tsc = c.flush_tsc_rsx.exchange(0);
+		const u64 flush_calls = c.flush_calls_rsx.exchange(0);
+		const f64 others = ms(c.other_tsc_sampled) * 8.; // the tick steps once per other handled word: one in 8 timed
+		rsx_log.notice("vanillad1: SPLIT 10s: SP41=%u, ms a second on the RSX thread: run_FIFO busy %.1f = draw begin/end %.1f + other handlers ~%.1f + "
+			"fetch and parse ~%.1f; index scans %.1f, vertex copies %.1f, descriptor flush %.1f (%.0f submits/s); per second: words %.0f, "
+			"acquires %.0f, releases %.0f, references %.0f, reports %.0f, transfers %.0f, flips %.0f; queue words %llu, differ %llu",
+			vd1::live(vd1::lf::SP41), ms(c.fifo_tsc), ms(c.end_tsc), others, ms(c.fifo_tsc) - ms(c.end_tsc) - others,
+			ms(c.index_tsc), ms(c.vertex_tsc), ms(flush_tsc), static_cast<f64>(flush_calls) / secs, static_cast<f64>(c.words) / secs,
+			static_cast<f64>(c.acquires) / secs, static_cast<f64>(c.releases) / secs, static_cast<f64>(c.references) / secs,
+			static_cast<f64>(c.reports) / secs, static_cast<f64>(c.transfers) / secs, static_cast<f64>(c.flips) / secs, c.queue_words, c.queue_differ);
+
+		c.fifo_tsc = c.end_tsc = c.other_tsc_sampled = c.words = c.sampled_words = c.index_tsc = c.vertex_tsc = 0;
+		c.acquires = c.releases = c.references = c.reports = c.transfers = c.flips = c.queue_words = c.queue_differ = 0;
+		c.last_log_us = now;
+	}
+
 	void thread::run_FIFO()
 	{
+		// vanillad1: X527.18 SPLIT (live SP41): this call's start; recorded only when it reaches the end of a dispatch (idle returns are not)
+		const u32 vd1_split = vd1::live(vd1::lf::SP41);
+		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
+
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
 		static u32 s_vd1_fifo_live = 0;
@@ -1219,10 +1979,92 @@ namespace rsx
 			performance_counters.idle_time += (get_system_time() - performance_counters.FIFO_idle_timestamp);
 		}
 
+		// vanillad1: X527.17d MCOUNT (SP20=1): this plain packet, and every word below
+		const bool vd1_mcount = vd1::live(vd1::lf::SP20) == 1;
+		const bool vd1_dmerge_count = FIFO::vd1m_mode() == 2; // vanillad1: X527.17h DMERGE count mode
+		if (vd1_mcount) [[unlikely]]
+		{
+			vd1_mc_packet((command.reg & 0xffff) >> 2, fifo_ctrl->get_remaining_args_count() + 1, ctrl->put & ~3);
+		}
+
 		// vanillad1: X527.17 FCHAIN (live SP18): at a packet's end (read_unsafe gave nothing), the next plain packet without leaving
 		// run_FIFO; see vd1_fchain_stats above for what makes it the same as stock's way round
+		// vanillad1: X527.17e TIGHT (live SP30), read once a run_FIFO call: 1 = the next plain packet read in place with the
+		// run's constant tests done once (profiler, Fast mode, B7) and put kept while it bounds the packets
+		// (vd1_chain_cached); on_task's per-iteration tests (cpu flags, pause lock, sync point, the 64th cycle, engine
+		// interrupt) and the puller state still checked a packet, the cycle counter stepped a packet, get released a packet.
+		// 2 = the same, get released once at the run's end (run_FIFO's own sync_get) instead of after each packet: what reads
+		// get is the guest (libgcm's wait for command space, its own polls) and, in RPCS3, is_fifo_idle (false while
+		// a run has packets left anyway), the sync point (a run never chains past a request), the FIFO restore and the
+		// debugger; a run is at most 63 packets (the 64th cycle ends it), so get trails by at most that, a few us. 3 = check:
+		// stock runs, the tight decode's prediction compared at the next read() (the FCHAIN check's counters).
+		const u32 vd1_tight = vd1::live(vd1::lf::SP30);
+		// vanillad1 (X527.16g): SP42, read once a run (see vd1_held_table)
+		const u32 vd1_held_mode = vd1::live(vd1::lf::SP42);
+		const std::array<u8, 0x10000 / 4>* vd1_held = vd1_held_mode ? &vd1_held_table() : nullptr;
+		const bool vd1_tight_run_ok = vd1_tight && !m_profiler.enabled && !g_cfg.core.rsx_fifo_accuracy && vd1::live(vd1::lf::B7) == s_vd1_fifo_live;
+		u32 vd1_put = fifo_ctrl->get_pos();     // forces the first read of put
+		auto vd1_tight_next = [&](FIFO::register_pair& next) -> bool
+		{
+			auto& s = s_vd1_fc;
+			if ((++s.points & 4095) == 0)
+			{
+				vd1_fchain_log(vd1::live(vd1::lf::SP18));
+			}
+			if (fifo_ctrl->get_remaining_args_count())
+			{
+				s.mid++;
+				return false;
+			}
+			if (!vd1_tight_run_ok || state || external_interrupt_lock || sync_point_request || (m_cycles_counter & 63) == 0 ||
+				m_eng_interrupt_mask || performance_counters.state != FIFO::state::running)
+			{
+				s.thread++;
+				return false;
+			}
+			u32 count = 0;
+			if (vd1_tight == 3)
+			{
+				FIFO::register_pair shadow{};
+				u32 put_copy = vd1_put;
+				if (const u32 why = fifo_ctrl->vd1_chain_cached(shadow, false, count, put_copy, s.tight_rereads))
+				{
+					s.why[why]++;
+					return false;
+				}
+				vd1_put = put_copy;
+				s.shadow_valid = true;
+				s.shadow = shadow;
+				s.shadow_count = count;
+				s.shadow_get = fifo_ctrl->get_pos();
+				return false;
+			}
+			if (vd1_tight == 1)
+			{
+				fifo_ctrl->sync_get();
+			}
+			if (const u32 why = fifo_ctrl->vd1_chain_cached(next, true, count, vd1_put, s.tight_rereads))
+			{
+				s.why[why]++;
+				return false;
+			}
+			m_cycles_counter++;
+			s.taken++;
+			s.tight_taken++;
+			if (vd1_mcount) [[unlikely]]
+			{
+				vd1_mc_packet((next.reg & 0xffff) >> 2, count, ctrl->put & ~3);
+			}
+			return true;
+		};
+
 		auto vd1_fchain_next = [&](FIFO::register_pair& next) -> bool
 		{
+			if (vd1_tight) [[unlikely]]
+			{
+				return vd1_tight_next(next);
+			}
+
 			const u32 mode = vd1::live(vd1::lf::SP18);
 			if (!mode)
 			{
@@ -1279,6 +2121,10 @@ namespace rsx
 
 			m_cycles_counter++;
 			s.taken++;
+			if (vd1_mcount) [[unlikely]]          // X527.17d MCOUNT: a chained packet is a packet too
+			{
+				vd1_mc_packet((next.reg & 0xffff) >> 2, count, ctrl->put & ~3);
+			}
 			return true;
 		};
 
@@ -1349,7 +2195,19 @@ namespace rsx
 			{
 				// vanillad1: flatten repeat draws (P8): at a BEGIN, look ahead at the block's draw words (one contiguous range or none)
 				const bool vd1_begin = FIFO::vd1_flatten_enabled() && (command.reg >> 2) == NV4097_SET_BEGIN_END && command.value;
-				switch(m_flattener.test(command, m_ctx->register_state->registers.data(), vd1_begin ? vd1_peek_range() : 0))
+				m_flattener.vd1m_pos = fifo_ctrl->get_pos(); // vanillad1: X527.17h DMERGE: the run's FIFO span
+				if ((command.reg >> 2) == NV4097_SET_BEGIN_END && command.value && in_begin_end) [[unlikely]]
+				{
+					// X527.17j review 5: a BEGIN the flattener may chain: did the gap's writes insert a barrier into the open clause
+					m_flattener.vd1m_open_barrier = method_registers.current_draw_clause.vd1_ends_with_barrier();
+				}
+				const auto vd1_op = m_flattener.test(command, m_ctx->register_state->registers.data(), vd1_begin ? vd1_peek_range() : 0);
+				if (m_flattener.vd1m_take_touched()) [[unlikely]]
+				{
+					// X527.17h DMERGE: the open clause is SP40's (stage 1's replay rules apply to it); before an EMIT_END draws it
+					method_registers.current_draw_clause.vd1_dmerge = true;
+				}
+				switch (vd1_op)
 				{
 				case FIFO::NOTHING:
 				{
@@ -1398,6 +2256,55 @@ namespace rsx
 				vd1_label_note(reg == NV406E_SET_REFERENCE ? 'R' : 'A', fifo_ctrl->get_pos(), value);
 			}
 
+			if (vd1_mcount) [[unlikely]]          // X527.17d MCOUNT: the word, and whether the register held it already
+			{
+				auto& m = vd1_mc();
+				auto& e = m.by_reg[reg & 0x3fff];
+				const bool held = m_ctx->register_state->registers[reg] == value;
+				const bool handled = methods[reg] != nullptr;
+				e.words++;
+				e.same += held;
+				m.words++;
+				m.same += held;
+				m.handled += handled;
+				m.same_handled += held && handled;
+				if ((m.words & 0xffff) == 0)
+				{
+					vd1_mc_log();
+				}
+			}
+
+			if (vd1_dmerge_count) [[unlikely]]    // X527.17h DMERGE SP40=2: what SP40=1 would chain, from the plain stream
+			{
+				FIFO::vd1m_observe(reg, value, m_ctx->register_state->registers.data(), fifo_ctrl->get_pos());
+			}
+
+			if (vd1_split) [[unlikely]]
+			{
+				vd1_split_word(reg, value, vd1_split); // vanillad1: X527.18 SPLIT (SP41)
+			}
+
+			// vanillad1 (X527.16g): SP42: an already held value to a pure setter or a register without a handler
+			if (vd1_held) [[unlikely]]
+			{
+				auto& h = s_vd1_held;
+
+				if ((++h.words & 0xffff) == 0)
+				{
+					vd1_held_log(vd1_held_mode);
+				}
+
+				if (const u8 kind = (*vd1_held)[reg]; kind && m_ctx->register_state->registers[reg] == value)
+				{
+					(kind == 1 ? h.pure : h.none)++;
+
+					if (vd1_held_mode == 1)
+					{
+						continue;
+					}
+				}
+			}
+
 			m_ctx->register_state->decode(reg, value);
 
 			if (auto method = methods[reg])
@@ -1407,6 +2314,21 @@ namespace rsx
 					const u64 vd1_t0 = get_system_time();
 					method(m_ctx, reg, value);
 					m_frame_stats.vd1_methods += static_cast<s64>(get_system_time() - vd1_t0);
+				}
+				else if (vd1_split) [[unlikely]]
+				{
+					// vanillad1: X527.18 SPLIT (SP41): the draw's begin / end always timed, every other handler one word in 8
+					auto& c = vd1_split::ctr();
+					const bool draw = reg == NV4097_SET_BEGIN_END;
+					const bool timed = draw || (++c.sample_tick & 7u) == 0;
+					const u64 t0 = timed ? utils::get_tsc() : 0;
+					method(m_ctx, reg, value);
+					if (timed)
+					{
+						const u64 d = utils::get_tsc() - t0;
+						if (draw) c.end_tsc += d;
+						else { c.other_tsc_sampled += d; c.sampled_words++; }
+					}
 				}
 				else
 				{
@@ -1428,5 +2350,10 @@ namespace rsx
 		while (fifo_ctrl->read_unsafe(command) || vd1_fchain_next(command)); // vanillad1: X527.17 FCHAIN (SP18)
 
 		fifo_ctrl->sync_get();
+
+		if (vd1_split) [[unlikely]]
+		{
+			vd1_split_run_done(vd1_split_t0); // vanillad1: X527.18 SPLIT (SP41)
+		}
 	}
 }

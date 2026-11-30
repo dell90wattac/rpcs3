@@ -95,12 +95,22 @@ namespace rsx
 			if (RSX(ctx)->in_begin_end && !REGS(ctx)->current_draw_clause.empty())
 			{
 				// Updating constants mid-draw is messy. Defer the writes
-				REGS(ctx)->current_draw_clause.insert_command_barrier(
-					rsx::transform_constant_update_barrier,
-					RSX(ctx)->fifo_ctrl->get_pos(),
-					rcount,
-					reg - NV4097_SET_TRANSFORM_CONSTANT
-				);
+				if (REGS(ctx)->current_draw_clause.vd1_dmerge) [[unlikely]]
+				{
+					// vanillad1: X527.17j DMERGE review 2: an SP40 clause keeps its own copy of the words (the producer may reuse
+					// this FIFO space before the clause is drawn, up to 64 draws later)
+					REGS(ctx)->current_draw_clause.vd1_insert_constants_copy(
+						RSX(ctx)->fifo_ctrl->get_current_arg_ptr(rcount), rcount, reg - NV4097_SET_TRANSFORM_CONSTANT);
+				}
+				else
+				{
+					REGS(ctx)->current_draw_clause.insert_command_barrier(
+						rsx::transform_constant_update_barrier,
+						RSX(ctx)->fifo_ctrl->get_pos(),
+						rcount,
+						reg - NV4097_SET_TRANSFORM_CONSTANT
+					);
+				}
 
 				RSX(ctx)->fifo_ctrl->skip_methods(rcount - 1);
 				return;
@@ -426,7 +436,22 @@ namespace rsx
 				RSX(ctx)->recover_fifo();
 
 				rsx_log.error("Invalid NV4097_SET_INDEX_ARRAY_DMA value: 0x%x", arg);
+				return;
 			}
+
+			vd1_set_index_array(ctx, reg, arg); // vanillad1: X527.17k DMERGE SP40=4
+		}
+
+		// vanillad1: X527.17k DMERGE SP40=4: in a clause SP40 built, a change of the index array (address, or DMA / type) while
+		// the RSX is still in begin/end (the flattener chained across it) is deferred as a barrier, as the vertex offsets are:
+		// the register keeps its value until the subdraw that follows the change. Any other clause: nothing (stock)
+		void vd1_set_index_array(context* ctx, u32 reg, u32 arg)
+		{
+			if (!RSX(ctx)->in_begin_end || !REGS(ctx)->current_draw_clause.vd1_dmerge) [[likely]]
+			{
+				return;
+			}
+			util::push_draw_parameter_change(ctx, vd1_index_array_barrier, reg, arg, 0, reg == NV4097_SET_INDEX_ARRAY_DMA ? 1 : 0);
 		}
 
 		///// Drawing

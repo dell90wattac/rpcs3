@@ -4,6 +4,7 @@
 #include "Emu/RSX/gcm_enums.h"
 
 #include <span>
+#include <utility>
 
 struct RsxDmaControl;
 
@@ -69,6 +70,15 @@ namespace rsx
 		// d = dropping unchanged registers, c = chaining of repeat blocks
 		bool vd1_flatten_off(char what);
 
+		// vanillad1: X527.17h DMERGE (live SP40): 0 = stock; 1 = runs of draws that differ only in transform constants, a
+		// changed constant load, vertex data offsets / bases chained into one clause (each draw its own subdraw, the changes
+		// as barriers between them); 3 = constants only (a changed load or vertex offset ends the run); 2 = count only
+		// (vd1m_observe: what 1 would chain, nothing changed); 4 = 1 + index array address / DMA changes (X527.17k: barriers
+		// replayed per subdraw, nv4097 vd1_set_index_array). RSXFIFO.cpp has the rules and the 10-s line.
+		u32 vd1m_mode();
+		void vd1m_observe(u32 reg, u32 value, const u32* regs, u32 pos);
+		void vd1m_log();
+
 		class flattening_helper
 		{
 			enum register_props : u8
@@ -126,6 +136,22 @@ namespace rsx
 			u32  num_collapsed = 0;
 			optimization_hint fifo_hint = unknown;
 
+			// vanillad1: X527.17h DMERGE (live SP40, RSXFIFO.cpp vd1m_*): the run of draws the flattener holds open under SP40
+			bool vd1m_barrier = false;     // an execution barrier (constants, a changed constant load or vertex offset) since the END
+			bool vd1m_needs_full = false;  // of them a changed constant load or vertex offset (SP40=1 only)
+			u32 vd1m_run = 0;              // draws in the open run
+			u32 vd1m_run_pos = 0;          // FIFO position of the run's first BEGIN
+			bool vd1m_touched = false;     // SP40 deferred an END or chained a BEGIN: run_FIFO marks the open clause
+			// X527.17j review (agent 20) 3: a constant load / vertex offset / base change was deferred in the open clause, so those
+			// registers hold their old values until it is drawn (push_draw_parameter_change's rollback): never "same, drop"
+			bool vd1m_held = false;
+			bool vd1m_load_held = false;   // of them the constant load, its pending value:
+			u32 vd1m_load_value = 0;
+			u32 vd1m_draw_reg = 0;         // review 4: the open clause's DRAW_ARRAYS / DRAW_INDEX_ARRAY (0: none yet)
+			bool vd1m_index_held = false;  // X527.17k SP40=4: an index array change was deferred in the open clause
+
+			void vd1m_clear_clause() { vd1m_held = vd1m_load_held = vd1m_index_held = false; vd1m_draw_reg = 0; }
+
 			void reset(bool _enabled);
 
 		public:
@@ -140,6 +166,10 @@ namespace rsx
 			void evaluate_performance(u32 total_draw_count);
 			void vd1_peek_fail(u32 why, u32 a, u32 b, u32 c);
 			inline flatten_op test(register_pair& command, const u32* regs = nullptr, u64 vd1_range = 0);
+
+			u32 vd1m_pos = 0;              // vanillad1: X527.17h DMERGE: the FIFO position of the command test() looks at (run_FIFO sets it)
+			bool vd1m_open_barrier = false; // X527.17j review 5: at a BEGIN, the open clause ends in a barrier's empty range (run_FIFO sets it)
+			bool vd1m_take_touched() { return std::exchange(vd1m_touched, false); }
 		};
 
 		class FIFO_control
@@ -205,6 +235,9 @@ namespace rsx
 				vd1_chain_reasons
 			};
 			u32 vd1_chain(register_pair& data, bool commit, u32& count);
+			// vanillad1: X527.17e TIGHT (live SP30): vd1_chain with put read once and kept while it bounds the packets
+			// (`put` is the caller's copy; read again only when a packet would reach it; rereads counts those reads)
+			u32 vd1_chain_cached(register_pair& data, bool commit, u32& count, u32& put, u64& rereads);
 		};
 	}
 }

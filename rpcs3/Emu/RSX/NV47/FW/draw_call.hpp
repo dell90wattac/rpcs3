@@ -6,6 +6,8 @@
 #include "Emu/RSX/gcm_enums.h"
 #include "util/logs.hpp"
 
+#include <span>
+
 namespace rsx
 {
 	struct instanced_draw_config_t
@@ -77,6 +79,28 @@ namespace rsx
 		bool primitive_barrier_enable{};   // Set once to signal that a primitive restart barrier can be inserted
 		bool is_rendering{};               // Set while we're actually pushing the draw calls to host GPU
 		bool is_trivial_instanced_draw{};  // Set if the draw call can be executed on the host GPU as a single instanced draw.
+		bool vd1_dmerge{};                 // vanillad1: X527.17h DMERGE (SP40): this clause was built by SP40's chaining (reset() clears it)
+
+		// vanillad1: X527.17j DMERGE review (agent 20) 2: an SP40 clause's constant barriers own a copy of their words (the FIFO
+		// they came from may be reused by the producer before the clause is drawn); arg0 = vd1_copied_bit | offset in here
+		static constexpr u32 vd1_copied_bit = 0x80000000u;
+		rsx::simple_array<u32> vd1_constant_store{};
+		void vd1_insert_constants_copy(std::span<const u32> words, u32 count, u32 register_index);
+
+		// X527.17j review 5: the open clause ends in the empty range an execution barrier opens (the next draw starts its own pass)
+		bool vd1_ends_with_barrier() const { return !draw_command_ranges.empty() && draw_command_ranges.back().count == 0; }
+
+		// vanillad1: X527.21 OFFSCREEN (SP48): the clause's only subdraw (one range, at most the empty range of a dangling
+		// execution barrier after it: the registers at end() are then that subdraw's), else null
+		const draw_range_t* vd1_only_range() const
+		{
+			const usz n = draw_command_ranges.size();
+			if ((n == 1 || (n == 2 && draw_command_ranges[1].count == 0)) && draw_command_ranges[0].count != 0)
+			{
+				return &draw_command_ranges[0];
+			}
+			return nullptr;
+		}
 
 		rsx::simple_array<u32> inline_vertex_array{};
 

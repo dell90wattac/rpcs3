@@ -2235,6 +2235,34 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 #endif
 		// TODO: Tune for other non windows operating sytems
 
+#ifndef __linux__
+		// vanillad1 (X527.16c): SP27=n (live), the usleep's precise path ("Usleep Only" or "All Timers") made as exact as the host
+		// allows. Stock: an OS wait on whole 0.5 ms quanta (the 0.5 ms host timer can carry its wake up to a quantum past the
+		// deadline), then a yield loop (a yield that hands the core to another ready thread can come back late). SP27: the OS
+		// wait stops one quantum early (none when under two quanta remain), the loop yields as stock, and the last n us
+		// (capped at 500) are a pause spin, which never gives the core away. It only ends nearer the asked time, never before
+		// it. The spin costs a host core for those n us. SP26 counts the result (sys_timer.cpp). 0 = stock.
+		if (const u32 vd1_tail = is_usleep ? std::min<u32>(vd1::live(vd1::lf::SP27), 500) : 0;
+			vd1_tail && g_cfg.core.sleep_timers_accuracy >= sleep_timers_accuracy_level::_usleep) [[unlikely]]
+		{
+			if (remaining > 2 * host_min_quantum)
+			{
+				wait_for(remaining - remaining % host_min_quantum - host_min_quantum);
+			}
+			else if (remaining <= vd1_tail)
+			{
+				busy_wait(300);
+			}
+			else
+			{
+				std::this_thread::yield();
+			}
+
+			passed = get_system_time() - start_time;
+			continue;
+		}
+#endif
+
 		if (g_cfg.core.sleep_timers_accuracy < (is_usleep ? sleep_timers_accuracy_level::_usleep : sleep_timers_accuracy_level::_all_timers))
 		{
 			wait_for(remaining);
@@ -2436,7 +2464,7 @@ void lv2_obj::notify_all() noexcept
 // mutex), then a kernel sleep whose wake costs 5-100 us (re/notes/X527/sys_2026-11-29/wait_wake_audit.md). PPUSPIN=n spins
 // until the thread is signalled or n us have passed (capped at 2000), then sleeps as stock. The thread is already off the lv2
 // run queue while it spins (lv2_obj::sleep ran under the object's lock), so the guest sees only how soon its wake lands; the
-// host core stays busy meanwhile (the sibling thread's cost). A stop or pause ends the spin. 0 = stock.
+// host core stays busy meanwhile (the sibling thread's cost). A stop or a debugger pause ends the spin. 0 = stock.
 // 10-s line "vanillad1: ppuspin 10s": spins, of them signalled in the spin (a host sleep avoided), the time spun.
 namespace vd1
 {
@@ -2472,7 +2500,8 @@ namespace vd1
 				break;
 			}
 
-			if (::is_stopped(state) || ::is_paused(state))
+			// Not is_paused: lv2_obj::sleep has set cpu_flag::suspend on the waiting thread (X527.16b fix: every spin ended at once)
+			if (::is_stopped(state) || state & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause))
 			{
 				break;
 			}

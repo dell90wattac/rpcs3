@@ -1086,9 +1086,14 @@ namespace rsx
 		/**
 		 * Helpers
 		 */
-		inline void update_cache_tag()
+		// vanillad1: X527.15 SP21: why the tag moved (counted while SP5 is on; the "tsmemo 10s" line): 0 other, 1 flush_set,
+		// 2 invalidate, 3 lock_memory_region, 4 a new section, 5-7 blits, 8 a new texture, 9 a DMA-only section
+		std::array<atomic_t<u32>, 10> m_vd1_tag_why{};
+
+		inline void update_cache_tag(u32 vd1_why = 0)
 		{
 			m_cache_update_tag = rsx::get_shared_tag();
+			if (vd1::live(vd1::lf::SP5)) [[unlikely]] m_vd1_tag_why[vd1_why < 10 ? vd1_why : 0]++;
 		}
 
 		template <typename CharT, usz N, typename... Args>
@@ -1269,7 +1274,7 @@ namespace rsx
 			}
 
 			data.flushed = true;
-			update_cache_tag();
+			update_cache_tag(1);
 		}
 
 
@@ -1506,6 +1511,22 @@ namespace rsx
 
 
 		//Invalidate range base implementation
+		// vanillad1: X527.15 SP24: the invalidation running on this thread, for the vertex watches' dirty counters
+		static u32 vd1_vx_cause_of(const invalidation_cause& c)
+		{
+			if (!c.valid()) return 5;
+			if (c == invalidation_cause::committed_as_fbo || c == invalidation_cause::superseded_by_fbo) return 3;
+			if (c == invalidation_cause::unmap) return 4;
+			return c.is_read() ? 2 : 1;
+		}
+
+		struct vd1_vx_cause_scope
+		{
+			u32 saved;
+			explicit vd1_vx_cause_scope(u32 c) : saved(rsx::g_vd1_vx_cause) { rsx::g_vd1_vx_cause = c; }
+			~vd1_vx_cause_scope() { rsx::g_vd1_vx_cause = saved; }
+		};
+
 		template <typename ...Args>
 		thrashed_set invalidate_range_impl_base(
 			commandbuffer_type& cmd,
@@ -1514,6 +1535,7 @@ namespace rsx
 			std::function<void()> on_data_transfer_completed = {},
 			Args&&... extras)
 		{
+			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(cause)); // vanillad1: X527.15 SP24
 #ifdef TEXTURE_CACHE_DEBUG
 			// Check that the cache has the correct protections
 			tex_cache_checker.verify();
@@ -1611,7 +1633,7 @@ namespace rsx
 
 
 			// Decide which sections to flush, unprotect, and exclude
-			update_cache_tag();
+			update_cache_tag(2);
 
 			for (auto &obj : trampled_set.sections)
 			{
@@ -1850,7 +1872,7 @@ namespace rsx
 				}
 			}
 
-			update_cache_tag();
+			update_cache_tag(3);
 
 #ifdef TEXTURE_CACHE_DEBUG
 			// Check that the cache makes sense
@@ -2371,6 +2393,11 @@ namespace rsx
 			// Try to find match in block
 			for (auto &tex : block)
 			{
+				if (tex.get_context() == texture_upload_context::vd1_vertex) [[unlikely]]
+				{
+					continue; // vanillad1: X527.15 SP24: the vertex watches are never handed out as textures or surfaces
+				}
+
 				if (tex.matches(range))
 				{
 					// We must validate
@@ -2467,7 +2494,7 @@ namespace rsx
 			}
 
 			// Create and return a new section
-			update_cache_tag();
+			update_cache_tag(4);
 			auto tex = &block.create_section();
 			return tex;
 		}
@@ -2633,6 +2660,7 @@ namespace rsx
 		{
 			vd1_wait_cache_mutex(true);
 			std::lock_guard lock(m_cache_mutex);
+			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(data.cause)); // vanillad1: X527.15 SP24
 
 			AUDIT(data.cause.deferred_flush());
 			AUDIT(!data.flushed);
@@ -2858,6 +2886,19 @@ namespace rsx
 		// the game's read finds current, unprotected memory. Only a page whose every locked section is a synchronized,
 		// clean, flush_once render target inside it; anything else is left to its fault. RSX thread only.
 		u32 vd1_rb32_stats[5]{}; // pages queued, submits, pages written back, pages that would be (check mode), pages declined
+
+		// vanillad1: X527.14i RMEMO: the cache's update tag (every classification, flush, lock and new section moves it)
+		u64 vd1_cache_tag() const
+		{
+			return m_cache_update_tag.load();
+		}
+
+		// vanillad1: X527.14j RMEMO: the epoch of the 1 MiB block holding addr (X527.15's vd1_epoch: a section there made
+		// clean, reset or given resources, e.g. a texture replacement's new image, without the update tag moving)
+		u64 vd1_block_epoch(u32 addr)
+		{
+			return m_storage.block_for(addr).vd1_epoch.load();
+		}
 
 		void vd1_rb32_queue(u32 page)
 		{
@@ -3210,6 +3251,74 @@ namespace rsx
 			}
 		}
 
+		// vanillad1: X527.15 SP24 (live): the vertex reuse's watches (VKVertexBuffers.cpp; re/notes/X527.15/vertex_reuse.md).
+		// A 64 KiB range under a section of context vd1_vertex (no image, never looked up), protected read-only by the cache
+		// itself, counted in read_only_range so the cache's fault handler owns writes there: a write fault, a surface committed
+		// over it or a write-back beside it discard it like any read-only section. Refused (nullptr): pages not all mapped and
+		// writable (another section already guards them), or a locked no-access section in the range (read-only would loosen it).
+		section_storage_type* vd1_vx_arm(u32 base, u32 length, u32& conflicts)
+		{
+			const auto range = address_range32::start_length(base, length);
+			if (!vm::check_addr(base, static_cast<u8>(vm::page_readable | vm::page_writable), length))
+			{
+				conflicts++;
+				return nullptr;
+			}
+
+			vd1_wait_cache_mutex(true);
+			std::lock_guard lock(m_cache_mutex);
+
+			for (auto It = m_storage.range_begin(range, rsx::section_bounds::locked_range, true); It != m_storage.range_end(); It++)
+			{
+				if ((*It).get_protection() == utils::protection::no)
+				{
+					conflicts++;
+					return nullptr;
+				}
+			}
+
+			auto& block = m_storage.block_for(range);
+			section_storage_type* sec = nullptr;
+			for (auto& tex : block)
+			{
+				if (tex.get_context() == texture_upload_context::vd1_vertex && !tex.is_locked() && tex.get_section_range() == range)
+				{
+					sec = &tex;
+					break;
+				}
+			}
+
+			if (!sec)
+			{
+				update_cache_tag(4);
+				sec = &block.create_section();
+			}
+
+			sec->reset(range);
+			sec->set_context(texture_upload_context::vd1_vertex);
+			sec->protect(utils::protection::ro);
+			sec->set_dirty(false);
+			read_only_range = sec->get_min_max(read_only_range, rsx::section_bounds::locked_range);
+			update_cache_tag(0);
+			return sec;
+		}
+
+		// Still ours, armed and unwritten (the caller holds vd1_vx_lock())
+		static bool vd1_vx_clean(const section_storage_type* sec, u32 base, u32 length)
+		{
+			return sec && sec->get_context() == texture_upload_context::vd1_vertex && sec->is_locked() && !sec->is_dirty() &&
+				sec->get_section_base() == base && sec->get_section_size() == length;
+		}
+
+		// A reader lock on the cache for a run of vd1_vx_clean calls
+		template <typename F>
+		void vd1_vx_locked(F&& f)
+		{
+			vd1_wait_cache_mutex(false);
+			reader_lock lock(m_cache_mutex);
+			f();
+		}
+
 		// vanillad1: X527.15 SP6 / SP7 / SP8 (live, the conversion memo): a view made from one surface by a copy or a blit
 		// (copy_image_static / _dynamic, blit_image_static, atlas_gather with one section) into X32_FLOAT (SP6), RGBA FP16 (SP7)
 		// or Y16X16 FP16 (SP8) is kept for the frame with the source's content version (render_target_descriptor::vd1_version:
@@ -3546,11 +3655,12 @@ namespace rsx
 			u16 width = 0, height = 0, depth = 0;
 			section_storage_type* sec = nullptr;
 		};
-		std::array<vd1_tsm_entry_t, 512> m_vd1_tsm{};
+		std::array<vd1_tsm_entry_t, 4096> m_vd1_tsm{}; // X527.15 SP5 build 3: 4,096 slots, a multiplicative hash (512 by address bits collided)
 		section_storage_type* m_vd1_tsm_last = nullptr; // the section the stock search returned directly (local hit), or null
 		struct vd1_tsm_stats_t
 		{
 			u32 calls = 0, eligible = 0, hits = 0, stored = 0, old_tag = 0, failed_check = 0, compared = 0, different = 0;
+			u32 eligible_c = 0, hits_c = 0; // vanillad1: X527.15 SP21: of them, compressed formats
 			u64 last_ms = 0;
 		} m_vd1_tsm_stats{};
 
@@ -3582,9 +3692,14 @@ namespace rsx
 				}
 				else if (now - st.last_ms >= 10'000)
 				{
-					rsx_log.notice("vanillad1: tsmemo 10s: SP5=%u lookups %u, could be remembered %u, taken from the memo %u, stored %u, "
-						"cache changed since %u, failed the checks %u; =2 compared %u, different %u",
-						vd1_mode, st.calls, st.eligible, st.hits, st.stored, st.old_tag, st.failed_check, st.compared, st.different);
+					auto& w = m_vd1_tag_why;
+					rsx_log.notice("vanillad1: tsmemo 10s: SP5=%u SP21=%u lookups %u, could be remembered %u (compressed %u), taken from the memo %u "
+						"(compressed %u), stored %u, cache changed since %u, failed the checks %u; =2 compared %u, different %u; the cache tag "
+						"moved by: flush %u, invalidate %u, lock_memory_region %u, new section %u, blits %u/%u/%u, new texture %u, DMA section %u, other %u",
+						vd1_mode, vd1::live(vd1::lf::SP21), st.calls, st.eligible, st.eligible_c, st.hits, st.hits_c, st.stored, st.old_tag,
+						st.failed_check, st.compared, st.different, w[1].load(), w[2].load(), w[3].load(), w[4].load(), w[5].load(), w[6].load(),
+						w[7].load(), w[8].load(), w[9].load(), w[0].load());
+					for (auto& c : w) c = 0;
 					st = {};
 					st.last_ms = now;
 				}
@@ -3600,11 +3715,20 @@ namespace rsx
 			}
 			st.eligible++;
 
+			// vanillad1: X527.15 SP21 (live): a compressed format's walk reads only the sections its address's 1 MiB block owns, so
+			// its memo holds while that block's epoch does (vd1_epoch: a section there made clean, reset or given resources), not
+			// the whole cache's update tag (which every invalidation, lock and blit anywhere moves). Others keep the global tag.
+			const bool vd1_blockv = vd1_compressed && vd1::live(vd1::lf::SP21);
+			if (vd1_compressed) st.eligible_c++;
 			const u32 vd1_bits = (vd1_compressed ? 1u : 0u) | (attr.swizzled ? 2u : 0u) | ((options.lookup_mask & 0xffu) << 8) |
-				(static_cast<u32>(extended_dimension) << 16);
+				(static_cast<u32>(extended_dimension) << 16) | (vd1_blockv ? (1u << 24) : 0u);
 			const u32 vd1_len = memory_range.length();
-			auto& e = m_vd1_tsm[((attr.address >> 4) ^ (attr.address >> 13) ^ attr.gcm_format ^ (u32{attr.width} << 3)) & 511u];
-			const u64 vd1_tag = m_cache_update_tag.load();
+			auto& e = m_vd1_tsm[static_cast<u32>(((u64{attr.address} ^ (u64{attr.gcm_format} << 32) ^ (u64{attr.width} << 40) ^ (u64{attr.height} << 52) ^ u64{vd1_bits} * 0x51ED27u) * 0x9E3779B97F4A7C15ull) >> 52) & 4095u];
+			auto vd1_validity = [&]() -> u64
+			{
+				return vd1_blockv ? m_storage.block_for(attr.address).vd1_epoch.load() : m_cache_update_tag.load();
+			};
+			const u64 vd1_tag = vd1_validity();
 			const bool vd1_key_same = e.tag && e.address == attr.address && e.format == attr.gcm_format && e.pitch == attr.pitch &&
 				e.range_len == vd1_len && e.bits == vd1_bits && e.width == attr.width && e.height == attr.height && e.depth == attr.depth;
 
@@ -3629,6 +3753,7 @@ namespace rsx
 			if (vd1_sec && vd1_mode == 1)
 			{
 				st.hits++;
+				if (vd1_compressed) st.hits_c++;
 				return
 				{
 					vd1_sec->get_view(remap),
@@ -3649,10 +3774,10 @@ namespace rsx
 				if (m_vd1_tsm_last != vd1_sec) st.different++;
 			}
 
-			if (m_vd1_tsm_last && m_cache_update_tag.load() == vd1_tag)
+			if (m_vd1_tsm_last && vd1_validity() == vd1_tag)
 			{
 				e = { vd1_tag, attr.address, attr.gcm_format, attr.pitch, vd1_len, vd1_bits, attr.width, attr.height, attr.depth, m_vd1_tsm_last };
-				st.stored++;
+				if (m_vd1_tsm_last != vd1_sec) st.stored++; // =2: a would-be hit (counted in "compared") is not a new store
 			}
 			else if (vd1_key_same)
 			{
@@ -5043,7 +5168,7 @@ namespace rsx
 
 				cached_dest->reprotect(utils::protection::no, { mem_offset, dst_payload_length });
 				cached_dest->touch(m_cache_update_tag);
-				update_cache_tag();
+				update_cache_tag(5);
 
 				// Set swizzle flag
 				cached_dest->set_swizzled(raster_type == rsx::surface_raster_type::swizzle || dst.swizzled);
@@ -5087,7 +5212,7 @@ namespace rsx
 						}
 
 						section.touch(m_cache_update_tag);
-						update_cache_tag();
+						update_cache_tag(6);
 
 						ensure(!dest_section, "More than one section matches our surface!");
 						dest_section = &section;
@@ -5265,7 +5390,7 @@ namespace rsx
 
 			if (update_tag)
 			{
-				update_cache_tag();
+				update_cache_tag(7);
 			}
 
 			m_flush_always_update_timestamp = m_cache_update_tag.load();

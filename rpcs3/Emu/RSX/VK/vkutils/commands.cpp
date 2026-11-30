@@ -209,14 +209,31 @@ namespace vk
 		const u32 num_sets = ::size32(sets);
 		ensure(num_sets <= 2);
 
-		if (dynamic_offsets.empty() &&
-			!memcmp(sets.data(), m_bound_descriptor_sets.data(), sets.size_bytes()))
+		const bool same_sets = !memcmp(sets.data(), m_bound_descriptor_sets.data(), sets.size_bytes());
+		if (same_sets && dynamic_offsets.empty())
+		{
+			return;
+		}
+
+		// vanillad1: X527.17c DYNUBO: the same sets with the same dynamic offsets as the last bind are bound already
+		const u32 n = ::size32(dynamic_offsets);
+		if (same_sets && n <= m_vd1_bound_offsets.size() && n == m_vd1_bound_offsets_n &&
+			!memcmp(dynamic_offsets.data(), m_vd1_bound_offsets.data(), dynamic_offsets.size_bytes()))
 		{
 			return;
 		}
 
 		std::memcpy(m_bound_descriptor_sets.data(), sets.data(), sets.size_bytes());
-		vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, 0, num_sets, sets.data(), ::size32(dynamic_offsets), dynamic_offsets.data());
+		if (n <= m_vd1_bound_offsets.size())
+		{
+			std::memcpy(m_vd1_bound_offsets.data(), dynamic_offsets.data(), dynamic_offsets.size_bytes());
+			m_vd1_bound_offsets_n = n;
+		}
+		else
+		{
+			m_vd1_bound_offsets_n = umax;
+		}
+		vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, 0, num_sets, sets.data(), n, dynamic_offsets.data());
 	}
 
 	void command_buffer::bind_descriptor_sets(
@@ -233,6 +250,7 @@ namespace vk
 		}
 
 		std::memcpy(m_bound_descriptor_sets.data(), sets.data(), sets.size_bytes());
+		m_vd1_bound_offsets_n = 0; // vanillad1: X527.17c DYNUBO: bound with no dynamic offsets
 		vkCmdBindDescriptorSets(commands, bind_point, pipe_layout, 0, num_sets, sets.data(), 0, nullptr);
 	}
 }

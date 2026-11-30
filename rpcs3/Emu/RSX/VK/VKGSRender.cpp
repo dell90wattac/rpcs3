@@ -864,6 +864,8 @@ VKGSRender::~VKGSRender()
 
 	m_persistent_attribute_storage.reset();
 	m_volatile_attribute_storage.reset();
+	m_vd1_vx_bind = nullptr;
+	vd1_vx_shutdown(); // vanillad1: X527.15 SP24: the slot buffer and its view, before the device goes
 
 	// Upscaler (references some global resources)
 	m_upscaler.reset();
@@ -1334,13 +1336,19 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 		// vanillad1: X527.14 TCWAIT (live): 1 = copies already submitted are waited for here, outside the exclusive cache lock
 		// (another thread before its flush request; the RSX thread below, after its own submit); 2 = check mode: stock runs, a
 		// flush_all entered with a copy still running is counted and timed (the lock held across a GPU wait). 0 = stock.
+		// X527.14c: build 9f0322e0 measured 1 at -1.5 % (Gatehouse, 100 %). The cause: another thread's pre-wait ran before the
+		// stock path's vm::temporary_unlock below, so a PPU (job #1: its 32x1 copies are submitted early with RB32, so the pre-wait
+		// engaged) waited milliseconds still holding its vm lock, and every vm::writer_lock (the SPUs' heavy reservation stores)
+		// spun on it (it flags each locked PPU with cpu_flag::memory and waits); stock waits only after the unlock. Now 1 unlocks
+		// first, and a moved cache tag no longer ends the wait (keep_on_retag). 3 = the RSX thread's pre-wait only.
 		const u32 vd1_tcw_mode = vd1::live(vd1::lf::TCWAIT);
 		bool vd1_tcw_would = false;
 
 		if (vd1_tcw_mode == 1 && !is_current_thread())
 		{
+			vm::temporary_unlock(); // as the stock path does before its flush request (a no-op there afterwards)
 			const u64 vd1_tw = utils::get_tsc();
-			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us);
+			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us, true);
 			vd1_tcw::note(vd1_r, false, utils::get_tsc() - vd1_tw);
 		}
 
@@ -1372,10 +1380,10 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 			// vanillad1: X527.14 TCWAIT: the RSX thread's own fault (SDPRE's pre-flush of sdsm's depth copy): its copy is
 			// submitted now; wait for it before flush_all takes the exclusive lock (X527 fight: ~17 % of the RSX thread in
 			// imp_flush's wait under it, the SPUs' faults on the hand-off pages queued behind)
-			if (vd1_tcw_mode == 1)
+			if (vd1_tcw_mode == 1 || vd1_tcw_mode == 3)
 			{
 				const u64 vd1_tw = utils::get_tsc();
-				const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us);
+				const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us, true);
 				vd1_tcw::note(vd1_r, true, utils::get_tsc() - vd1_tw);
 			}
 		}
@@ -2764,12 +2772,14 @@ bool VKGSRender::load_program()
 
 	if (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits)
 	{
+		const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 		get_current_fragment_program(fs_sampler_state);
 		ensure(current_fragment_program.valid);
 
 		get_current_vertex_program(vs_sampler_state);
 
 		m_graphics_state.clear(rsx::pipeline_state::invalidate_pipeline_bits);
+		if (m_vd1_ph_on) m_vd1_ph_inner[1] += utils::get_tsc() - vd1_ph_t;
 	}
 	else if (!(m_graphics_state & rsx::pipeline_state::pipeline_config_dirty) &&
 		m_program &&
@@ -2829,6 +2839,7 @@ bool VKGSRender::load_program()
 		// Fallthrough
 		m_pipeline_properties = properties;
 		m_graphics_state.clear(rsx::pipeline_state::pipeline_config_dirty);
+		m_vd1_pg_decoded = true; // vanillad1: X527.14n PGSAME: the properties were built again
 	}
 	else
 	{
@@ -2858,15 +2869,110 @@ bool VKGSRender::load_program()
 			}
 		}
 
+		// vanillad1: X527.14n PGSAME (live SP45): are the properties passed now those of the previous lookup, byte for byte?
+		// Only the decode path above replaces them; the other path sets the topology, the restart flag and the render pass,
+		// compared here; and the lookup's validation ANDs the fragment program's output masks into them in place, so the
+		// previous lookup must have changed nothing there. Stock still decides everything else (see program_state_cache).
+		const u32 vd1_pg = vd1::live(vd1::lf::SP45);
+		const auto& vd1_ia = m_pipeline_properties.state.ia;
+		const auto& vd1_att = m_pipeline_properties.state.att_state;
+		if (vd1_pg)
+		{
+			m_prog_buffer->m_vd1_pg_same = m_vd1_pg_valid && !m_vd1_pg_decoded && vd1_ia.topology == m_vd1_pg_topology &&
+				vd1_ia.primitiveRestartEnable == m_vd1_pg_restart && m_pipeline_properties.renderpass_key == m_vd1_pg_rp;
+		}
+		const u32 vd1_masks_before[4] = { vd1_att[0].colorWriteMask, vd1_att[1].colorWriteMask, vd1_att[2].colorWriteMask, vd1_att[3].colorWriteMask };
+
 		// Load current program from cache
+		const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
+		m_prog_buffer->m_vd1_ph_on = m_vd1_ph_on;
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_program_cache_hint,
 			vertex_program,
 			fragment_program,
 			m_pipeline_properties,
 			shadermode != shader_mode::recompiler, true);
+		if (m_vd1_ph_on) // vanillad1: X527.14p PHASE: a lookup that missed the pipeline map built (or queued) one
+		{
+			m_vd1_ph_inner[m_prog_buffer->check_cache_missed() ? 3 : 2] += utils::get_tsc() - vd1_ph_t;
+		}
+
+		// vanillad1: X527.14n PGSAME: record this lookup (a pipeline only), check mode, the 10-s line
+		if (vd1_pg)
+		{
+			auto& pc = *m_prog_buffer;
+			if (pc.m_vd1_pg_would && pc.m_vd1_pg_would != m_program) pc.m_vd1_pg_stats[3]++;
+			pc.m_vd1_pg_would = nullptr;
+
+			const bool vd1_noop = vd1_masks_before[0] == vd1_att[0].colorWriteMask && vd1_masks_before[1] == vd1_att[1].colorWriteMask &&
+				vd1_masks_before[2] == vd1_att[2].colorWriteMask && vd1_masks_before[3] == vd1_att[3].colorWriteMask;
+			m_vd1_pg_valid = m_program && m_vertex_prog && m_fragment_prog && vd1_noop;
+			pc.m_vd1_pg_pipe = m_vd1_pg_valid ? m_program : nullptr;
+			pc.m_vd1_pg_vp = m_vertex_prog ? m_vertex_prog->id : umax;
+			pc.m_vd1_pg_fp = m_fragment_prog ? m_fragment_prog->id : umax;
+			m_vd1_pg_topology = vd1_ia.topology;
+			m_vd1_pg_restart = vd1_ia.primitiveRestartEnable;
+			m_vd1_pg_rp = m_pipeline_properties.renderpass_key;
+
+			static u64 s_pg_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_pg_last_us >= 10'000'000)
+			{
+				s_pg_last_us = now;
+				rsx_log.notice("vanillad1: PGSAME 10s: SP45=%u lookups with the previous lookup's properties %u, hits (the same programs) %u, "
+					"misses %u, check mismatches %u", vd1_pg, pc.m_vd1_pg_stats[0], pc.m_vd1_pg_stats[1], pc.m_vd1_pg_stats[2], pc.m_vd1_pg_stats[3]);
+				for (auto& v : pc.m_vd1_pg_stats) v = 0;
+			}
+		}
+		else
+		{
+			m_vd1_pg_valid = false;
+		}
+		m_vd1_pg_decoded = false;
 
 		vd1_prog_note(m_vertex_prog, m_fragment_prog); // vanillad1: X527 FPMRU / VPHINT: what the lookup found
+
+		// vanillad1: X527.14n VPCMEMO (live SP46): its 10-s line (program_state_cache::m_vd1_vc_stats)
+		if (const u32 vd1_vc = vd1::live(vd1::lf::SP46))
+		{
+			static u64 s_vc_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_vc_last_us >= 10'000'000)
+			{
+				s_vc_last_us = now;
+				auto& st = m_prog_buffer->m_vd1_vc_stats;
+				rsx_log.notice("vanillad1: VPCMEMO 10s: SP46=%u vertex program searches by content %u, memo hits %u, misses %u, check mismatches %u",
+					vd1_vc, st[0], st[1], st[2], st[3]);
+				for (auto& v : st) v = 0;
+			}
+		}
+
+		// vanillad1: X527.14m FPCMEMO (live SP39): its 10-s line (program_state_cache::m_vd1_fc_stats)
+		if (const u32 vd1_fc = vd1::live(vd1::lf::SP39))
+		{
+			static u64 s_fc_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_fc_last_us >= 10'000'000)
+			{
+				s_fc_last_us = now;
+				auto& st = m_prog_buffer->m_vd1_fc_stats;
+				rsx_log.notice("vanillad1: FPCMEMO 10s: SP39=%u fragment program searches by content %u, memo hits %u, misses %u, check mismatches %u",
+					vd1_fc, st[0], st[1], st[2], st[3]);
+				for (auto& v : st) v = 0;
+			}
+		}
+
+		// vanillad1: X527.14d PWIDE (live SP4): its 10-s line (program_state_cache::m_vd1_pw_stats)
+		if (const u32 vd1_pw = vd1::live(vd1::lf::SP4))
+		{
+			static u64 s_pw_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_pw_last_us >= 10'000'000)
+			{
+				s_pw_last_us = now;
+				auto& st = m_prog_buffer->m_vd1_pw_stats;
+				rsx_log.notice("vanillad1: PWIDE 10s: SP4=%u pipeline lookups with both programs known %u, memo hits %u, misses %u, "
+					"check mismatches %u, same key as the previous lookup %u",
+					vd1_pw, st[0], st[1], st[2], st[3], st[4]);
+				for (auto& v : st) v = 0;
+			}
+		}
 
 		vk::leave_uninterruptible();
 
@@ -2931,6 +3037,73 @@ bool VKGSRender::load_program()
 	}
 
 	return m_program != nullptr;
+}
+
+// vanillad1: X527.17i BINDSKIP (live SP43). load_program_env binds 7-8 buffers a draw; most are the very binds it made the
+// draw before (DYNUBO's windows move rarely). A bind is skipped when this call site's last bind was for the same program
+// and binding, with the same buffer, offset, range and resource id, and the binding's stamp (descriptor_table_t, renewed on
+// every write to the slot or to its dynamic offset and when the slots are reset; one counter for all programs, so a new
+// program at an old address never matches) still equals the one taken after that bind: then the slot and its dynamic
+// offset hold exactly what this bind would store, and bind_uniform would return without a change. 1 = skip; 2 = check:
+// the bind is made anyway and a skip that would have been wrong (the stamp moved: the bind changed something) is counted.
+// SP40's clauses: patch_transform_constants binds the constants window between subdraws with bind_uniform itself; a change
+// moves that binding's stamp, so the next draw's bind of site 5 is not skipped (the two cannot disagree).
+namespace
+{
+	struct vd1_bindskip_stats
+	{
+		u64 binds = 0, skipped = 0, checked = 0, wrong = 0;
+		u64 last_us = 0;
+	} s_vd1_bs;
+}
+
+void VKGSRender::vd1_bind_buffer(u32 site, const VkDescriptorBufferInfoEx& info, u32 set, u32 binding)
+{
+	const u32 mode = vd1::live(vd1::lf::SP43);
+	if (!mode)
+	{
+		m_program->bind_uniform(info, set, binding);
+		return;
+	}
+
+	auto& s = s_vd1_bs;
+	auto& memo = m_vd1_bind_memo[site];
+	s.binds++;
+
+	const u64 stamp_now = m_program->vd1_slot_stamp(set, binding);
+	const bool same = stamp_now && memo.stamp == stamp_now && memo.program == m_program && memo.set == set && memo.binding == binding &&
+		memo.buffer == info.buffer && memo.offset == info.offset && memo.range == info.range && memo.resource == info.resourceId;
+
+	if (same && mode == 1)
+	{
+		s.skipped++;
+	}
+	else
+	{
+		m_program->bind_uniform(info, set, binding);
+		const u64 stamp_after = m_program->vd1_slot_stamp(set, binding);
+		if (same)
+		{
+			s.checked++;
+			s.wrong += stamp_after != stamp_now;
+		}
+		memo = { m_program, set, binding, info.buffer, info.offset, info.range, info.resourceId, stamp_after };
+	}
+
+	if ((s.binds & 4095) == 0)
+	{
+		if (const u64 now = get_system_time(); !s.last_us)
+		{
+			s.last_us = now;
+		}
+		else if (now - s.last_us >= 10'000'000)
+		{
+			rsx_log.notice("vanillad1: BINDSKIP 10s: SP43=%u buffer binds %llu, skipped %llu; check: would skip %llu, of them wrongly %llu",
+				mode, s.binds, s.skipped, s.checked, s.wrong);
+			s = {};
+			s.last_us = now;
+		}
+	}
 }
 
 void VKGSRender::load_program_env()
@@ -3129,40 +3302,43 @@ void VKGSRender::load_program_env()
 		}
 	}
 
-	m_program->bind_uniform(m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
-	m_program->bind_uniform(m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
-	m_program->bind_uniform(m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
-	m_program->bind_uniform(m_fragment_texture_params_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->tex_param_location);
-	m_program->bind_uniform(m_raster_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->polygon_stipple_params_location);
+	// vanillad1: X527.17i BINDSKIP (live SP43): each bind through vd1_bind_buffer (site 0..11), skipped when it is the bind this
+	// site made last for the same program and binding, with the same buffer, offset, range and resource, and the binding's
+	// stamp unchanged since (nothing else wrote the slot or its dynamic offset: patch_transform_constants, emit_geometry ...)
+	vd1_bind_buffer(0, m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
+	vd1_bind_buffer(1, m_vertex_layout_stream_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 2);
+	vd1_bind_buffer(2, m_fragment_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->context_buffer_location);
+	vd1_bind_buffer(3, m_fragment_texture_params_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->tex_param_location);
+	vd1_bind_buffer(4, m_raster_env_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->polygon_stipple_params_location);
 
 	if (m_vs_binding_table->cbuf_location != umax)
 	{
-		m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
+		vd1_bind_buffer(5, m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
 	}
 
 	if (m_shader_interpreter.is_interpreter(m_program))
 	{
-		m_program->bind_uniform(m_vertex_instructions_buffer_info, vk::glsl::binding_set_index_vertex, m_shader_interpreter.get_vertex_instruction_location());
-		m_program->bind_uniform(m_fragment_instructions_buffer_info, vk::glsl::binding_set_index_fragment, m_shader_interpreter.get_fragment_instruction_location());
+		vd1_bind_buffer(6, m_vertex_instructions_buffer_info, vk::glsl::binding_set_index_vertex, m_shader_interpreter.get_vertex_instruction_location());
+		vd1_bind_buffer(7, m_fragment_instructions_buffer_info, vk::glsl::binding_set_index_fragment, m_shader_interpreter.get_fragment_instruction_location());
 	}
 	else if (m_fs_binding_table->cbuf_location != umax)
 	{
-		m_program->bind_uniform(m_fragment_constants_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->cbuf_location);
+		vd1_bind_buffer(11, m_fragment_constants_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->cbuf_location);
 	}
 
 	if (vk::emulate_conditional_rendering())
 	{
 		const vk::buffer& predicate = m_cond_render_buffer ? *m_cond_render_buffer : *vk::get_scratch_buffer(*m_current_command_buffer, 4, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_ACCESS_NONE);
 		const u32 offset = cond_render_ctrl.hw_cond_active ? 0 : 4;
-		m_program->bind_uniform({ predicate, offset, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
+		vd1_bind_buffer(8, { predicate, offset, 4 }, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cr_pred_buffer_location);
 	}
 
 	// vanillad1: flatten repeat draws (P8): a vertex program without instancing bindings (it reads no constants) has nothing to bind
 	if ((current_vertex_program.ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS) &&
 		m_vs_binding_table->instanced_lut_buffer_location != umax && m_vs_binding_table->instanced_cbuf_location != umax)
 	{
-		m_program->bind_uniform(m_instancing_indirection_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_lut_buffer_location);
-		m_program->bind_uniform(m_instancing_constants_array_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_cbuf_location);
+		vd1_bind_buffer(9, m_instancing_indirection_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_lut_buffer_location);
+		vd1_bind_buffer(10, m_instancing_constants_array_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->instanced_cbuf_location);
 	}
 
 	// Clear flags
@@ -3333,6 +3509,41 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 		return;
 	}
 
+	// vanillad1: X527.17h DMERGE (SP40 on, or a clause SP40 built): the patch as load_program_env uploads constants. Stock
+	// writes the new block's absolute ring offset into m_xform_constants_dynamic_offset, but every draw's layout record
+	// (update_vertex_env) reads it as an offset inside the bound window (load_program_env subtracts the window's start), and
+	// the window is not moved to the new block: the later subdraws of a clause read constants from outside it (P8's first
+	// build: VK_ERROR_DEVICE_LOST when clauses of different ranges were chained). Here the block comes from the same
+	// allocator, the window is taken around it, the offset made relative, and the window bound for the next subdraw's bind.
+	// X527.17j review 6: only a clause SP40 built (SP40=2 and any clause it did not build stay stock, draw for draw)
+	if (rsx::method_registers.current_draw_clause.vd1_dmerge)
+	{
+		const auto& gpu_limits = m_device->gpu().get_limits();
+		usz mem_offset = 0;
+		auto alloc_storage = [&](usz size) -> std::pair<void*, usz>
+		{
+			mem_offset = m_transform_constants_allocator->alloc_bytes(size);
+			return std::make_pair(m_transform_constants_ring_info.map(mem_offset, size), size);
+		};
+
+		auto io_buf = rsx::io_buffer(alloc_storage);
+		upload_transform_constants(io_buf);
+
+		if (!io_buf.empty())
+		{
+			m_transform_constants_ring_info.unmap();
+			m_xform_constants_dynamic_offset = mem_offset;
+			m_vertex_constants_buffer_info = m_transform_constants_ring_info.window<16>(m_xform_constants_dynamic_offset, io_buf.size(), gpu_limits.maxUniformBufferRange);
+			m_xform_constants_dynamic_offset -= m_vertex_constants_buffer_info.offset;
+
+			if (m_vs_binding_table && m_vs_binding_table->cbuf_location != umax)
+			{
+				m_program->bind_uniform(m_vertex_constants_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->cbuf_location);
+			}
+		}
+		return;
+	}
+
 	// Buffer updates mid-pass violate the spec and destroy performance on NVIDIA
 	auto allocate_mem = [&](usz size) -> std::pair<void*, usz>
 	{
@@ -3390,17 +3601,30 @@ void VKGSRender::vd1_subn_on_submit()
 	pm[0] = pm[1] = pm[2] = 0;
 	m_texture_cache.vd1_cf_flush = m_texture_cache.vd1_cf_drop = 0;
 
-	// vanillad1: X527.17 DSMRU (SP17): descriptor-set reuse, every 10 s while the switch is on (1 reuse, 2 count only)
+	// vanillad1: X527.17 DSMRU (SP17): descriptor-set reuse, every 10 s while the switch is on (reuse remembering 1: 8 sets,
+	// 2: 32, 3: 128 a table; 4: count only, with the miss reasons; X527.17l)
 	if (const u32 vd1_ds = vd1::live(vd1::lf::SP17))
 	{
 		namespace g = vk::glsl;
 		auto& d = g::g_vd1_dsmru;
 		const u64 commits = d[g::dsmru_commits];
-		rsx_log.notice("vanillad1: DSMRU 10s: SP17=%u commits %llu hits %llu (%.1f %%) misses %llu stale-gen %llu uncacheable %llu",
+		rsx_log.notice("vanillad1: DSMRU 10s: SP17=%u commits %llu hits %llu (%.1f %%) misses %llu stale-gen %llu uncacheable %llu "
+			"evicted while still valid %llu",
 			vd1_ds, commits, d[g::dsmru_hits], commits ? 100.0 * static_cast<double>(d[g::dsmru_hits]) / static_cast<double>(commits) : 0.0,
-			d[g::dsmru_misses], d[g::dsmru_stale], d[g::dsmru_uncacheable]);
+			d[g::dsmru_misses], d[g::dsmru_stale], d[g::dsmru_uncacheable], d[g::dsmru_evicted_valid]);
+		if (vd1_ds == 4) // vanillad1: X527.17c: why each commit was needed (VKProgramPipeline.cpp vd1_why; SP17=4 since X527.17l)
+		{
+			if (const std::string why = g::vd1_dsmru_why_take(); !why.empty())
+			{
+				rsx_log.notice("vanillad1: DSMRU why 10s: %s", why);
+			}
+		}
 	}
 	std::fill(std::begin(vk::glsl::g_vd1_dsmru), std::end(vk::glsl::g_vd1_dsmru), u64{0});
+	if (const u32 vd1_du = vd1::live(vd1::lf::SP19)) // vanillad1: X527.17c DYNUBO (VKProgramPipeline.cpp)
+	{
+		rsx_log.notice("vanillad1: DYNUBO 10s: SP19=%u %s", vd1_du, vk::glsl::vd1_dynubo_take());
+	}
 
 	s = {};
 	s.last_ms = now;

@@ -9,6 +9,7 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
 #include "Emu/Cell/timers.hpp" // vanillad1: X527 C1 (get_system_time)
+#include "Emu/RSX/vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 #include "Emu/vd1_live.h"      // vanillad1: X527 C1 (CSUB)
 
 #include <cstdlib>
@@ -272,7 +273,16 @@ namespace vk
 		// Offloader is guaranteed to never call this for async flushes.
 		{
 			const bool vd1_hold = vd1_cs_rec_hold_begin(); // vanillad1: X527 CSREC=3: no worker replay while sets are written (risks R7)
+			// vanillad1: X527.18 SPLIT (SP41): what the descriptor flush costs the RSX thread per second (candidate b)
+			const bool vd1_split_t = vd1::live(vd1::lf::SP41) && rsx::get_current_renderer()->is_current_thread();
+			const u64 vd1_split_t0 = vd1_split_t ? utils::get_tsc() : 0;
 			vk::descriptors::flush();
+			if (vd1_split_t)
+			{
+				auto& c = rsx::vd1_split::ctr();
+				c.flush_tsc_rsx.fetch_add(utils::get_tsc() - vd1_split_t0, std::memory_order_relaxed);
+				c.flush_calls_rsx.fetch_add(1, std::memory_order_relaxed);
+			}
 			if (vd1_hold) vd1_cs_rec_hold_end();
 		}
 

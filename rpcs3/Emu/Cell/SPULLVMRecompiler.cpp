@@ -27,6 +27,11 @@ const extern spu_decoder<spu_itype> g_spu_itype;
 const extern spu_decoder<spu_iname> g_spu_iname;
 const extern spu_decoder<spu_iflag> g_spu_iflag;
 
+// vanillad1 (X527.20): edge_culling's transform + cull natively (SP37); the hook lives in SPUThread.cpp
+#include "vd1_edge_cull.h"
+bool vd1_ec_hook(spu_thread& spu, u32 pc);
+void vd1_ec_set_jit_fma(bool on);
+
 #ifdef LLVM_AVAILABLE
 
 #include "Emu/CPU/CPUTranslator.h"
@@ -56,6 +61,7 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Analysis/ProfileSummaryInfo.h> // vanillad1: X527.18 VANILLAD1_SPU_OPT
 #ifdef _MSC_VER
 #pragma warning(pop)
 #else
@@ -3351,6 +3357,16 @@ public:
 					else
 						m_next_op = func.data[(m_pos - start) / 4 + 1];
 
+					// vanillad1 (X527.20): edge_culling's transform + cull natively (SP37): a host call at the function's
+					// entry and at its return site, in the job's program only
+					if ((m_pos == vd1_ec::entry_pc || m_pos == vd1_ec::return_pc) && !m_interp_magn && vd1_ec_site(func, start, end, m_pos)) [[unlikely]]
+					{
+						vd1_ec_set_jit_fma(m_use_fma);
+						update_pc();
+						ensure_gpr_stores();
+						call("spu_vd1_ec", &exec_vd1_ec, m_thread, m_ir->getInt32(m_pos));
+					}
+
 					switch (m_inst_attrs[(m_pos - start) / 4])
 					{
 					case inst_attr::putllc0:
@@ -3934,12 +3950,42 @@ public:
 		pb.crossRegisterProxies(lam, fam, cgam, mam);
 
 		FunctionPassManager fpm;
+
+		// vanillad1 (X527.18): VANILLAD1_SPU_OPT, a boot switch read once (logged once): the LLVM passes on each translated SPU
+		// function. 0 / unset = stock (below). 1 / 2 / 3 = LLVM's own per-function simplification pipeline at O1 / O2 / O3
+		// (InstCombine, GVN, SROA, loop passes, ...; no inliner), as VANILLAD1_PPU_OPT 2 / 3 does for PPU code. SPU programs are
+		// recompiled every boot (the SPU cache keeps the SPU code, not compiled objects), so no stale object can answer. Main
+		// memory is reached through calls into the emulator (opaque to LLVM) or the inline GET copy, which the stock EarlyCSE
+		// and LICM already may merge or hoist: the bigger pipeline adds no new kind of reordering. Costs compile time.
+		static const u32 s_vd1_opt = []() -> u32
+		{
+			const char* env = std::getenv("VANILLAD1_SPU_OPT");
+			const bool ok = env && *env >= '0' && *env <= '3' && !env[1];
+			if (env && *env && !ok)
+			{
+				spu_log.error("vanillad1: spu opt: VANILLAD1_SPU_OPT='%s' unknown (0 to 3): stock", env);
+			}
+			const u32 level = ok ? static_cast<u32>(*env - '0') : 0u;
+			spu_log.notice("vanillad1: spu opt: VANILLAD1_SPU_OPT=%u (0 stock, 1 / 2 / 3 LLVM's O1 / O2 / O3 function pipeline)", level);
+			return level;
+		}();
+
+		if (s_vd1_opt)
+		{
+			// Some of its passes read the module's profile summary from the outer proxy as a cached result: compute it now
+			mam.getResult<ProfileSummaryAnalysis>(*m_module);
+			fpm = pb.buildFunctionSimplificationPipeline(s_vd1_opt == 3 ? OptimizationLevel::O3 : s_vd1_opt == 2 ? OptimizationLevel::O2 : OptimizationLevel::O1,
+				ThinOrFullLTOPhase::None);
+		}
+		else
+		{
 		// Basic optimizations
 		fpm.addPass(EarlyCSEPass(true));
 		fpm.addPass(SimplifyCFGPass());
 		fpm.addPass(DSEPass());
 		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
 		fpm.addPass(ADCEPass());
+		}
 
 		for (auto& f : *m_module)
 		{
@@ -4596,6 +4642,49 @@ public:
 		m_block->block_end = m_ir->GetInsertBlock();
 		update_pc();
 		call("spu_unknown", &exec_unk, m_thread, m_ir->getInt32(op_unk.opcode));
+	}
+
+	// vanillad1 (X527.20): edge_culling's transform + cull natively (SP37, vd1_edge_cull.h, SPUThread.cpp). Called at the
+	// function's entry and at its return site with the registers in the context (update_pc + ensure_gpr_stores first, as
+	// STOP). True = the host wrote the outputs and set pc to the return address: leave through the dispatcher, as a STOP
+	// that does not continue.
+	static void exec_vd1_ec(spu_thread* _spu, u32 pc)
+	{
+		if (vd1_ec_hook(*_spu, pc))
+		{
+			spu_runtime::g_escape(_spu);
+		}
+	}
+
+	// vanillad1 (X527.20): emit the hook only where the program's words are the job's (the host checks the rest at run time)
+	bool vd1_ec_site(const spu_program& func, u32 start, u32 end, u32 pos) const
+	{
+		const auto word = [&](u32 a) -> u32
+		{
+			return a >= start && a < end ? static_cast<u32>(std::bit_cast<be_t<u32>>(func.data[(a - start) / 4])) : 0u;
+		};
+
+		if (pos == vd1_ec::entry_pc)
+		{
+			for (u32 i = 0; i < 4; i++)
+			{
+				if (word(vd1_ec::entry_pc + 4 * i) != vd1_ec::sig_entry[i])
+				{
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		if (pos == vd1_ec::return_pc)
+		{
+			const bool call_ok = vd1_ec::return_pc - 4 < start || word(vd1_ec::return_pc - 4) == vd1_ec::sig_call;
+			const bool next_ok = vd1_ec::return_pc + 4 >= end || word(vd1_ec::return_pc + 4) == vd1_ec::sig_return[1];
+			return call_ok && next_ok && word(vd1_ec::return_pc) == vd1_ec::sig_return[0];
+		}
+
+		return false;
 	}
 
 	static void exec_stop(spu_thread* _spu, u32 code)

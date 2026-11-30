@@ -331,12 +331,44 @@ namespace vk
 			u32 transfer_height = height;
 			u32 transfer_x = 0, transfer_y = 0;
 
+			// vanillad1: X527.14c DSHRINK (live SP1) where the readback really converts: the colour section over a hand-off (the
+			// depth copy 0x445A3A80 read as BGRA8) still has to inherit the depth surface at the same memory, so its transfer_read
+			// barrier below converts every host texel (render_target::memory_barrier -> blitter::scale_image ->
+			// copy_image_typeless, D32S8 2048x1248 -> BGRA8 2048x1248, the census's eid 10596-10603) and the NEAREST blit to the
+			// guest size keeps one in four. SP1=1: the barrier is left pending (a later consumer inherits as before) and the
+			// readback shrinks the depth surface NEAREST first, then converts at the guest size (vk::vd1_dshrink_copy);
+			// SP1=2: stock, then the two compared (vk::vd1_dshrink_check). Only one full-cover source of the same memory and host
+			// size, both single-sampled, the source current (test()) and with nothing of its own to inherit.
+			vk::render_target* vd1_ds_src = nullptr;
+			const u32 vd1_ds_mode = vd1::live(vd1::lf::SP1);
+
 			if (context == rsx::texture_upload_context::framebuffer_storage)
 			{
 				auto surface = vk::as_rtt(vram_texture);
-				rsx::vd1_rcb_in_readback = true; // vanillad1: RCB range (P13): the readback to guest memory is not a consuming read
-				surface->memory_barrier(cmd, rsx::surface_access::transfer_read);
-				rsx::vd1_rcb_in_readback = false;
+
+				if (vd1_ds_mode && surface->old_contents.size() == 1 && surface->samples() == 1 &&
+					surface->aspect() == VK_IMAGE_ASPECT_COLOR_BIT && rsx::vd1_handoff_nearest(get_section_range()) &&
+					(width != surface->width() || height != surface->height()))
+				{
+					auto* s = static_cast<vk::render_target*>(surface->old_contents[0].source);
+					if (s && s != surface && s->samples() == 1 && (s->aspect() & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+						s->width() == surface->width() && s->height() == surface->height() &&
+						s->get_memory_range() == surface->get_memory_range() && s->old_contents.empty() && s->test())
+					{
+						vd1_ds_src = s;
+					}
+				}
+
+				if (vd1_ds_src && vd1_ds_mode == 1)
+				{
+					vd1_ds_src->memory_barrier(cmd, rsx::surface_access::transfer_read);
+				}
+				else
+				{
+					rsx::vd1_rcb_in_readback = true; // vanillad1: RCB range (P13): the readback to guest memory is not a consuming read
+					surface->memory_barrier(cmd, rsx::surface_access::transfer_read);
+					rsx::vd1_rcb_in_readback = false;
+				}
 				locked_resource = surface->get_surface(rsx::surface_access::transfer_read);
 				transfer_width *= surface->samples_x;
 				transfer_height *= surface->samples_y;
@@ -355,10 +387,47 @@ namespace vk
 				if (vd1_nearest) rsx::g_vd1_rcb.hn_rb++;
 				const auto filter = (target->aspect() == VK_IMAGE_ASPECT_COLOR_BIT && !vd1_nearest) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 
-				vk::copy_scaled_image(cmd, locked_resource, target,
-					areai{ 0, 0, static_cast<s32>(locked_resource->width()), static_cast<s32>(locked_resource->height()) },
-					areai{ 0, 0, static_cast<s32>(transfer_width), static_cast<s32>(transfer_height) },
-					{}, true, filter);
+				// vanillad1: X527.14c DSHRINK (SP1, above): the rectangles the stock copy uses, on the depth source
+				const coord3i vd1_src_rect = { 0, 0, 0, static_cast<s32>(locked_resource->width()), static_cast<s32>(locked_resource->height()), 1 };
+				const coord3i vd1_dst_rect = { 0, 0, 0, static_cast<s32>(transfer_width), static_cast<s32>(transfer_height), 1 };
+				bool vd1_done = false;
+
+				if (vd1_ds_src && vd1_ds_mode == 1 && vd1_nearest)
+				{
+					vd1_done = vk::vd1_dshrink_copy(cmd, vd1_ds_src, target, vd1_src_rect, vd1_dst_rect);
+
+					if (!vd1_done)
+					{
+						// Not recorded: the stock barrier the shortcut left pending, then the stock copy below
+						auto surface = vk::as_rtt(vram_texture);
+						rsx::vd1_rcb_in_readback = true;
+						surface->memory_barrier(cmd, rsx::surface_access::transfer_read);
+						rsx::vd1_rcb_in_readback = false;
+						locked_resource = surface->get_surface(rsx::surface_access::transfer_read);
+					}
+				}
+				else if (vd1_ds_src && vd1_ds_mode == 1)
+				{
+					// Not NEAREST after all: the stock barrier first
+					auto surface = vk::as_rtt(vram_texture);
+					rsx::vd1_rcb_in_readback = true;
+					surface->memory_barrier(cmd, rsx::surface_access::transfer_read);
+					rsx::vd1_rcb_in_readback = false;
+					locked_resource = surface->get_surface(rsx::surface_access::transfer_read);
+				}
+
+				if (!vd1_done)
+				{
+					vk::copy_scaled_image(cmd, locked_resource, target,
+						areai{ 0, 0, static_cast<s32>(locked_resource->width()), static_cast<s32>(locked_resource->height()) },
+						areai{ 0, 0, static_cast<s32>(transfer_width), static_cast<s32>(transfer_height) },
+						{}, true, filter);
+
+					if (vd1_ds_src && vd1_ds_mode == 2 && vd1_nearest)
+					{
+						vk::vd1_dshrink_check(cmd, vd1_ds_src, target, vd1_src_rect, vd1_dst_rect);
+					}
+				}
 
 				target->change_layout(cmd, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 			}
@@ -718,7 +787,11 @@ namespace vk
 			return m_storage.range_begin(page, rsx::section_bounds::locked_range, true) != m_storage.range_end();
 		}
 
-		int vd1_tc_prewait(const thrashed_set& data, u64 limit_us)
+		// vanillad1: X527.14c: keep_on_retag = the cache tag moving does not end the wait (any thread's classification moves it,
+		// so during a ~1.7 ms GPU wait it nearly always moved, and the pre-wait gave up into flush_all's slower re-classify path).
+		// Each section's own state is read under the reader lock; the storage outlives the wait (only the RSX thread purges, under
+		// the exclusive lock), and a dropped copy reads 0 and ends it.
+		int vd1_tc_prewait(const thrashed_set& data, u64 limit_us, bool keep_on_retag = false)
 		{
 			if (data.sections_to_flush.empty())
 			{
@@ -735,7 +808,7 @@ namespace vk
 				{
 					reader_lock lock(m_cache_mutex);
 
-					if (m_cache_update_tag.load() != data.cache_tag)
+					if (m_cache_update_tag.load() != data.cache_tag && !(keep_on_retag && waited))
 					{
 						return waited ? 2 : 0;
 					}

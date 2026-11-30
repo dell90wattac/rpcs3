@@ -6,6 +6,8 @@
 
 #include <util/asm.hpp>
 #include "util/logs.hpp"
+#include <cstdlib> // vanillad1: X527.18 TLFAST
+#include <cstring>
 
 namespace vk
 {
@@ -122,6 +124,20 @@ namespace vk
 
 	vk::image* get_typeless_helper(VkFormat format, rsx::format_class format_class, u32 requested_width, u32 requested_height)
 	{
+		// vanillad1: X527.18 TLFAST: VANILLAD1_TYPELESS_STORE=1 (read once, logged once; unset / 0 = as before): the colour helpers
+		// of the 4- and 8-byte formats the 8-bit RGBA conversion writes (RG16F, RGBA16F; RGBA8 / BGRA8, R32F, R32UI) take
+		// storage writes through a uint view (mutable format, extended usage), so TLFAST (live SP25) stores into them
+		static const bool s_vd1_store = []()
+		{
+			const char* env = std::getenv("VANILLAD1_TYPELESS_STORE");
+			const bool on = env && *env && std::strcmp(env, "0") != 0;
+			if (on) rsx_log.notice("vanillad1: typeless helpers of 4- and 8-byte colour formats made storable (VANILLAD1_TYPELESS_STORE=%s)", env);
+			return on;
+		}();
+		const bool vd1_store = s_vd1_store && format_class == RSX_FORMAT_CLASS_COLOR &&
+			(format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_B8G8R8A8_UNORM ||
+			 format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R32_SFLOAT || format == VK_FORMAT_R32_UINT);
+
 		auto create_texture = [&]()
 		{
 			u32 new_width = utils::align(requested_width, 256u);
@@ -129,7 +145,8 @@ namespace vk
 
 			return new vk::image(*g_render_device, g_render_device->get_memory_mapping().device_local, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
 				VK_IMAGE_TYPE_2D, format, new_width, new_height, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-				VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, VMM_ALLOCATION_POOL_SCRATCH,
+				VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (vd1_store ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+				vd1_store ? (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) : 0, VMM_ALLOCATION_POOL_SCRATCH, // vanillad1: X527.18
 				format_class);
 		};
 

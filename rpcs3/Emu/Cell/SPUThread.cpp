@@ -34,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <bit>
+#include <atomic> // vanillad1 (X527.16e)
 #include "util/vm.hpp"
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -2876,7 +2877,7 @@ namespace vd1_dma
 
 	struct value
 	{
-		u64 calls = 0, elems = 0, bytes = 0, ticks = 0, stalls = 0;
+		u64 calls = 0, elems = 0, bytes = 0, ticks = 0, stalls = 0, slow = 0; // slow: PUT elements whose range lock took the slow path (X527.16d)
 	};
 
 	struct table
@@ -2905,7 +2906,9 @@ namespace vd1_dma
 	static void maybe_dump(u64 now)
 	{
 		const u64 freq = utils::get_tsc_freq() ? utils::get_tsc_freq() : 1'000'000'000;
-		const u64 period = freq * s_stats_secs;
+		// vanillad1 (X527.16d): live SP29 without the boot env: a 10-s window
+		const u32 secs = s_stats_secs ? s_stats_secs : 10;
+		const u64 period = freq * secs;
 		const u64 next = s_next_dump.load();
 
 		if (!next)
@@ -2935,6 +2938,7 @@ namespace vd1_dma
 					a.bytes += v.bytes;
 					a.ticks += v.ticks;
 					a.stalls += v.stalls;
+					a.slow += v.slow;
 				}
 
 				t->map.clear();
@@ -2956,7 +2960,7 @@ namespace vd1_dma
 
 		const double ms = 1000.0 / static_cast<double>(freq);
 		spu_log.warning("vanillad1 dma: %u s: %llu lists, %llu elements, %llu KB, %.1f ms in do_list_transfer (%u shapes)",
-			s_stats_secs, tot.calls, tot.elems, tot.bytes / 1024, static_cast<double>(tot.ticks) * ms, static_cast<u32>(rows.size()));
+			secs, tot.calls, tot.elems, tot.bytes / 1024, static_cast<double>(tot.ticks) * ms, static_cast<u32>(rows.size()));
 
 		static constexpr const char* s_cmd[] = {"?", "GET", "PUT", "other"};
 		static constexpr const char* s_region[] = {"?", "main", "local", "mixed"};
@@ -2968,11 +2972,12 @@ namespace vd1_dma
 			const u64 s = k.shape;
 			const bool is_pc = !!(k.job >> 63);
 
-			spu_log.warning("vanillad1 dma: %s %s %s %s %s n<%u %s%u stride 0x%x%s: %llu lists %llu elems %llu KB %.2f ms (%.2f us/list) stalls %llu",
+			spu_log.warning("vanillad1 dma: %s %s %s %s %s n<%u %s%u stride 0x%x%s: %llu lists %llu elems %llu KB %.2f ms (%.2f us/list, %.0f ns/elem) stalls %llu slow locks %llu",
 				is_pc ? "pc" : "job", is_pc ? fmt::format("0x%05x", k.job & 0x3ffff) : fmt::format("%016x", k.job),
 				s_cmd[s & 3], s_region[(s >> 2) & 3], s_layout[(s >> 4) & 3], 1u << ((s >> 24) & 0x1f), (s >> 6) & 1 ? "size " : "max ",
 				static_cast<u32>((s >> 8) & 0xffff), static_cast<u32>(s >> 32), (s >> 7) & 1 ? " fast6" : "", v.calls, v.elems, v.bytes / 1024,
-				static_cast<double>(v.ticks) * ms, static_cast<double>(v.ticks) * ms * 1000.0 / static_cast<double>(std::max<u64>(v.calls, 1)), v.stalls);
+				static_cast<double>(v.ticks) * ms, static_cast<double>(v.ticks) * ms * 1000.0 / static_cast<double>(std::max<u64>(v.calls, 1)),
+				static_cast<double>(v.ticks) * ms * 1e6 / static_cast<double>(std::max<u64>(v.elems, 1)), v.stalls, v.slow);
 		}
 	}
 
@@ -2981,7 +2986,7 @@ namespace vd1_dma
 	struct recorder
 	{
 		key k{};
-		u64 elems = 0, bytes = 0, stalls = 0, t0 = 0;
+		u64 elems = 0, bytes = 0, stalls = 0, slow = 0, t0 = 0;
 
 		recorder(const spu_thread& spu, const spu_mfc_cmd& args)
 		{
@@ -3063,6 +3068,7 @@ namespace vd1_dma
 				v.bytes += bytes;
 				v.ticks += t1 - t0;
 				v.stalls += stalls;
+				v.slow += slow;
 			}
 
 			maybe_dump(t1);
@@ -3077,7 +3083,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 	// vanillad1 (X300.3): VANILLAD1_DMA_STATS
 	std::optional<vd1_dma::recorder> vd1_rec;
 
-	if (vd1_dma::s_stats_secs) [[unlikely]]
+	if (vd1_dma::s_stats_secs || vd1::live(vd1::lf::SP29)) [[unlikely]] // vanillad1 (X527.16d): live SP29 = the same stats
 	{
 		vd1_rec.emplace(*this, args);
 	}
@@ -3138,13 +3144,16 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			std::memcpy(&items[sizeof(v128) / sizeof(list_element) * 2], &data2, sizeof(v128));
 
 			// vanillad1 (X300.3): VANILLAD1_DMA_PREFETCH
-			if (vd1_dma::s_prefetch && optimization_compatible) [[unlikely]]
+			// vanillad1 (X527.16d): live SP28 = the distance (capped at 64) over the boot env's
+			const u32 vd1_pf = vd1::live(vd1::lf::SP28) ? std::min<u32>(vd1::live(vd1::lf::SP28), 64) : vd1_dma::s_prefetch;
+
+			if (vd1_pf && optimization_compatible) [[unlikely]]
 			{
 				const u32 left = arg_size / 8;
-				const u32 end = std::min<u32>(left, vd1_dma::s_prefetch + fetch_size);
+				const u32 end = std::min<u32>(left, vd1_pf + fetch_size);
 				const bool put = optimization_compatible == MFC_PUT_CMD;
 
-				for (u32 k = vd1_first_fetch ? 0 : vd1_dma::s_prefetch; k < end; k++)
+				for (u32 k = vd1_first_fetch ? 0 : vd1_pf; k < end; k++)
 				{
 					const u32 ea = item_ptr[k].ea;
 
@@ -3543,6 +3552,12 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 			{
 				rsx_lock.update_if_enabled(addr, size, range_lock);
 
+				// vanillad1 (X527.16d): SP29's count of elements whose range lock will take the slow path (a writer is active)
+				if (vd1_rec && vm::g_range_lock_bits[1]) [[unlikely]]
+				{
+					vd1_rec->slow++;
+				}
+
 				vm::range_lock(range_lock, addr & -128, utils::align<u32>(addr + size, 128) - (addr & -128));
 			}
 			else
@@ -3788,29 +3803,223 @@ namespace vd1_jq
 			return;
 		}
 
+		// X527.16e: the sums only; heartbeat() prints them every 10 s, takes or not
+		s_jobs += std::exchange(t_s.jobs, 0);
+		s_delay_us += std::exchange(t_s.delay_us, 0);
+	}
+
+	// X527.16e: build 4baa746f printed no "dlyspu 10s" line with DLYSPU=10 held: the take detector (the decrement's PUTLLC at
+	// pc 0x4e18 on the line of the last count read at 0x4e84, the kernel's code words checked) never matched, and the line
+	// printed only from takes. Now a take is proved from the data instead: the kernel's context (LS 0x3e00, read by find_job
+	// 0x55f8: the queue count at +0x4c, the queues' EAs at +0x50 + 4i, each queue's job count at its EA + 40) gives the
+	// count words, and a take is a successful PUTLLC on such a line whose count word goes from c to c - 1 (only a take
+	// lowers it; a push raises it). The context is accepted when two reads 256 GETLLARs apart agree. The old pc test stays
+	// as a diagnostic, with a per-SPU table of the most frequent GETLLAR pcs at or above LS 0x4000. The 10-s line prints
+	// whenever DLYSPU, SPUPARK, SP10 or SP11 is non-zero (it is driven by every GETLLAR), so a dead detector shows as 0.
+	struct queue_state
+	{
+		u32 n, line[8], off[8];   // accepted: the count words' lines and offsets
+		u32 cand_n, cand[8];      // the last read of the context, awaiting a second equal read
+		u64 calls;
+		u64 d[5];                 // GETLLARs seen, at pc 0x4e84, of them kernel resident, PUTLLC ok at 0x4e18, of them on the last count read's line
+		u64 takes;
+		u32 mutex_ea, mutex_cand; // X527.16f: the kernel mutex's EA (LS word 0x3c0c), accepted / last read
+	};
+
+	static thread_local queue_state t_q{};
+	static atomic_t<u64> s_d[5]{}, s_takes{0}, s_hb_last{0};
+	static atomic_t<u32> s_qn{0}, s_q0{0};
+
+	struct pc_slot
+	{
+		std::atomic<u32> pc{0}, n{0};
+	};
+
+	static pc_slot s_top[8][8]{}; // per SPU index (each row written by its own thread only): the most frequent GETLLAR pcs
+
+	static void top_add(u32 index, u32 pc)
+	{
+		auto& row = s_top[index % 8];
+		usz low = 0;
+
+		for (usz i = 0; i < 8; i++)
+		{
+			if (row[i].pc.load(std::memory_order_relaxed) == pc)
+			{
+				row[i].n.store(row[i].n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+				return;
+			}
+
+			if (row[i].n.load(std::memory_order_relaxed) < row[low].n.load(std::memory_order_relaxed))
+			{
+				low = i;
+			}
+		}
+
+		// Space-saving: the least counted slot takes the new pc
+		row[low].pc.store(pc, std::memory_order_relaxed);
+		row[low].n.store(row[low].n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+	}
+
+	static void learn_queues(const spu_thread& spu)
+	{
+		// X527.16f: the kernel mutex's EA, the same way (two equal reads, mapped, 8-aligned)
+		if (const u32 m = spu._ref<u32>(0x3c0c); m % 8 == 0 && m >= 0x10000 && m < 0xc0000000u && vm::check_addr(m))
+		{
+			if (m == t_q.mutex_cand)
+			{
+				t_q.mutex_ea = m;
+			}
+
+			t_q.mutex_cand = m;
+		}
+
+		const u32 n = spu._ref<u32>(0x3e4c);
+		u32 q[8]{};
+		bool ok = n >= 1 && n <= 8;
+
+		for (u32 i = 0; ok && i < n; i++)
+		{
+			q[i] = spu._ref<u32>(0x3e50 + 4 * i);
+			ok = q[i] % 8 == 0 && q[i] >= 0x10000 && q[i] < 0xc0000000u && vm::check_addr(q[i] + 40);
+		}
+
+		if (!ok)
+		{
+			t_q.cand_n = 0;
+			return;
+		}
+
+		if (n == t_q.cand_n && std::equal(q, q + n, t_q.cand))
+		{
+			t_q.n = n;
+
+			for (u32 i = 0; i < n; i++)
+			{
+				t_q.line[i] = (q[i] + 40) & -128;
+				t_q.off[i] = (q[i] + 40) & 127;
+			}
+
+			s_qn = n;
+			s_q0 = q[0];
+		}
+
+		t_q.cand_n = n;
+		std::copy(q, q + n, t_q.cand);
+	}
+
+	// Every hooked GETLLAR: the diagnostics, the context's refresh, the 10-s line
+	static void heartbeat(const spu_thread& spu, u32 pc)
+	{
+		t_q.d[0]++;
+
+		if (pc >= 0x4000)
+		{
+			top_add(spu.index, pc);
+		}
+
+		if (++t_q.calls % 256)
+		{
+			return;
+		}
+
+		learn_queues(spu);
+
+		for (usz i = 0; i < 5; i++)
+		{
+			if (t_q.d[i]) s_d[i] += std::exchange(t_q.d[i], 0);
+		}
+
+		if (t_q.takes) s_takes += std::exchange(t_q.takes, 0);
 		s_jobs += std::exchange(t_s.jobs, 0);
 		s_delay_us += std::exchange(t_s.delay_us, 0);
 
 		const u64 now = get_system_time();
-		const u64 last = s_last_us.load();
+		const u64 last = s_hb_last.load();
 
 		if (!last)
 		{
-			s_last_us.compare_and_swap(0, now);
+			s_hb_last.compare_and_swap(0, now);
 			return;
 		}
 
-		if (now - last < 10'000'000 || !s_last_us.compare_and_swap_test(last, now))
+		if (now - last < 10'000'000 || !s_hb_last.compare_and_swap_test(last, now))
 		{
 			return;
 		}
 
+		u64 d[5];
+
+		for (usz i = 0; i < 5; i++)
+		{
+			d[i] = s_d[i].exchange(0);
+		}
+
+		const u64 takes = s_takes.exchange(0);
 		const u64 jobs = s_jobs.exchange(0);
 		const u64 us = s_delay_us.exchange(0);
 		const double secs = (now - last) / 1e6;
 
-		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u (%u us a job), jobs taken %llu (%.0f a second), added %.1f ms (%.2f ms a second, %.1f us a job) (%.1f s)",
-			vd1::live(vd1::lf::DLYSPU), std::min<u32>(vd1::live(vd1::lf::DLYSPU), 1000) * 10, jobs, jobs / secs, us / 1000., us / 1000. / secs, jobs ? 1. * us / jobs : 0., secs);
+		// The most frequent GETLLAR pcs over all SPUs (counts since boot)
+		std::pair<u32, u32> top[64]{};
+		usz nt = 0;
+
+		for (auto& row : s_top)
+		{
+			for (auto& s : row)
+			{
+				const u32 p = s.pc.load(std::memory_order_relaxed), c = s.n.load(std::memory_order_relaxed);
+
+				if (!c)
+				{
+					continue;
+				}
+
+				usz k = 0;
+
+				while (k < nt && top[k].first != p)
+				{
+					k++;
+				}
+
+				if (k == nt)
+				{
+					top[nt++] = {p, 0};
+				}
+
+				top[k].second += c;
+			}
+		}
+
+		std::sort(top, top + nt, [](const auto& a, const auto& b) { return a.second > b.second; });
+		std::string pcs;
+
+		for (usz k = 0; k < nt && k < 8; k++)
+		{
+			fmt::append(pcs, " 0x%05x:%u", top[k].first, top[k].second);
+		}
+
+		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u SPUPARK=%u SP10=%u SP11=%u: jobs taken (data) %llu (%.0f a second), delayed %llu, added %.1f ms (%.1f us a job); queues %u (first 0x%x), mutex 0x%x; GETLLARs %llu, at 0x4e84 %llu (kernel resident %llu), PUTLLC ok at 0x4e18 %llu (on the count read's line %llu); top GETLLAR pcs since boot:%s (%.1f s)",
+			vd1::live(vd1::lf::DLYSPU), vd1::live(vd1::lf::SPUPARK), vd1::live(vd1::lf::SP10), vd1::live(vd1::lf::SP11), takes, takes / secs, jobs, us / 1000.,
+			jobs ? 1. * us / jobs : 0., s_qn.load(), s_q0.load(), t_q.mutex_ea, d[0], d[1], d[2], d[3], d[4], pcs, secs);
+	}
+
+	// A successful PUTLLC on a learned queue line whose count word dropped by exactly one: a job taken (any pc, any image)
+	static bool data_take(const spu_thread& spu, u32 line, u32 lsa)
+	{
+		for (u32 i = 0; i < t_q.n; i++)
+		{
+			if (t_q.line[i] == line)
+			{
+				be_t<u32> before_be, after_be;
+				std::memcpy(&before_be, spu.rdata + t_q.off[i], 4);
+				std::memcpy(&after_be, spu.ls + (lsa & 0x3ff80) + t_q.off[i], 4);
+				const u32 before = before_be, after = after_be;
+				return before != 0 && after == before - 1;
+			}
+		}
+
+		return false;
 	}
 
 	// SPUPARK=T (X527.16): park an SPU in the kernel's idle cycle instead of letting it go round. The kernel's job loop runs
@@ -4102,12 +4311,14 @@ namespace vd1_jq
 			r[3], r[4] / 1000., r[3] ? 1. * r[4] / r[3] : 0., r[5], r[6] / 1000., r[5] ? 1. * r[6] / r[5] : 0., r[7], r[8], r[9], r[10] / 1000., r[11] ? 1. * r[10] / r[11] : 0., r[11], secs);
 	}
 
-	// The mutex's line and the owner doubleword's offset in it (0 = not a mapped, aligned EA)
-	static u32 mutex_line(const spu_thread& spu, u32& off)
+	// The mutex's line and the owner doubleword's offset in it (0 = none learned). X527.16f: from the data, never the pc: the
+	// descriptor word at LS 0x3c0c (kernel data below the job images, like the queue context at 0x3e00), accepted by
+	// learn_queues when two reads agree and the EA is mapped and 8-aligned (build b06f3945 showed the kernel's atomics at
+	// other pcs than this image's, so the pc tests never matched)
+	static u32 mutex_line(const spu_thread&, u32& off)
 	{
-		const u32 ea = spu._ref<u32>(ls_mutex_ea);
-		off = ea & 0x78;
-		return ea % 8 == 0 && ea >= 0x10000 && vm::check_addr(ea & -128) ? ea & -128 : 0;
+		off = t_q.mutex_ea & 0x78;
+		return t_q.mutex_ea & -128;
 	}
 
 	static void mutex_wait(spu_thread& spu, u32 line, u32 off)
@@ -4166,21 +4377,22 @@ namespace vd1_jq
 		t_m.c[why]++;
 	}
 
-	// GETLLAR at the CAS helper (kernel resident): a try on the mutex line
+	// Any GETLLAR on the learned mutex line: a try (X527.16f: from the data, any pc)
 	static void mutex_on_getllar(spu_thread& spu, u32 line)
 	{
 		u32 off = 0;
 
-		if (line != mutex_line(spu, off) || !line)
+		if (!line || line != mutex_line(spu, off))
 		{
 			return;
 		}
 
 		t_m.c[2]++;
 
-		if (t_m.fails >= 2 && t_m.t_fail)
+		// Two failed compares since this SPU's last take (the recursive try, then a real one): the guest's delay just ran.
+		// Never while this SPU holds it (t_take): the owner would not reach 0 before the bound.
+		if (t_m.fails >= 2 && t_m.t_fail && !t_m.t_take)
 		{
-			// The recursive try and at least one real try failed: the guest's delay just ran (from that PUTLLC to here)
 			t_m.c[3]++;
 			t_m.c[4] += get_system_time() - t_m.t_fail;
 			t_m.contended = true;
@@ -4195,43 +4407,44 @@ namespace vd1_jq
 		flush_mutex();
 	}
 
-	// PUTLLC (either result) at the CAS or store-doubleword helper on the mutex line
-	static void mutex_on_putllc(spu_thread& spu, u32 line, bool ok)
+	// Any PUTLLC (either result) on the learned mutex line, told apart by its data (X527.16f): an unchanged write-back is a
+	// failed compare; a successful store that takes the owner doubleword from 0 to non-0 is a take, from non-0 to 0 a release
+	static void mutex_on_putllc(spu_thread& spu, u32 line, bool ok, u32 lsa)
 	{
-		const u32 pc = spu.pc;
-
-		if ((pc != ls_cas_putllc_miss && pc != ls_cas_putllc_set && pc != ls_st64_putllc) || !kernel_resident(spu))
-		{
-			return;
-		}
-
 		u32 off = 0;
 
-		if (line != mutex_line(spu, off) || !line)
+		if (!line || line != mutex_line(spu, off))
 		{
 			return;
 		}
 
-		if (pc == ls_cas_putllc_miss)
+		const u8* const written = spu.ls + (lsa & 0x3ff80);
+
+		if (std::memcmp(written, spu.rdata, 128) == 0)
 		{
 			t_m.fails++;
 			t_m.t_fail = get_system_time();
 		}
-		else if (pc == ls_cas_putllc_set && ok)
+		else if (ok)
 		{
-			// Taken (the recursive take too)
-			t_m.c[0]++;
-			t_m.c[1] += t_m.contended;
-			t_m.fails = 0;
-			t_m.contended = false;
-			t_m.t_take = get_system_time();
-		}
-		else if (pc == ls_st64_putllc && ok && t_m.t_take)
-		{
-			// Released (owner = 0)
-			t_m.c[10] += get_system_time() - t_m.t_take;
-			t_m.c[11]++;
-			t_m.t_take = 0;
+			u64 before = 0, after = 0;
+			std::memcpy(&before, spu.rdata + off, 8);
+			std::memcpy(&after, written + off, 8);
+
+			if (!before && after)
+			{
+				t_m.c[0]++;
+				t_m.c[1] += t_m.contended;
+				t_m.fails = 0;
+				t_m.contended = false;
+				t_m.t_take = get_system_time();
+			}
+			else if (before && !after && t_m.t_take)
+			{
+				t_m.c[10] += get_system_time() - t_m.t_take;
+				t_m.c[11]++;
+				t_m.t_take = 0;
+			}
 		}
 
 		flush_mutex();
@@ -4243,23 +4456,41 @@ namespace vd1_jq
 	{
 		const u32 pc = spu.pc;
 
-		if (pc < 0x4000)
+		// X527.16e: the diagnostics and the 10-s line (every hooked GETLLAR)
+		heartbeat(spu, pc);
+
+		if (pc == ls_load_getllar)
+		{
+			t_q.d[1]++;
+			t_q.d[2] += kernel_resident(spu);
+		}
+
+		// X527.16f: everything below from the data (lines learned from the kernel's context), not from pcs
+		if (pc < 0x4000 || line == spu.spurs_addr)
 		{
 			// The SPURS kernel or its modules (the workload selection between two rounds of the idle cycle)
 			t_p.spurs_mfc++;
 			return;
 		}
 
-		if (pc != ls_load_getllar || !kernel_resident(spu))
+		// The mutex's tries (SP10 / SP11)
+		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11))
 		{
-			// The mutex's tries (SP10 / SP11)
-			if (pc == ls_cas_getllar && (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) && kernel_resident(spu))
-			{
-				mutex_on_getllar(spu, line);
-			}
+			mutex_on_getllar(spu, line);
+		}
 
-			// A job's atomics or the kernel's others (a pop, the mutex, the bookkeeping, a decrement): not the idle cycle
-			park_clear();
+		// A count read: a GETLLAR on a learned queue line (the pop's CAS and the take's decrement too: they come with no
+		// SPURS activity in between, so park_at_read never parks on them). Other GETLLARs leave the set alone: what ends
+		// the idle cycle is a changing store (on_putllc_ok) or a take.
+		bool queue = false;
+
+		for (u32 i = 0; i < t_q.n && !queue; i++)
+		{
+			queue = t_q.line[i] == line;
+		}
+
+		if (!queue)
+		{
 			return;
 		}
 
@@ -4271,16 +4502,30 @@ namespace vd1_jq
 		}
 	}
 
-	// A PUTLLC that succeeded: a job take when it is the decrement of the line the last count read was on
-	static void on_putllc_ok(spu_thread& spu, u32 line)
+	// A PUTLLC that succeeded: a job take when a learned queue's count word dropped by one (X527.16e; the old pc test,
+	// the decrement at 0x4e18 on the last count read's line, is only counted)
+	static void on_putllc_ok(spu_thread& spu, u32 line, u32 lsa)
 	{
-		if (spu.pc != ls_dec_putllc || !t_s.load_line || line != t_s.load_line || !kernel_resident(spu))
+		if (spu.pc == ls_dec_putllc)
+		{
+			t_q.d[3]++;
+			t_q.d[4] += t_s.load_line && line == t_s.load_line;
+		}
+
+		// X527.16f: SPUPARK's idle cycle ends at a changing store outside the SPURS kernel (a pop, the mutex, the bookkeeping,
+		// a job's atomics); unchanged write-backs (the count reads, failed compares) leave it
+		if (vd1::live(vd1::lf::SPUPARK) && spu.pc >= 0x4000 && line != spu.spurs_addr && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
+		{
+			park_clear();
+		}
+
+		if (!data_take(spu, line, lsa))
 		{
 			return;
 		}
 
-		// The job's own counter and the mutex's count are decremented by the same helper later: never a take
 		t_s.load_line = 0;
+		t_q.takes++;
 
 		// SPUPARK: a job taken ends the idle cycle (the set starts again); after a park that ended at the bound it is late
 		if (vd1::live(vd1::lf::SPUPARK))
@@ -5224,8 +5469,77 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 	return busy_waiting_switch;
 }
 
+// vanillad1: X527.15 SP38 (live, counters only): what "SPU Verification" costs and how often it finds code changed. The recompiled
+// code checksums a function's LS words at every entry through the dispatcher (SPULLVMRecompiler.cpp, main_func: about one
+// iteration a 64 bytes, added to spu_thread::block_counter on a pass; block_failure++ when the words differ and the dispatcher
+// looks up other code). Per SPU thread, every 1,024 MFC commands, the two counters' growth and the GETs into LS are added to
+// these; one "vanillad1: spu code check 10s" line every 10 s while on.
+namespace vd1_spuchk
+{
+	atomic_t<u64> s_iter{0}, s_fail{0}, s_gets{0}, s_get_bytes{0}, s_lists{0}, s_getllar{0}, s_cmds{0};
+	atomic_t<u64> s_last_ms{0};
+
+	void tick(spu_thread& spu)
+	{
+		thread_local u64 t_counter = umax, t_failure = 0;
+		thread_local u64 t_gets = 0, t_get_bytes = 0, t_lists = 0, t_getllar = 0;
+		thread_local u32 t_calls = 0;
+
+		switch (spu.ch_mfc_cmd.cmd)
+		{
+		case MFC_GET_CMD:
+		case MFC_GETB_CMD:
+		case MFC_GETF_CMD: t_gets++; t_get_bytes += spu.ch_mfc_cmd.size; break;
+		case MFC_GETL_CMD:
+		case MFC_GETLB_CMD:
+		case MFC_GETLF_CMD: t_lists++; break;
+		case MFC_GETLLAR_CMD: t_getllar++; break;
+		default: break;
+		}
+
+		if (++t_calls & 1023)
+		{
+			return;
+		}
+
+		if (t_counter != umax)
+		{
+			s_iter += spu.block_counter - t_counter;
+			s_fail += spu.block_failure - t_failure;
+		}
+		t_counter = spu.block_counter;
+		t_failure = spu.block_failure;
+		s_gets += std::exchange(t_gets, 0);
+		s_get_bytes += std::exchange(t_get_bytes, 0);
+		s_lists += std::exchange(t_lists, 0);
+		s_getllar += std::exchange(t_getllar, 0);
+		s_cmds += 1024;
+
+		const u64 now = get_system_time() / 1000;
+		const u64 last = s_last_ms.load();
+		if (!last)
+		{
+			s_last_ms.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last >= 10'000 && s_last_ms.compare_and_swap_test(last, now))
+		{
+			const u64 iter = s_iter.exchange(0), fail = s_fail.exchange(0);
+			spu_log.notice("vanillad1: spu code check 10s: SP38=%u checksum iterations %llu (~%.1f MiB of LS words checked), code changed at entry %llu; "
+				"MFC commands %llu: GETs %llu (%.1f MiB into LS), list GETs %llu, GETLLAR %llu", vd1::live(vd1::lf::SP38), iter, iter * 64 / 1048576.,
+				fail, s_cmds.exchange(0), s_gets.exchange(0), s_get_bytes.exchange(0) / 1048576., s_lists.exchange(0), s_getllar.exchange(0));
+		}
+	}
+}
+
 bool spu_thread::process_mfc_cmd()
 {
+	if (vd1::live(vd1::lf::SP38)) [[unlikely]] // vanillad1: X527.15 SP38: counters
+	{
+		vd1_spuchk::tick(*this);
+	}
+
 	// Stall infinitely if MFC queue is full
 	while (mfc_size >= 16) [[unlikely]]
 	{
@@ -5804,7 +6118,7 @@ bool spu_thread::process_mfc_cmd()
 			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU, SPUPARK); the test_stopped below ends the wait state
 			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK)) [[unlikely]]
 			{
-				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128);
+				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128, ch_mfc_cmd.lsa);
 			}
 		}
 		else
@@ -5815,7 +6129,7 @@ bool spu_thread::process_mfc_cmd()
 		// vanillad1 (X527.16b): the JobQueue kernel mutex's tries and releases (SP10, SP11), either result
 		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) [[unlikely]]
 		{
-			vd1_jq::mutex_on_putllc(*this, ch_mfc_cmd.eal & -128, ch_atomic_stat.get_value() == MFC_PUTLLC_SUCCESS);
+			vd1_jq::mutex_on_putllc(*this, ch_mfc_cmd.eal & -128, ch_atomic_stat.get_value() == MFC_PUTLLC_SUCCESS, ch_mfc_cmd.lsa);
 		}
 
 		if (dump)
@@ -8587,3 +8901,340 @@ DECLARE(spu_thread::g_raw_spu_ctr){};
 DECLARE(spu_thread::g_raw_spu_id){};
 DECLARE(spu_thread::g_spu_work_count){};
 DECLARE(spu_thread::g_spu_waiters_by_value){};
+
+// vanillad1 (X527.20) ------------------------------------------------------------------------------------------------
+// SP37 (vd1_live.h): Destiny's edge_culling job, its transform + cull function (LS 0x72d8 -> 0x72e8 -> 0x6f20, ~52 % of
+// the job's SPU time: re/notes/X527.20/edge_culling.md) run natively (vd1_edge_cull.h). The JIT calls vd1_ec_hook at the
+// function's entry and at its one return site, only in a program whose words there are the job's (SPULLVMRecompiler.cpp);
+// the host also checks the code and constants it stands for (a hash, taken again when a 16-word fingerprint changes).
+//   SP37=1: the host writes every byte the function would (or declines: then the SPU runs it), sets r3 and resumes the
+//           SPU at the return address.
+//   SP37=2: check: the host computes into a copy of the LS, the SPU runs the function as stock, and at the return site
+//           the whole LS (every byte) and r3 are compared with the copy; the first differences are logged.
+//   SP37=3 / 4: the same as 1 / 2. They were "the PS3's rule" (backfaces culled in cull modes 2 / 3), but build
+//           83e2d805 showed RPCS3 applies it too: the SPU thread rounds toward zero, so the job's FNMS mask trick keeps
+//           the backface bit (edge_culling.md). One rule, bit-exact with RPCS3 and the PS3 alike.
+//   0: stock (the hook returns at once).
+// Every 10 s while SP37 is on: "vanillad1: ec 10s: SP37=<n>: calls <n>, replaced <n>, checked <n>: equal <n>, different
+// <n> (r3 <n>, LS bytes <n>), missed <n>; declined: <reason> <n> ...; modes 0/1/2/3 <n>/<n>/<n>/<n>; vertices <n>;
+// by cull mode 1/2/3: triangles <n>/<n>/<n>, kept <n>/<n>/<n>, kept without backface <n>/<n>/<n> (backface cut <pct> %);
+// host <ms> (<us> a call), stock <ms> (<us> a call, check mode) (<s>)".
+// "stock" is the SPU's own time for the function (entry to return, check mode): host / stock is the speed-up.
+#include "vd1_edge_cull.h"
+#include <chrono>
+#include <string>
+#include <vector>
+
+namespace
+{
+	struct vd1_ec_stats_t
+	{
+		atomic_t<u64> calls{0}, replaced{0}, checked{0}, equal{0}, diff{0}, diff_r3{0}, diff_bytes{0}, missed{0};
+		atomic_t<u64> declined[vd1_ec::r_count]{};
+		atomic_t<u64> modes[4]{};
+		atomic_t<u64> vertices{0};
+		atomic_t<u64> triangles[4]{}, kept[4]{}, kept_nobf[4]{}; // by cull mode (1..3)
+		atomic_t<u64> host_ns{0}, host_n{0}, stock_ns{0}, stock_n{0};
+		atomic_t<u64> last_us{0};
+		atomic_t<u32> diff_logged{0};
+	};
+
+	vd1_ec_stats_t s_vd1_ec;
+	atomic_t<u32> s_vd1_ec_jit_fma{1};
+
+	struct vd1_ec_pending_t
+	{
+		bool active = false;
+		u32 reason = 0;
+		u32 sp = 0;
+		u32 r3 = 0;
+		std::chrono::steady_clock::time_point t0{};
+		std::vector<u8> ls;
+	};
+
+	thread_local vd1_ec_pending_t t_vd1_ec;
+
+	u64 vd1_ec_ns(std::chrono::steady_clock::duration d)
+	{
+		return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+	}
+
+	void vd1_ec_log()
+	{
+		auto& s = s_vd1_ec;
+		const u64 now = get_system_time();
+		const u64 last = s.last_us.load();
+
+		if (!last)
+		{
+			s.last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s.last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		std::string decl;
+
+		for (u32 i = 1; i < vd1_ec::r_count; i++)
+		{
+			if (const u64 v = s.declined[i].exchange(0))
+			{
+				fmt::append(decl, " %s %llu", vd1_ec::reason_name(i), v);
+			}
+		}
+
+		const u64 calls = s.calls.exchange(0), host_ns = s.host_ns.exchange(0), host_n = s.host_n.exchange(0);
+		const u64 stock_ns = s.stock_ns.exchange(0), stock_n = s.stock_n.exchange(0);
+		const u64 m0 = s.modes[0].exchange(0), m1 = s.modes[1].exchange(0), m2 = s.modes[2].exchange(0), m3 = s.modes[3].exchange(0);
+		u64 tri[4]{}, kp[4]{}, kn[4]{};
+
+		for (u32 i = 1; i < 4; i++)
+		{
+			tri[i] = s.triangles[i].exchange(0);
+			kp[i] = s.kept[i].exchange(0);
+			kn[i] = s.kept_nobf[i].exchange(0);
+		}
+
+		const u64 kp_all = kp[1] + kp[2] + kp[3], kn_all = kn[1] + kn[2] + kn[3];
+
+		spu_log.warning("vanillad1: ec 10s: SP37=%u: calls %llu, replaced %llu, checked %llu: equal %llu, different %llu (r3 %llu, LS bytes %llu), missed %llu; declined:%s; modes 0/1/2/3 %llu/%llu/%llu/%llu; vertices %llu; by cull mode 1/2/3: triangles %llu/%llu/%llu, kept %llu/%llu/%llu, kept without backface %llu/%llu/%llu (backface cut %.1f %%); host %.2f ms (%.1f us a call), stock %.2f ms (%.1f us a call, check mode) (%.1f s)",
+			vd1::live(vd1::lf::SP37), calls, s.replaced.exchange(0), s.checked.exchange(0), s.equal.exchange(0), s.diff.exchange(0), s.diff_r3.exchange(0),
+			s.diff_bytes.exchange(0), s.missed.exchange(0), decl.empty() ? " none" : decl.c_str(), m0, m1, m2, m3, s.vertices.exchange(0),
+			tri[1], tri[2], tri[3], kp[1], kp[2], kp[3], kn[1], kn[2], kn[3], kn_all ? 100. * (kn_all - kp_all) / kn_all : 0.,
+			host_ns / 1e6, host_n ? host_ns / 1e3 / host_n : 0., stock_ns / 1e6, stock_n ? stock_ns / 1e3 / stock_n : 0., (now - last) / 1e6);
+	}
+
+	// At the return site in check mode: the SPU's LS and r3 against the host's copy
+	void vd1_ec_compare(spu_thread& spu)
+	{
+		auto& p = t_vd1_ec;
+		auto& s = s_vd1_ec;
+		const u8* ls = spu._ptr<u8>(0);
+		s.checked++;
+
+		const bool r3_ok = spu.gpr[3]._u32[3] == p.r3;
+		const bool ls_ok = std::memcmp(ls, p.ls.data(), SPU_LS_SIZE) == 0;
+
+		if (r3_ok && ls_ok)
+		{
+			s.equal++;
+			return;
+		}
+
+		s.diff++;
+
+		if (!r3_ok)
+		{
+			s.diff_r3++;
+		}
+
+		u64 bytes = 0;
+		u32 quads[4]{};
+		u32 nq = 0;
+
+		for (u32 a = 0; a < SPU_LS_SIZE; a += 16)
+		{
+			if (std::memcmp(ls + a, p.ls.data() + a, 16) == 0)
+			{
+				continue;
+			}
+
+			for (u32 i = 0; i < 16; i++)
+			{
+				bytes += ls[a + i] != p.ls[a + i];
+			}
+
+			if (nq < 4)
+			{
+				quads[nq++] = a;
+			}
+		}
+
+		s.diff_bytes += bytes;
+
+		if (s.diff_logged++ < 16)
+		{
+			std::string text;
+
+			for (u32 i = 0; i < nq; i++)
+			{
+				fmt::append(text, " [0x%05x spu ", quads[i]);
+
+				for (u32 j = 0; j < 16; j++)
+				{
+					fmt::append(text, "%02x", static_cast<u32>(ls[quads[i] + j]));
+				}
+
+				text += " host ";
+
+				for (u32 j = 0; j < 16; j++)
+				{
+					fmt::append(text, "%02x", static_cast<u32>(p.ls[quads[i] + j]));
+				}
+
+				text += ']';
+			}
+
+			spu_log.error("vanillad1: ec check: r3 spu %u host %u, %llu LS bytes differ (sp 0x%05x):%s", spu.gpr[3]._u32[3], p.r3, bytes, p.sp, text);
+		}
+	}
+}
+
+void vd1_ec_set_jit_fma(bool on)
+{
+	s_vd1_ec_jit_fma = on ? 1 : 0;
+}
+
+bool vd1_ec_hook(spu_thread& spu, u32 pc)
+{
+	auto& p = t_vd1_ec;
+	auto& s = s_vd1_ec;
+
+	if (pc == vd1_ec::return_pc)
+	{
+		if (!p.active)
+		{
+			return false;
+		}
+
+		p.active = false;
+
+		if (spu.gpr[1]._u32[3] != p.sp)
+		{
+			s.missed++;
+			return false;
+		}
+
+		s.stock_ns += vd1_ec_ns(std::chrono::steady_clock::now() - p.t0);
+		s.stock_n++;
+
+		if (p.reason == vd1_ec::done)
+		{
+			vd1_ec_compare(spu);
+		}
+
+		return false;
+	}
+
+	if (pc != vd1_ec::entry_pc)
+	{
+		return false;
+	}
+
+	if (p.active)
+	{
+		p.active = false;
+		s.missed++;
+	}
+
+	const u32 sw = vd1::live(vd1::lf::SP37);
+
+	if (!sw)
+	{
+		return false;
+	}
+
+	vd1_ec_log();
+	s.calls++;
+
+	vd1_ec::input in{};
+	in.ctx = spu.gpr[3]._u32[3];
+	in.mode = spu.gpr[4]._u32[3];
+	in.base = spu.gpr[5]._u32[3];
+	in.sp = spu.gpr[1]._u32[3];
+
+	// a register quad as stqd stores it (the preferred word first, big-endian)
+	const auto quad = [&](u32 r, u8* dst)
+	{
+		for (u32 i = 0; i < 16; i++)
+		{
+			dst[i] = spu.gpr[r]._u8[15 - i];
+		}
+	};
+
+	quad(0, in.r0);
+	quad(1, in.r1);
+	quad(4, in.r4);
+	quad(126, in.r126);
+
+	for (u32 i = 0; i < 14; i++)
+	{
+		quad(80 + i, in.r80[i]);
+	}
+
+	if (in.mode < 4)
+	{
+		s.modes[in.mode]++;
+	}
+
+	static const bool s_cpu_ok = utils::has_sse41();
+	const bool use_fma = s_vd1_ec_jit_fma != 0;
+	vd1_ec::result res{};
+
+	// the counts of a call the host computed: kept, and kept without the backface term, by cull mode
+	const auto count = [&]()
+	{
+		s.vertices += res.vertices;
+
+		if (res.mode >= 1 && res.mode <= 3)
+		{
+			s.triangles[res.mode] += res.triangles;
+			s.kept[res.mode] += res.kept;
+			s.kept_nobf[res.mode] += res.kept_nobf;
+		}
+	};
+
+	// 2 and 4: check; any other non-zero value: replace (3 = 1, 4 = 2: one rule since build 83e2d805's reading)
+	if (sw == 2 || sw == 4)
+	{
+		p.ls.resize(SPU_LS_SIZE);
+		std::memcpy(p.ls.data(), spu._ptr<u8>(0), SPU_LS_SIZE);
+		const auto t0 = std::chrono::steady_clock::now();
+		const u32 r = vd1_ec::run(p.ls.data(), in, res, use_fma, s_cpu_ok);
+		s.host_ns += vd1_ec_ns(std::chrono::steady_clock::now() - t0);
+		s.host_n++;
+
+		if (r != vd1_ec::done)
+		{
+			s.declined[r]++;
+		}
+		else
+		{
+			count();
+		}
+
+		p.active = true;
+		p.reason = r;
+		p.sp = in.sp;
+		p.r3 = res.r3;
+		p.t0 = std::chrono::steady_clock::now();
+		return false;
+	}
+
+	const auto t0 = std::chrono::steady_clock::now();
+	const u32 r = vd1_ec::run(spu._ptr<u8>(0), in, res, use_fma, s_cpu_ok);
+	s.host_ns += vd1_ec_ns(std::chrono::steady_clock::now() - t0);
+	s.host_n++;
+
+	if (r != vd1_ec::done)
+	{
+		s.declined[r]++;
+		return false;
+	}
+
+	s.replaced++;
+	count();
+
+	// r3 = 3 x kept in all four words (the SPU's `ori r3, r80, 0` of a splat); the volatile registers it leaves
+	// otherwise are dead at the return (the SPU ABI)
+	for (u32 i = 0; i < 4; i++)
+	{
+		spu.gpr[3]._u32[i] = res.r3;
+	}
+
+	spu.pc = spu.gpr[0]._u32[3] & 0x3fffc;
+	return true;
+}

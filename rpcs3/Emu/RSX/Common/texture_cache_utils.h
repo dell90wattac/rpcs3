@@ -11,6 +11,7 @@
 #include <list>
 #include <unordered_set>
 #include <atomic>
+#include <array> // vanillad1: X527.15 SP24
 
 namespace rsx
 {
@@ -69,6 +70,17 @@ namespace rsx
 			return static_cast<u32>(v >> 32) == base && static_cast<u32>(v) >= hot_writes;
 		}
 	}
+
+	// vanillad1: X527.15 SP24: why a vertex watch section became dirty, by the invalidation running on this thread (set by
+	// invalidate_range_impl_base): 0 none (a direct discard), 1 a write fault, 2 a read with write-backs, 3 a surface over it,
+	// 4 unmap, 5 other
+	inline thread_local u32 g_vd1_vx_cause = 0;
+	inline std::array<atomic_t<u32>, 6> g_vd1_vx_dirty_by{};
+	// vanillad1: X527.15 SP24: one epoch a chunk (base >> g_vd1_vx_shift), moved each time its watch turns dirty (set by the backend
+	// once, before any watch exists; the vertex reuse's lock-free validity)
+	inline atomic_t<u32>* g_vd1_vx_epochs = nullptr;
+	inline u32 g_vd1_vx_shift = 16;
+	inline atomic_t<u32> g_vd1_vx_any_epoch{0}; // vanillad1: X527.15 SP36: moved with every chunk epoch (any watch turned dirty)
 
 	static inline void memory_protect(const address_range32& range, utils::protection prot)
 	{
@@ -282,6 +294,13 @@ namespace rsx
 		atomic_t<u32> locked_count = 0;
 		atomic_t<u32> unreleased_count = 0;
 		ranged_storage_type *m_storage = nullptr;
+
+	public:
+		// vanillad1: X527.15 SP21: moves when a section owned by this block may start to match a lookup it did not match
+		// before (made clean, reset to a new range, or given new resources); the texture lookup memo's per-block validity
+		atomic_t<u64> vd1_epoch = 1;
+
+	private:
 
 		inline void add_owned_section_overlaps(section_storage_type &section)
 		{
@@ -1185,6 +1204,8 @@ namespace rsx
 			// Destroy if necessary
 			destroy();
 
+			if (m_block) m_block->vd1_epoch++; // vanillad1: X527.15 SP21
+
 			// Superclass
 			rsx::buffered_section::reset(memory_range);
 
@@ -1245,6 +1266,8 @@ namespace rsx
 			AUDIT(exists());
 			AUDIT(valid_range());
 
+			m_block->vd1_epoch++; // vanillad1: X527.15 SP21: new resources (a create on this section, also a repeated one)
+
 			if (triggered_exists_callbacks) return;
 			triggered_exists_callbacks = true;
 
@@ -1286,6 +1309,14 @@ namespace rsx
 		{
 			if (new_dirty == false && !is_locked() && context == texture_upload_context::shader_read)
 				return;
+
+			if (dirty && !new_dirty && m_block) m_block->vd1_epoch++; // vanillad1: X527.15 SP21: made clean
+			if (!dirty && new_dirty && context == texture_upload_context::vd1_vertex) [[unlikely]] // X527.15 SP24
+			{
+				g_vd1_vx_dirty_by[g_vd1_vx_cause < 6 ? g_vd1_vx_cause : 5]++;
+				if (g_vd1_vx_epochs) g_vd1_vx_epochs[get_section_base() >> g_vd1_vx_shift]++;
+				g_vd1_vx_any_epoch++; // X527.15 SP36
+			}
 
 			dirty = new_dirty;
 
