@@ -436,7 +436,22 @@ namespace rsx
 				RSX(ctx)->recover_fifo();
 
 				rsx_log.error("Invalid NV4097_SET_INDEX_ARRAY_DMA value: 0x%x", arg);
+				return;
 			}
+
+			vd1_set_index_array(ctx, reg, arg); // vanillad1: X527.17k DMERGE SP40=4
+		}
+
+		// vanillad1: X527.17k DMERGE SP40=4: in a clause SP40 built, a change of the index array (address, or DMA / type) while
+		// the RSX is still in begin/end (the flattener chained across it) is deferred as a barrier, as the vertex offsets are:
+		// the register keeps its value until the subdraw that follows the change. Any other clause: nothing (stock)
+		void vd1_set_index_array(context* ctx, u32 reg, u32 arg)
+		{
+			if (!RSX(ctx)->in_begin_end || !REGS(ctx)->current_draw_clause.vd1_dmerge) [[likely]]
+			{
+				return;
+			}
+			util::push_draw_parameter_change(ctx, vd1_index_array_barrier, reg, arg, 0, reg == NV4097_SET_INDEX_ARRAY_DMA ? 1 : 0);
 		}
 
 		///// Drawing

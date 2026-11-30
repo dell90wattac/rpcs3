@@ -740,6 +740,9 @@ namespace rsx
 		// - the same primitive as the run's; at most vd1m_run_cap draws; the run's FIFO span at most vd1m_span_cap bytes;
 		// - stage 1's fixes: the constant-load replay register and patch_transform_constants' window (P8's device loss).
 		// SP40=3 keeps only constant data (a changed load or vertex offset ends the run): the safer first stage to try.
+		// SP40=4 (X527.17k) = 1 + a changed index array address or DMA / type as a barrier (nv4097 vd1_set_index_array defers it
+		// in an SP40 clause; the replay sets the registers before the subdraw; get_raw_index_array and the visitor read them
+		// per subdraw, so each subdraw uploads and binds its own indices, as a separate draw does; no instancing).
 		// X527.17j, agent 20's review (re/notes/X527.20/review_sp40.md):
 		// - 2: an SP40 clause copies its constant words (draw_call.cpp vd1_insert_constants_copy), never read from the FIFO again;
 		// - 3: once a load / vertex change is deferred in the open clause, those 19 registers hold old values (the handler rolls
@@ -788,6 +791,10 @@ namespace rsx
 			u32 breaker = 0, prim = 0, run = 0, run_pos = 0;
 			bool held = false, load_held = false; // X527.17j review 3 / 4, as the flattener's
 			u32 load_value = 0, load_old = 0, draw_reg = 0;
+			// X527.17k: BEGINs 1 refuses for an index array change alone that 4 would chain (1's runs and caps); breaker4 = the
+			// gap's first breaker other than the index array
+			u64 with_index = 0;
+			u32 breaker4 = 0;
 		};
 
 		vd1m_stats_t g_vd1m;
@@ -879,7 +886,7 @@ namespace rsx
 				{
 					s.between = true;
 					s.barrier = s.needs_full = false;
-					s.breaker = 0;
+					s.breaker = s.breaker4 = 0;
 					return;
 				}
 
@@ -893,6 +900,10 @@ namespace rsx
 					else if (s.run >= vd1m_run_cap) reason = vd1m_r_run_cap;
 					else if (pos - s.run_pos > vd1m_span_cap) reason = vd1m_r_span_cap;
 					else chained = true;
+
+					// X527.17k: SP40=4 would chain it (the index change is its barrier)
+					s.with_index += reason == vd1m_k_index && !s.breaker4 && s.prim == value && s.run < vd1m_run_cap &&
+						pos - s.run_pos <= vd1m_span_cap;
 				}
 
 				if (chained)
@@ -933,7 +944,7 @@ namespace rsx
 				return;
 			}
 
-			if (!s.between || s.breaker)
+			if (!s.between || s.breaker4) // X527.17k: an index array breaker alone: go on looking (for with_index)
 			{
 				return;
 			}
@@ -955,7 +966,8 @@ namespace rsx
 			case vd1m_k_constants:
 				if (s.load_held && std::max(s.load_old, s.load_value) > vd1m_load_fits)
 				{
-					s.breaker = vd1m_k_load; // review 3: the packet may not fit under the old or the pending load
+					s.breaker = s.breaker ? s.breaker : vd1m_k_load; // review 3: the packet may not fit under the old or the pending load
+					s.breaker4 = vd1m_k_load;
 					break;
 				}
 				s.barrier = true;
@@ -965,7 +977,8 @@ namespace rsx
 				s.load_value = value;
 				[[fallthrough]];
 			case vd1m_k_vertex: s.barrier = true; s.needs_full = true; s.held = true; break;
-			default: s.breaker = k; break;
+			case vd1m_k_index: s.breaker = s.breaker ? s.breaker : k; break; // SP40=1's breaker, SP40=4's barrier
+			default: s.breaker = s.breaker ? s.breaker : k; s.breaker4 = k; break;
 			}
 		}
 
@@ -985,17 +998,18 @@ namespace rsx
 			rsx_log.notice("vanillad1: DMERGE 10s: SP40=%u draws %llu, absorbed into the draw before %llu (of them with constants only %llu), "
 				"runs of 2+ %llu, longest %llu; not chained by: primitive %llu, no barrier %llu, constant load %llu, vertex offset %llu, "
 				"index array %llu, vertex format %llu, program %llu, texture %llu, other state %llu, run cap %llu, FIFO span cap %llu, "
-				"draw kind %llu",
+				"draw kind %llu; would chain with index array (SP40=4, under SP40=2) %llu",
 				vd1m_mode(), s.blocks, s.absorbed, s.absorbed_constants_only, s.runs, s.longest, s.why[vd1m_r_primitive], s.why[vd1m_r_no_barrier],
 				s.why[vd1m_k_load], s.why[vd1m_k_vertex], s.why[vd1m_k_index], s.why[vd1m_k_format], s.why[vd1m_k_program],
-				s.why[vd1m_k_texture], s.why[vd1m_k_state], s.why[vd1m_r_run_cap], s.why[vd1m_r_span_cap], s.why[vd1m_r_draw_kind]);
+				s.why[vd1m_k_texture], s.why[vd1m_k_state], s.why[vd1m_r_run_cap], s.why[vd1m_r_span_cap], s.why[vd1m_r_draw_kind],
+				s.with_index);
 			const vd1m_stats_t keep = s;
 			s = {};
 			s.last_us = now;
 			s.between = keep.between; s.barrier = keep.barrier; s.needs_full = keep.needs_full;
 			s.breaker = keep.breaker; s.prim = keep.prim; s.run = keep.run; s.run_pos = keep.run_pos;
 			s.held = keep.held; s.load_held = keep.load_held; s.load_value = keep.load_value; s.load_old = keep.load_old;
-			s.draw_reg = keep.draw_reg;
+			s.draw_reg = keep.draw_reg; s.breaker4 = keep.breaker4;
 		}
 
 		void flattening_helper::reset(bool _enabled)
@@ -1031,7 +1045,7 @@ namespace rsx
 
 			// vanillad1: X527.17h DMERGE: with SP40=1 / 3 the flattener is on whatever the draw count and stays on (stock turns it
 			// off when it collapsed under 500 draws a frame, and on only above 2,000: neither fits a live A/B)
-			if (const u32 vd1m = vd1m_mode(); (vd1m == 1 || vd1m == 3) && fifo_hint != optimization_hint::application_not_compatible)
+			if (const u32 vd1m = vd1m_mode(); (vd1m == 1 || vd1m == 3 || vd1m == 4) && fifo_hint != optimization_hint::application_not_compatible)
 			{
 				if (!enabled)
 				{
@@ -1121,7 +1135,8 @@ namespace rsx
 		{
 			u32 flush_cmd = ~0u;
 			const u32 vd1m_now = vd1m_mode();                       // vanillad1: X527.17h DMERGE (SP40)
-			const bool vd1m_on = vd1m_now == 1 || vd1m_now == 3;
+			const bool vd1m_on = vd1m_now == 1 || vd1m_now == 3 || vd1m_now == 4; // X527.17k: 4 = 1 + index array changes
+			const bool vd1m_full = vd1m_now == 1 || vd1m_now == 4;
 			switch (const u32 reg = (command.reg >> 2))
 			{
 			case NV4097_SET_BEGIN_END:
@@ -1260,6 +1275,10 @@ namespace rsx
 							// return to A must be passed on, never dropped
 							k = reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ? vd1m_k_load : vd1m_k_vertex;
 						}
+						if (k == vd1m_k_drop && vd1m_index_held && (reg == NV4097_SET_INDEX_ARRAY_ADDRESS || reg == NV4097_SET_INDEX_ARRAY_DMA))
+						{
+							k = vd1m_k_index; // X527.17k SP40=4: the same rule for the index array registers
+						}
 						if (k == vd1m_k_constants && vd1m_load_held &&
 							std::max(regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD], vd1m_load_value) > vd1m_load_fits)
 						{
@@ -1278,7 +1297,7 @@ namespace rsx
 							break;
 						case vd1m_k_load:
 						case vd1m_k_vertex:
-							if (vd1m_now == 1 && !vd1m_cut)
+							if (vd1m_full && !vd1m_cut)
 							{
 								vd1m_barrier = true;
 								vd1m_needs_full = true;
@@ -1288,6 +1307,19 @@ namespace rsx
 									vd1m_load_held = true;
 									vd1m_load_value = command.value;
 								}
+								break;
+							}
+							g_vd1m.why[k]++;
+							flush_cmd = 0u;
+							break;
+						case vd1m_k_index:
+							// X527.17k SP40=4: a changed index array address or DMA / type is a barrier too (vd1_set_index_array
+							// defers it in this SP40 clause; each subdraw uploads its own indices, as separate draws do)
+							if (vd1m_now == 4)
+							{
+								vd1m_barrier = true;
+								vd1m_needs_full = true;
+								vd1m_index_held = true;
 								break;
 							}
 							[[fallthrough]];

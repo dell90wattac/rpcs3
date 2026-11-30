@@ -1714,6 +1714,7 @@ namespace rsx
 		bind(NV4097_SET_VERTEX_DATA_BASE_INDEX, nv4097::set_index_base_offset);
 		bind_range<NV4097_SET_VERTEX_DATA_ARRAY_OFFSET, 1, 16, nv4097::set_vertex_array_offset>();
 		bind(NV4097_SET_INDEX_ARRAY_DMA, nv4097::check_index_array_dma);
+		bind(NV4097_SET_INDEX_ARRAY_ADDRESS, nv4097::vd1_set_index_array); // vanillad1: X527.17k DMERGE SP40=4 (stock: returns)
 		bind(NV4097_SET_BLEND_EQUATION, nv4097::set_blend_equation);
 		bind(NV4097_SET_BLEND_FUNC_SFACTOR, nv4097::set_blend_factor);
 		bind(NV4097_SET_BLEND_FUNC_DFACTOR, nv4097::set_blend_factor);

@@ -303,6 +303,13 @@ namespace rsx
 				result |= transform_constants_changed;
 				break;
 			}
+			case vd1_index_array_barrier:
+			{
+				// vanillad1: X527.17k DMERGE SP40=4: this subdraw's index array; upload_vertex_data reads the registers per
+				// subdraw (get_raw_index_array), as for separate draws. No vertex state flag: the ranges are rescanned anyway
+				REGS(ctx)->decode(barrier.index ? NV4097_SET_INDEX_ARRAY_DMA : NV4097_SET_INDEX_ARRAY_ADDRESS, barrier.arg0);
+				break;
+			}
 			default:
 				fmt::throw_exception("Unreachable");
 			}

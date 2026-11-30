@@ -73,7 +73,8 @@ namespace rsx
 		// vanillad1: X527.17h DMERGE (live SP40): 0 = stock; 1 = runs of draws that differ only in transform constants, a
 		// changed constant load, vertex data offsets / bases chained into one clause (each draw its own subdraw, the changes
 		// as barriers between them); 3 = constants only (a changed load or vertex offset ends the run); 2 = count only
-		// (vd1m_observe: what 1 would chain, nothing changed). RSXFIFO.cpp has the rules and the 10-s line.
+		// (vd1m_observe: what 1 would chain, nothing changed); 4 = 1 + index array address / DMA changes (X527.17k: barriers
+		// replayed per subdraw, nv4097 vd1_set_index_array). RSXFIFO.cpp has the rules and the 10-s line.
 		u32 vd1m_mode();
 		void vd1m_observe(u32 reg, u32 value, const u32* regs, u32 pos);
 		void vd1m_log();
@@ -147,8 +148,9 @@ namespace rsx
 			bool vd1m_load_held = false;   // of them the constant load, its pending value:
 			u32 vd1m_load_value = 0;
 			u32 vd1m_draw_reg = 0;         // review 4: the open clause's DRAW_ARRAYS / DRAW_INDEX_ARRAY (0: none yet)
+			bool vd1m_index_held = false;  // X527.17k SP40=4: an index array change was deferred in the open clause
 
-			void vd1m_clear_clause() { vd1m_held = vd1m_load_held = false; vd1m_draw_reg = 0; }
+			void vd1m_clear_clause() { vd1m_held = vd1m_load_held = vd1m_index_held = false; vd1m_draw_reg = 0; }
 
 			void reset(bool _enabled);
 

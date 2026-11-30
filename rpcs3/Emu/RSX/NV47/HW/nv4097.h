@@ -83,6 +83,8 @@ namespace rsx
 
 		void check_index_array_dma(context* ctx, u32 reg, u32 arg);
 
+		void vd1_set_index_array(context* ctx, u32 reg, u32 arg); // vanillad1: X527.17k DMERGE SP40=4
+
 		void set_blend_equation(context* ctx, u32 reg, u32 arg);
 
 		void set_blend_factor(context* ctx, u32 reg, u32 arg);
