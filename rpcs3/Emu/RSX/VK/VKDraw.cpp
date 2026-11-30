@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/vd1_live.h"
 #include "Emu/Cell/timers.hpp" // vanillad1: X527.14c SP3
+#include "Emu/Memory/vm.h"     // vanillad1: X527.14m RMEMO
 #include <algorithm>
 #include <unordered_map>
 #include "../Common/BufferUtils.h"
@@ -523,6 +524,7 @@ namespace vd1_texu
 		rm_hits, rm_old_cache, rm_old_surf, rm_miss, rm_stored, rm_inelig, rm_compared, rm_different, // X527.14i RMEMO
 		rm_old_block, rd_img, rd_ref, rd_ctx, rd_cls, rd_cyc, rd_xf, rd_smp, rd_sh, // X527.14j
 		rm_empties, rm_dropped, rm_evicted, // X527.14l
+		rm_old_bytes, // X527.14m
 		count
 	};
 
@@ -549,11 +551,11 @@ namespace vd1_texu
 			rsx_log.notice("vanillad1: RMEMO 10s: SP31=%u resolves looked up %llu: hits %llu, misses: cache tag moved %llu, surface tag moved %llu, "
 				"block epoch moved %llu, not held %llu; stored %llu, not storable %llu; check: compared %llu, different %llu "
 				"(image view %llu, address %llu, context %llu, format class %llu, cyclic %llu, texcoord transform %llu, sampler %llu, LOD shift %llu); "
-				"table emptied %llu times (%llu entries dropped), stores that evicted another key %llu",
-				vd1::live(vd1::lf::SP31), g[rm_hits] + g[rm_old_cache] + g[rm_old_surf] + g[rm_old_block] + g[rm_miss] + g[rm_compared], g[rm_hits],
+				"table emptied %llu times (%llu entries dropped), stores that evicted another key %llu; under-8192-texel texture bytes changed %llu",
+				vd1::live(vd1::lf::SP31), g[rm_hits] + g[rm_old_cache] + g[rm_old_surf] + g[rm_old_block] + g[rm_old_bytes] + g[rm_miss] + g[rm_compared], g[rm_hits],
 				g[rm_old_cache], g[rm_old_surf], g[rm_old_block], g[rm_miss], g[rm_stored], g[rm_inelig], g[rm_compared], g[rm_different],
 				g[rd_img], g[rd_ref], g[rd_ctx], g[rd_cls], g[rd_cyc], g[rd_xf], g[rd_smp], g[rd_sh],
-				g[rm_empties], g[rm_dropped], g[rm_evicted]);
+				g[rm_empties], g[rm_dropped], g[rm_evicted], g[rm_old_bytes]);
 		}
 		for (auto& v : g) v = 0;
 	}
@@ -744,6 +746,11 @@ void VKGSRender::load_texture_env()
 				if (vd1_rm_e->ctag != m_texture_cache.vd1_cache_tag()) vd1_texu::g[vd1_texu::rm_old_cache]++;
 				else if (vd1_rm_e->stag != m_rtts.cache_tag) vd1_texu::g[vd1_texu::rm_old_surf]++;
 				else if (vd1_rm_e->btag != m_texture_cache.vd1_block_epoch(vd1_rm_e->desc.ref_address)) vd1_texu::g[vd1_texu::rm_old_block]++;
+				// X527.14m (SP31 = 4 / 5): a texture under 8,192 texels may sit in a hash-guarded section (stock: under 4 KiB, no
+				// fault on a write, its bytes compared at each lookup): its entry holds the 4 KiB from its address, compared here
+				else if (!vd1_rm_e->bytes.empty() &&
+					std::memcmp(vd1_rm_e->bytes.data(), vm::get_super_ptr<u8>(vd1_rm_e->desc.ref_address), vd1_rm_e->bytes.size()) != 0)
+					vd1_texu::g[vd1_texu::rm_old_bytes]++;
 				else vd1_rm_would = true;
 			}
 			else
@@ -752,7 +759,7 @@ void VKGSRender::load_texture_env()
 				vd1_rm_e = vd1_free ? vd1_free : &m_vd1_rmemo[vd1_set * 4 + (m_vd1_rmemo_way[vd1_set]++ & 3)];
 			}
 
-			if (vd1_rm_would && vd1_rm_mode == 2)
+			if (vd1_rm_would && (vd1_rm_mode == 2 || vd1_rm_mode == 4))
 			{
 				vd1_texu::g[vd1_texu::rm_hits]++;
 				*sampler_state = vd1_rm_e->desc;
@@ -843,9 +850,14 @@ void VKGSRender::load_texture_env()
 				}
 				if (auto ds = std::get<1>(self->m_rtts.m_bound_depth_stencil); ds && ds->get_memory_range().overlaps(range)) overlap = true;
 
+				// X527.14m: SP31 = 4 / 5 also store a texture under 8,192 texels, with the 4 KiB from its address (a hash-guarded
+				// section is under 4 KiB and starts there: the copy covers it) when that range is readable
+				const bool wide = mode >= 4;
+				const bool under = u64{tex->width()} * tex->height() < 8192;
+				const bool bytes_ok = !under || (wide && vm::check_addr(desc->ref_address, vm::page_readable, 4096));
 				const bool storable = smp && desc->image_handle && !desc->is_cyclic_reference &&
 					desc->upload_context == rsx::texture_upload_context::shader_read &&
-					u64{tex->width()} * tex->height() >= 8192 && !overlap &&
+					bytes_ok && !overlap &&
 					!(vd1::live(vd1::lf::TINYTEX) != 2 && rsx::vd1_tinytex::is_hot(desc->ref_address));
 				if (!storable)
 				{
@@ -870,6 +882,15 @@ void VKGSRender::load_texture_env()
 				e->ctag = self->m_texture_cache.vd1_cache_tag();
 				e->stag = self->m_rtts.cache_tag;
 				e->btag = self->m_texture_cache.vd1_block_epoch(desc->ref_address); // X527.14j: the section's block (SP21's epoch)
+				if (under) // X527.14m: the bytes a hash-guarded section's lookup would compare (a superset of them)
+				{
+					e->bytes.resize(4096);
+					std::memcpy(e->bytes.data(), vm::get_super_ptr<u8>(desc->ref_address), 4096);
+				}
+				else
+				{
+					e->bytes.clear();
+				}
 				e->valid = true;
 				self->m_vd1_rmemo_any = true;
 				vd1_texu::g[vd1_texu::rm_stored]++;
