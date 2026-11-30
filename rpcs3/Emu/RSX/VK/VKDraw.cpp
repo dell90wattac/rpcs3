@@ -2147,12 +2147,21 @@ void VKGSRender::end()
 		{
 			tex = tex || ((mask & 1) && m_textures_dirty[i]);
 		}
+		bool vtex = false;
+		for (u32 mask = current_vp_metadata.referenced_textures_mask, i = 0; mask && i < 4; mask >>= 1, ++i)
+		{
+			vtex = vtex || ((mask & 1) && m_vertex_textures_dirty[i]);
+		}
 		const bool reason[dc_reasons] =
 		{
 			!!(bits & rsx::pipeline_state::fragment_program_ucode_dirty), !!(bits & rsx::pipeline_state::vertex_program_ucode_dirty),
 			!!(bits & rsx::pipeline_state::fragment_program_state_dirty), !!(bits & rsx::pipeline_state::vertex_program_state_dirty),
 			!!(bits & rsx::pipeline_state::xform_instancing_state_dirty), !!(bits & rsx::pipeline_state::pipeline_config_dirty),
-			!!(bits & rsx::pipeline_state::fragment_texture_state_dirty), !!(bits & rsx::pipeline_state::vertex_texture_state_dirty),
+			!!(bits & rsx::pipeline_state::fragment_texture_state_dirty),
+			// X527.17k: build 12 read vertex_texture_state_dirty on every draw: no backend code clears that bit (only composite
+			// masks set it). Now: a vertex texture unit the vertex program samples is marked dirty (m_vertex_textures_dirty,
+			// which load_texture_env clears); a program that samples none never counts (a changed program counts as vp ucode)
+			vtex,
 			m_samplers_dirty.load(), tex
 		};
 		vd1_dc.on = true;
