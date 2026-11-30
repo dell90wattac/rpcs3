@@ -1919,8 +1919,19 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	// Update vertex fetch parameters
 	update_vertex_env(sub_index, upload_info);
 
+	// vanillad1: X527.17j DMERGE review 1: in a clause SP40 built, each subdraw's upload can switch views (SP24's slot view for a
+	// reused block, the ring view for a miss, a re-created ring view): bind again whenever a view differs from the one bound
+	// (stock binds once a clause; its multi-subdraw clauses are rare)
+	if (draw_call.vd1_dmerge && !update_descriptors &&
+		(persistent_buffer.resourceId != m_vd1_dm_bound[0] || volatile_buffer.resourceId != m_vd1_dm_bound[1]))
+	{
+		update_descriptors = true;
+	}
+
 	if (update_descriptors)
 	{
+		m_vd1_dm_bound[0] = persistent_buffer.resourceId;
+		m_vd1_dm_bound[1] = volatile_buffer.resourceId;
 		m_program->bind_uniform(persistent_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location);
 		m_program->bind_uniform(volatile_buffer, vk::glsl::binding_set_index_vertex, m_vs_binding_table->vertex_buffers_location + 1);
 	}
