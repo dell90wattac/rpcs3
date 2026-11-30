@@ -205,7 +205,7 @@ namespace rsx
 				vd1_chain_reasons
 			};
 			u32 vd1_chain(register_pair& data, bool commit, u32& count);
-			// vanillad1: X527.17e TIGHT (live SP29): vd1_chain with put read once and kept while it bounds the packets
+			// vanillad1: X527.17e TIGHT (live SP30): vd1_chain with put read once and kept while it bounds the packets
 			// (`put` is the caller's copy; read again only when a packet would reach it; rereads counts those reads)
 			u32 vd1_chain_cached(register_pair& data, bool commit, u32& count, u32& put, u64& rereads);
 		};

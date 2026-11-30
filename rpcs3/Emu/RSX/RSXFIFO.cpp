@@ -596,7 +596,7 @@ namespace rsx
 			return vd1_chain_ok;
 		}
 
-		// vanillad1: X527.17e TIGHT (live SP29): vd1_chain's steps with the put the caller read last. A packet that lies before
+		// vanillad1: X527.17e TIGHT (live SP30): vd1_chain's steps with the put the caller read last. A packet that lies before
 		// that put is valid to read (the producer wrote it before it published that put, and cannot have overwritten it:
 		// it waits for get, which has not passed it); only when a packet would reach the kept put is put read again (the
 		// same read_put<true> read() uses), and the stock rule applied to the fresh value. So the same packets are taken
@@ -963,7 +963,7 @@ namespace rsx
 			u64 compared = 0; // SP18=2
 			u64 differ = 0;
 			u64 last_us = 0;
-			u64 tight_taken = 0;   // X527.17e TIGHT (SP29)
+			u64 tight_taken = 0;   // X527.17e TIGHT (SP30)
 			u64 tight_rereads = 0; // its put reads (one a run, plus one where a packet reached the kept put)
 
 			bool shadow_valid = false;
@@ -1066,11 +1066,11 @@ namespace rsx
 			}
 			using F = FIFO::FIFO_control;
 			rsx_log.notice("vanillad1: FCHAIN 10s: SP18=%u packet ends %llu, chained %llu; declined: inside a packet %llu, loop work %llu, memwatch %llu, "
-				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu; SP29=%u (TIGHT) chained %llu, "
+				"empty %llu, unmapped %llu, flow %llu, nop %llu, reaches put %llu; check: compared %llu, differ %llu; SP30=%u (TIGHT) chained %llu, "
 				"put reads %llu",
 				mode, s.points, s.taken, s.mid, s.thread, s.why[F::vd1_chain_memwatch], s.why[F::vd1_chain_empty], s.why[F::vd1_chain_unmapped],
 				s.why[F::vd1_chain_flow], s.why[F::vd1_chain_nop], s.why[F::vd1_chain_bounds], s.compared, s.differ,
-				vd1::live(vd1::lf::SP29), s.tight_taken, s.tight_rereads);
+				vd1::live(vd1::lf::SP30), s.tight_taken, s.tight_rereads);
 			const bool keep_shadow = s.shadow_valid;
 			const auto shadow = s.shadow;
 			const u32 shadow_count = s.shadow_count, shadow_get = s.shadow_get;
@@ -1394,7 +1394,7 @@ namespace rsx
 
 		// vanillad1: X527.17 FCHAIN (live SP18): at a packet's end (read_unsafe gave nothing), the next plain packet without leaving
 		// run_FIFO; see vd1_fchain_stats above for what makes it the same as stock's way round
-		// vanillad1: X527.17e TIGHT (live SP29), read once a run_FIFO call: 1 = the next plain packet read in place with the
+		// vanillad1: X527.17e TIGHT (live SP30), read once a run_FIFO call: 1 = the next plain packet read in place with the
 		// run's constant tests done once (profiler, Fast mode, B7) and put kept while it bounds the packets
 		// (vd1_chain_cached); on_task's per-iteration tests (cpu flags, pause lock, sync point, the 64th cycle, engine
 		// interrupt) and the puller state still checked a packet, the cycle counter stepped a packet, get released a packet.
@@ -1403,7 +1403,7 @@ namespace rsx
 		// a run has packets left anyway), the sync point (a run never chains past a request), the FIFO restore and the
 		// debugger; a run is at most 63 packets (the 64th cycle ends it), so get trails by at most that, a few us. 3 = check:
 		// stock runs, the tight decode's prediction compared at the next read() (the FCHAIN check's counters).
-		const u32 vd1_tight = vd1::live(vd1::lf::SP29);
+		const u32 vd1_tight = vd1::live(vd1::lf::SP30);
 		const bool vd1_tight_run_ok = vd1_tight && !m_profiler.enabled && !g_cfg.core.rsx_fifo_accuracy && vd1::live(vd1::lf::B7) == s_vd1_fifo_live;
 		u32 vd1_put = fifo_ctrl->get_pos();     // forces the first read of put
 		auto vd1_tight_next = [&](FIFO::register_pair& next) -> bool
