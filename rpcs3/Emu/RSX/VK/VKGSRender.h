@@ -314,7 +314,7 @@ private:
 		u64 resource = 0;
 		u64 stamp = 0;
 	};
-	std::array<vd1_bind_memo_t, 11> m_vd1_bind_memo{};
+	std::array<vd1_bind_memo_t, 12> m_vd1_bind_memo{};
 	void vd1_bind_buffer(u32 site, const VkDescriptorBufferInfoEx& info, u32 set, u32 binding);
 	void update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_info);
 	void upload_transform_constants(const rsx::io_buffer& buffer);

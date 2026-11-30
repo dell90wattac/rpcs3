@@ -3294,7 +3294,7 @@ void VKGSRender::load_program_env()
 		}
 	}
 
-	// vanillad1: X527.17i BINDSKIP (live SP43): each bind through vd1_bind_buffer (site 0..10), skipped when it is the bind this
+	// vanillad1: X527.17i BINDSKIP (live SP43): each bind through vd1_bind_buffer (site 0..11), skipped when it is the bind this
 	// site made last for the same program and binding, with the same buffer, offset, range and resource, and the binding's
 	// stamp unchanged since (nothing else wrote the slot or its dynamic offset: patch_transform_constants, emit_geometry ...)
 	vd1_bind_buffer(0, m_vertex_env_buffer_info, vk::glsl::binding_set_index_vertex, m_vs_binding_table->context_buffer_location);
@@ -3315,7 +3315,7 @@ void VKGSRender::load_program_env()
 	}
 	else if (m_fs_binding_table->cbuf_location != umax)
 	{
-		vd1_bind_buffer(7, m_fragment_constants_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->cbuf_location);
+		vd1_bind_buffer(11, m_fragment_constants_buffer_info, vk::glsl::binding_set_index_fragment, m_fs_binding_table->cbuf_location);
 	}
 
 	if (vk::emulate_conditional_rendering())
