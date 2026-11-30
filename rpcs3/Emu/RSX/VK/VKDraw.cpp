@@ -29,6 +29,78 @@ namespace
 	};
 	vd1_pstage_stats s_vd1_ps;
 
+	// vanillad1: X527.17g DRAWCLASS (live SP34=1), counting only: the cost of a draw a merge could absorb. A draw is "clean"
+	// when it enters VKGSRender::end with no program, pipeline-config or texture dirty bit and no fragment texture marked
+	// dirty: the same program, pipeline and textures as the draw before it, only constants, ranges, index address or
+	// vertex offsets changed (draw_merge.md: ~70 % of a plaza frame by the capture). Per class: draws and end()'s cycles; a
+	// clean draw right after another draw is "absorbable" (it would join the previous draw's merged run). A 10-s line.
+	struct vd1_drawclass_stats
+	{
+		u64 draws = 0, clean = 0, absorbable = 0, cycles = 0, cycles_clean = 0, cycles_absorbable = 0;
+		u64 last_us = 0;
+		bool prev_drawn = false;
+	};
+	vd1_drawclass_stats s_vd1_dc;
+
+	void vd1_drawclass_note(bool clean, u64 cycles)
+	{
+		auto& s = s_vd1_dc;
+		s.draws++;
+		s.cycles += cycles;
+		if (clean)
+		{
+			s.clean++;
+			s.cycles_clean += cycles;
+			if (s.prev_drawn)
+			{
+				s.absorbable++;
+				s.cycles_absorbable += cycles;
+			}
+		}
+		s.prev_drawn = true;
+		if (s.draws & 1023)
+		{
+			return;
+		}
+		const u64 now = get_system_time();
+		if (!s.last_us)
+		{
+			s.last_us = now;
+			return;
+		}
+		if (now - s.last_us < 10'000'000)
+		{
+			return;
+		}
+		const double ms_per_cycle = 1000.0 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+		const double us_clean = s.clean ? static_cast<double>(s.cycles_clean) * ms_per_cycle * 1000.0 / static_cast<double>(s.clean) : 0.0;
+		const double us_other = (s.draws > s.clean) ? static_cast<double>(s.cycles - s.cycles_clean) * ms_per_cycle * 1000.0 /
+			static_cast<double>(s.draws - s.clean) : 0.0;
+		rsx_log.notice("vanillad1: DRAWCLASS 10s: draws %llu, clean %llu (absorbable %llu); end() %.1f ms in all, clean draws %.1f ms "
+			"(%.2f us each), absorbable %.1f ms, the others %.2f us each",
+			s.draws, s.clean, s.absorbable, static_cast<double>(s.cycles) * ms_per_cycle, static_cast<double>(s.cycles_clean) * ms_per_cycle,
+			us_clean, static_cast<double>(s.cycles_absorbable) * ms_per_cycle, us_other);
+		const bool prev = s.prev_drawn;
+		s = {};
+		s.last_us = now;
+		s.prev_drawn = prev;
+	}
+
+	struct vd1_drawclass_guard
+	{
+		bool on = false;
+		bool clean = false;
+		u64 t0 = 0;
+
+		~vd1_drawclass_guard()
+		{
+			if (on)
+			{
+				vd1_drawclass_note(clean, utils::get_tsc() - t0);
+			}
+		}
+	};
+
 	void vd1_pstage_note(u32 bits, u64 cycles, bool same)
 	{
 		auto& s = s_vd1_ps;
@@ -1953,6 +2025,18 @@ void VKGSRender::end()
 		execute_nop_draw();
 		rsx::thread::end();
 		return;
+	}
+
+	// vanillad1: X527.17g DRAWCLASS (live SP34=1): this draw's class and end()'s cycles, noted when end() returns
+	vd1_drawclass_guard vd1_dc;
+	if (vd1::live(vd1::lf::SP34) == 1) [[unlikely]]
+	{
+		constexpr u32 vd1_dc_bits = rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
+			rsx::pipeline_state::fragment_texture_state_dirty | rsx::pipeline_state::vertex_texture_state_dirty;
+		vd1_dc.on = true;
+		vd1_dc.clean = !(static_cast<u32>(m_graphics_state.load()) & vd1_dc_bits) && !m_samplers_dirty.load() &&
+			std::none_of(m_textures_dirty.begin(), m_textures_dirty.end(), [](bool d) { return d; });
+		vd1_dc.t0 = utils::get_tsc();
 	}
 
 	m_profiler.start();
