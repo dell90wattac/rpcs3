@@ -3823,6 +3823,7 @@ namespace vd1_jq
 		u64 calls;
 		u64 d[5];                 // GETLLARs seen, at pc 0x4e84, of them kernel resident, PUTLLC ok at 0x4e18, of them on the last count read's line
 		u64 takes;
+		u32 mutex_ea, mutex_cand; // X527.16f: the kernel mutex's EA (LS word 0x3c0c), accepted / last read
 	};
 
 	static thread_local queue_state t_q{};
@@ -3862,6 +3863,17 @@ namespace vd1_jq
 
 	static void learn_queues(const spu_thread& spu)
 	{
+		// X527.16f: the kernel mutex's EA, the same way (two equal reads, mapped, 8-aligned)
+		if (const u32 m = spu._ref<u32>(0x3c0c); m % 8 == 0 && m >= 0x10000 && m < 0xc0000000u && vm::check_addr(m))
+		{
+			if (m == t_q.mutex_cand)
+			{
+				t_q.mutex_ea = m;
+			}
+
+			t_q.mutex_cand = m;
+		}
+
 		const u32 n = spu._ref<u32>(0x3e4c);
 		u32 q[8]{};
 		bool ok = n >= 1 && n <= 8;
@@ -3987,9 +3999,9 @@ namespace vd1_jq
 			fmt::append(pcs, " 0x%05x:%u", top[k].first, top[k].second);
 		}
 
-		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u SPUPARK=%u SP10=%u SP11=%u: jobs taken (data) %llu (%.0f a second), delayed %llu, added %.1f ms (%.1f us a job); queues %u (first 0x%x); GETLLARs %llu, at 0x4e84 %llu (kernel resident %llu), PUTLLC ok at 0x4e18 %llu (on the count read's line %llu); top GETLLAR pcs since boot:%s (%.1f s)",
+		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u SPUPARK=%u SP10=%u SP11=%u: jobs taken (data) %llu (%.0f a second), delayed %llu, added %.1f ms (%.1f us a job); queues %u (first 0x%x), mutex 0x%x; GETLLARs %llu, at 0x4e84 %llu (kernel resident %llu), PUTLLC ok at 0x4e18 %llu (on the count read's line %llu); top GETLLAR pcs since boot:%s (%.1f s)",
 			vd1::live(vd1::lf::DLYSPU), vd1::live(vd1::lf::SPUPARK), vd1::live(vd1::lf::SP10), vd1::live(vd1::lf::SP11), takes, takes / secs, jobs, us / 1000.,
-			jobs ? 1. * us / jobs : 0., s_qn.load(), s_q0.load(), d[0], d[1], d[2], d[3], d[4], pcs, secs);
+			jobs ? 1. * us / jobs : 0., s_qn.load(), s_q0.load(), t_q.mutex_ea, d[0], d[1], d[2], d[3], d[4], pcs, secs);
 	}
 
 	// A successful PUTLLC on a learned queue line whose count word dropped by exactly one: a job taken (any pc, any image)
@@ -4299,12 +4311,14 @@ namespace vd1_jq
 			r[3], r[4] / 1000., r[3] ? 1. * r[4] / r[3] : 0., r[5], r[6] / 1000., r[5] ? 1. * r[6] / r[5] : 0., r[7], r[8], r[9], r[10] / 1000., r[11] ? 1. * r[10] / r[11] : 0., r[11], secs);
 	}
 
-	// The mutex's line and the owner doubleword's offset in it (0 = not a mapped, aligned EA)
-	static u32 mutex_line(const spu_thread& spu, u32& off)
+	// The mutex's line and the owner doubleword's offset in it (0 = none learned). X527.16f: from the data, never the pc: the
+	// descriptor word at LS 0x3c0c (kernel data below the job images, like the queue context at 0x3e00), accepted by
+	// learn_queues when two reads agree and the EA is mapped and 8-aligned (build b06f3945 showed the kernel's atomics at
+	// other pcs than this image's, so the pc tests never matched)
+	static u32 mutex_line(const spu_thread&, u32& off)
 	{
-		const u32 ea = spu._ref<u32>(ls_mutex_ea);
-		off = ea & 0x78;
-		return ea % 8 == 0 && ea >= 0x10000 && vm::check_addr(ea & -128) ? ea & -128 : 0;
+		off = t_q.mutex_ea & 0x78;
+		return t_q.mutex_ea & -128;
 	}
 
 	static void mutex_wait(spu_thread& spu, u32 line, u32 off)
@@ -4363,21 +4377,22 @@ namespace vd1_jq
 		t_m.c[why]++;
 	}
 
-	// GETLLAR at the CAS helper (kernel resident): a try on the mutex line
+	// Any GETLLAR on the learned mutex line: a try (X527.16f: from the data, any pc)
 	static void mutex_on_getllar(spu_thread& spu, u32 line)
 	{
 		u32 off = 0;
 
-		if (line != mutex_line(spu, off) || !line)
+		if (!line || line != mutex_line(spu, off))
 		{
 			return;
 		}
 
 		t_m.c[2]++;
 
-		if (t_m.fails >= 2 && t_m.t_fail)
+		// Two failed compares since this SPU's last take (the recursive try, then a real one): the guest's delay just ran.
+		// Never while this SPU holds it (t_take): the owner would not reach 0 before the bound.
+		if (t_m.fails >= 2 && t_m.t_fail && !t_m.t_take)
 		{
-			// The recursive try and at least one real try failed: the guest's delay just ran (from that PUTLLC to here)
 			t_m.c[3]++;
 			t_m.c[4] += get_system_time() - t_m.t_fail;
 			t_m.contended = true;
@@ -4392,43 +4407,44 @@ namespace vd1_jq
 		flush_mutex();
 	}
 
-	// PUTLLC (either result) at the CAS or store-doubleword helper on the mutex line
-	static void mutex_on_putllc(spu_thread& spu, u32 line, bool ok)
+	// Any PUTLLC (either result) on the learned mutex line, told apart by its data (X527.16f): an unchanged write-back is a
+	// failed compare; a successful store that takes the owner doubleword from 0 to non-0 is a take, from non-0 to 0 a release
+	static void mutex_on_putllc(spu_thread& spu, u32 line, bool ok, u32 lsa)
 	{
-		const u32 pc = spu.pc;
-
-		if ((pc != ls_cas_putllc_miss && pc != ls_cas_putllc_set && pc != ls_st64_putllc) || !kernel_resident(spu))
-		{
-			return;
-		}
-
 		u32 off = 0;
 
-		if (line != mutex_line(spu, off) || !line)
+		if (!line || line != mutex_line(spu, off))
 		{
 			return;
 		}
 
-		if (pc == ls_cas_putllc_miss)
+		const u8* const written = spu.ls + (lsa & 0x3ff80);
+
+		if (std::memcmp(written, spu.rdata, 128) == 0)
 		{
 			t_m.fails++;
 			t_m.t_fail = get_system_time();
 		}
-		else if (pc == ls_cas_putllc_set && ok)
+		else if (ok)
 		{
-			// Taken (the recursive take too)
-			t_m.c[0]++;
-			t_m.c[1] += t_m.contended;
-			t_m.fails = 0;
-			t_m.contended = false;
-			t_m.t_take = get_system_time();
-		}
-		else if (pc == ls_st64_putllc && ok && t_m.t_take)
-		{
-			// Released (owner = 0)
-			t_m.c[10] += get_system_time() - t_m.t_take;
-			t_m.c[11]++;
-			t_m.t_take = 0;
+			u64 before = 0, after = 0;
+			std::memcpy(&before, spu.rdata + off, 8);
+			std::memcpy(&after, written + off, 8);
+
+			if (!before && after)
+			{
+				t_m.c[0]++;
+				t_m.c[1] += t_m.contended;
+				t_m.fails = 0;
+				t_m.contended = false;
+				t_m.t_take = get_system_time();
+			}
+			else if (before && !after && t_m.t_take)
+			{
+				t_m.c[10] += get_system_time() - t_m.t_take;
+				t_m.c[11]++;
+				t_m.t_take = 0;
+			}
 		}
 
 		flush_mutex();
@@ -4449,23 +4465,32 @@ namespace vd1_jq
 			t_q.d[2] += kernel_resident(spu);
 		}
 
-		if (pc < 0x4000)
+		// X527.16f: everything below from the data (lines learned from the kernel's context), not from pcs
+		if (pc < 0x4000 || line == spu.spurs_addr)
 		{
 			// The SPURS kernel or its modules (the workload selection between two rounds of the idle cycle)
 			t_p.spurs_mfc++;
 			return;
 		}
 
-		if (pc != ls_load_getllar || !kernel_resident(spu))
+		// The mutex's tries (SP10 / SP11)
+		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11))
 		{
-			// The mutex's tries (SP10 / SP11)
-			if (pc == ls_cas_getllar && (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) && kernel_resident(spu))
-			{
-				mutex_on_getllar(spu, line);
-			}
+			mutex_on_getllar(spu, line);
+		}
 
-			// A job's atomics or the kernel's others (a pop, the mutex, the bookkeeping, a decrement): not the idle cycle
-			park_clear();
+		// A count read: a GETLLAR on a learned queue line (the pop's CAS and the take's decrement too: they come with no
+		// SPURS activity in between, so park_at_read never parks on them). Other GETLLARs leave the set alone: what ends
+		// the idle cycle is a changing store (on_putllc_ok) or a take.
+		bool queue = false;
+
+		for (u32 i = 0; i < t_q.n && !queue; i++)
+		{
+			queue = t_q.line[i] == line;
+		}
+
+		if (!queue)
+		{
 			return;
 		}
 
@@ -4485,6 +4510,13 @@ namespace vd1_jq
 		{
 			t_q.d[3]++;
 			t_q.d[4] += t_s.load_line && line == t_s.load_line;
+		}
+
+		// X527.16f: SPUPARK's idle cycle ends at a changing store outside the SPURS kernel (a pop, the mutex, the bookkeeping,
+		// a job's atomics); unchanged write-backs (the count reads, failed compares) leave it
+		if (vd1::live(vd1::lf::SPUPARK) && spu.pc >= 0x4000 && line != spu.spurs_addr && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
+		{
+			park_clear();
 		}
 
 		if (!data_take(spu, line, lsa))
@@ -6028,7 +6060,7 @@ bool spu_thread::process_mfc_cmd()
 		// vanillad1 (X527.16b): the JobQueue kernel mutex's tries and releases (SP10, SP11), either result
 		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) [[unlikely]]
 		{
-			vd1_jq::mutex_on_putllc(*this, ch_mfc_cmd.eal & -128, ch_atomic_stat.get_value() == MFC_PUTLLC_SUCCESS);
+			vd1_jq::mutex_on_putllc(*this, ch_mfc_cmd.eal & -128, ch_atomic_stat.get_value() == MFC_PUTLLC_SUCCESS, ch_mfc_cmd.lsa);
 		}
 
 		if (dump)
