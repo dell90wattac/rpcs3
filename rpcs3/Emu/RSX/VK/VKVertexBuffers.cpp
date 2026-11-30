@@ -610,6 +610,8 @@ namespace
 
 // vanillad1: X301: attribute views made, logged every 10 s with the other upload counters
 u32 g_vd1_view_remakes = 0;
+u32 g_vd1_views_reused = 0;  // vanillad1: X527.15 SP35: a draw found its view still covering its range
+u32 g_vd1_views_dropped = 0; // vanillad1: X527.15 SP35: views dropped by a heap change
 
 // vanillad1: X527.15 SP24 (live): exact reuse of an unchanged vertex block's uploaded bytes across draws and frames, and (SP23=3/4)
 // of an index array's converted form (re/notes/X527.15/vertex_reuse.md). An entry: the exact (guest address, size) list the stock
@@ -1255,8 +1257,8 @@ void vd1_purge_upload_caches()
 	{
 		if (s_last_ms)
 		{
-			rsx_log.notice("vanillad1: attrib views 10s: made=%u frames=%u; emulated index lists: EIDX=%u made=%u reused=%u",
-				g_vd1_view_remakes, s_frames, vd1::live(vd1::lf::EIDX), g_vd1_emu_index_made, g_vd1_emu_index_hits);
+			rsx_log.notice("vanillad1: attrib views 10s: made=%u reused=%u dropped=%u (SP35=%u) frames=%u; emulated index lists: EIDX=%u made=%u reused=%u",
+				g_vd1_view_remakes, g_vd1_views_reused, g_vd1_views_dropped, vd1::live(vd1::lf::SP35), s_frames, vd1::live(vd1::lf::EIDX), g_vd1_emu_index_made, g_vd1_emu_index_hits);
 			if (vd1::live(vd1::lf::VXC))
 			{
 				rsx_log.notice("vanillad1: vxc 10s: VXC=%u hits from earlier frames=%u, this frame=%u, misses=%u, entries=%u",
@@ -1321,6 +1323,8 @@ void vd1_purge_upload_caches()
 		}
 		s_last_ms = now;
 		g_vd1_view_remakes = 0;
+		g_vd1_views_reused = 0;
+		g_vd1_views_dropped = 0;
 		g_vd1_emu_index_made = 0;
 		g_vd1_vxc_old_hits = 0;
 		g_vd1_vxc_new_hits = 0;
@@ -1583,12 +1587,14 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			m_persistent_attribute_storage->info.buffer != m_attrib_ring_info.heap->value)
 		{
 			vk::get_resource_manager()->dispose(m_persistent_attribute_storage);
+			g_vd1_views_dropped++; // vanillad1: X527.15 SP35
 		}
 
 		if (m_volatile_attribute_storage &&
 			m_volatile_attribute_storage->info.buffer != m_attrib_ring_info.heap->value)
 		{
 			vk::get_resource_manager()->dispose(m_volatile_attribute_storage);
+			g_vd1_views_dropped++; // vanillad1: X527.15 SP35
 		}
 
 		m_vertex_env_buffer_info = { *m_vertex_env_ring_info.heap, 0, VK_WHOLE_SIZE };
@@ -1602,7 +1608,29 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		vk::clear_status_interrupt(vk::heap_changed);
 	}
 
-	if (persistent_range_base != umax && !m_vd1_vx_bind) // vanillad1: X527.15 SP24: the slot's own view is bound instead
+	// vanillad1: X527.15 SP35 (live): when the driver's texel-view limit covers the whole attribute ring (64 MiB here), one view
+	// of the whole ring from offset 0 serves every draw (the ring offset is then the view offset: the same bytes addressed); it is
+	// made again only when the heap changes. Stock makes a view from the draw's own offset and remakes it whenever an offset falls
+	// outside it. Counted in "vanillad1: attrib views 10s" (made / reused / dropped by a heap change).
+	const bool vd1_whole_view = vd1::live(vd1::lf::SP35) == 1 && m_texbuffer_view_size >= m_attrib_ring_info.size();
+	auto vd1_whole_view_get = [&](std::unique_ptr<vk::buffer_view>& view)
+	{
+		if (view && view->info.buffer == m_attrib_ring_info.heap->value && view->info.offset == 0 && view->info.range == m_attrib_ring_info.size())
+		{
+			g_vd1_views_reused++;
+			return;
+		}
+
+		vk::get_resource_manager()->dispose(view);
+		view = std::make_unique<vk::buffer_view>(*m_device, m_attrib_ring_info.heap->value, VK_FORMAT_R8_UINT, 0, m_attrib_ring_info.size());
+		g_vd1_view_remakes++;
+	};
+
+	if (vd1_whole_view && persistent_range_base != umax && !m_vd1_vx_bind)
+	{
+		vd1_whole_view_get(m_persistent_attribute_storage); // persistent_range_base stays the ring offset
+	}
+	else if (persistent_range_base != umax && !m_vd1_vx_bind) // vanillad1: X527.15 SP24: the slot's own view is bound instead
 	{
 		if (!m_persistent_attribute_storage || !m_persistent_attribute_storage->in_range(persistent_range_base, required.first, persistent_range_base))
 		{
@@ -1615,9 +1643,17 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			persistent_range_base = 0;
 			g_vd1_view_remakes++; // vanillad1: X301: views made (the 10-s line)
 		}
+		else
+		{
+			g_vd1_views_reused++; // vanillad1: X527.15 SP35: counted on the stock path too
+		}
 	}
 
-	if (volatile_range_base != umax)
+	if (vd1_whole_view && volatile_range_base != umax)
+	{
+		vd1_whole_view_get(m_volatile_attribute_storage); // volatile_range_base stays the ring offset
+	}
+	else if (volatile_range_base != umax)
 	{
 		if (!m_volatile_attribute_storage || !m_volatile_attribute_storage->in_range(volatile_range_base, required.second, volatile_range_base))
 		{
@@ -1628,6 +1664,10 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 			m_volatile_attribute_storage = std::make_unique<vk::buffer_view>(*m_device, m_attrib_ring_info.heap->value, VK_FORMAT_R8_UINT, volatile_range_base, view_size);
 			volatile_range_base = 0;
 			g_vd1_view_remakes++; // vanillad1: X301: views made (the 10-s line)
+		}
+		else
+		{
+			g_vd1_views_reused++; // vanillad1: X527.15 SP35: counted on the stock path too
 		}
 	}
 
