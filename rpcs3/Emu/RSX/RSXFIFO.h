@@ -137,6 +137,7 @@ namespace rsx
 
 			// vanillad1: X527.17h DMERGE (live SP40, RSXFIFO.cpp vd1m_*): the run of draws the flattener holds open under SP40
 			bool vd1m_barrier = false;     // an execution barrier (constants, a changed constant load or vertex offset) since the END
+			bool vd1m_needs_full = false;  // of them a changed constant load or vertex offset (SP40=1 only)
 			u32 vd1m_run = 0;              // draws in the open run
 			u32 vd1m_run_pos = 0;          // FIFO position of the run's first BEGIN
 			bool vd1m_touched = false;     // SP40 deferred an END or chained a BEGIN: run_FIFO marks the open clause

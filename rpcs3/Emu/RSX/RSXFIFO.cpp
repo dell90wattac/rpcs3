@@ -971,6 +971,18 @@ namespace rsx
 			for (u32& s : vd1_stat) s = 0;
 			for (u32& s : vd1_pstat) s = 0;
 
+			// vanillad1: X527.17h DMERGE: with SP40=1 / 3 the flattener is on whatever the draw count and stays on (stock turns it
+			// off when it collapsed under 500 draws a frame, and on only above 2,000: neither fits a live A/B)
+			if (const u32 vd1m = vd1m_mode(); (vd1m == 1 || vd1m == 3) && fifo_hint != optimization_hint::application_not_compatible)
+			{
+				if (!enabled)
+				{
+					rsx_log.notice("vanillad1: DMERGE: FIFO flattener on (SP40=%u)", vd1m);
+				}
+				reset(true);
+				return;
+			}
+
 			if (!enabled)
 			{
 				if (fifo_hint == optimization_hint::application_not_compatible)
@@ -1050,6 +1062,8 @@ namespace rsx
 		flatten_op flattening_helper::test(register_pair& command, const u32* regs, u64 vd1_range)
 		{
 			u32 flush_cmd = ~0u;
+			const u32 vd1m_now = vd1m_mode();                       // vanillad1: X527.17h DMERGE (SP40)
+			const bool vd1m_on = vd1m_now == 1 || vd1m_now == 3;
 			switch (const u32 reg = (command.reg >> 2))
 			{
 			case NV4097_SET_BEGIN_END:
@@ -1064,6 +1078,41 @@ namespace rsx
 						// New primitive block
 						deferred_primitive = command.value;
 						vd1_last_range = (command.value == 5u) ? vd1_range : 0; // vanillad1: flatten repeat draws (P8)
+						if (vd1m_on) // X527.17h DMERGE: a run starts (the reason the last one ended was counted at its breaker)
+						{
+							vd1m_run = 1;
+							vd1m_run_pos = vd1m_pos;
+							vd1m_note_begin(false, vd1m_r_count, false, 1);
+						}
+						vd1m_barrier = vd1m_needs_full = false;
+					}
+					// vanillad1: X527.17h DMERGE (SP40=1 / 3): chain this draw into the open clause only by the rules above
+					// (a barrier since the END, the same primitive, the caps); else draw the clause first, as stock does
+					// when the primitive changes
+					else if (vd1m_on)
+					{
+						u32 reason = vd1m_r_count;
+						if (deferred_primitive != command.value) reason = vd1m_r_primitive;
+						else if (!vd1m_barrier) reason = vd1m_r_no_barrier;
+						else if (vd1m_run >= vd1m_run_cap) reason = vd1m_r_run_cap;
+						else if (vd1m_pos - vd1m_run_pos > vd1m_span_cap) reason = vd1m_r_span_cap;
+
+						if (reason == vd1m_r_count)
+						{
+							vd1m_run++;
+							vd1m_touched = true;
+							vd1m_note_begin(true, 0, !vd1m_needs_full, vd1m_run);
+							command.reg = FIFO_DISABLED_COMMAND;
+						}
+						else
+						{
+							vd1m_note_begin(false, reason, false, 1);
+							flush_cmd = command.value;
+							vd1m_run = 1;
+							vd1m_run_pos = vd1m_pos;
+							vd1_last_range = (command.value == 5u) ? vd1_range : 0;
+						}
+						vd1m_barrier = vd1m_needs_full = false;
 					}
 					// vanillad1: flatten repeat draws (P8): with the env a repeat chains only if constants came since the END, the primitive is a
 					// triangle list (no restart barriers) and the next block's draw words are one range equal to the last
@@ -1094,6 +1143,8 @@ namespace rsx
 					command.reg = FIFO_DRAW_BARRIER;
 					draw_count++;
 					vd1_constants_seen = false; // vanillad1: flatten repeat draws (P8)
+					vd1m_barrier = vd1m_needs_full = false; // vanillad1: X527.17h DMERGE: what comes until the next BEGIN decides
+					vd1m_touched = vd1m_touched || vd1m_on;  // the open clause is SP40's (its later constants become barriers)
 				}
 				else
 				{
@@ -1118,6 +1169,34 @@ namespace rsx
 					{
 						// Always ignore
 						command.reg = FIFO_DISABLED_COMMAND;
+					}
+					// vanillad1: X527.17h DMERGE (SP40=1 / 3): between an END and the next BEGIN, by vd1m_classify: dropped (no
+					// effect), passed on as a barrier (the RSX is still in begin/end: the handler defers it), or the run ends here
+					// (the clause is drawn before this command is decoded: EMIT_END)
+					else if (regs && !in_begin_end && vd1m_on)
+					{
+						switch (const u32 k = vd1m_classify(reg, command.value, regs))
+						{
+						case vd1m_k_drop:
+							command.reg = FIFO_DISABLED_COMMAND;
+							break;
+						case vd1m_k_constants:
+							vd1m_barrier = true;
+							break;
+						case vd1m_k_load:
+						case vd1m_k_vertex:
+							if (vd1m_now == 1)
+							{
+								vd1m_barrier = true;
+								vd1m_needs_full = true;
+								break;
+							}
+							[[fallthrough]];
+						default:
+							g_vd1m.why[k]++;
+							flush_cmd = 0u;
+							break;
+						}
 					}
 					// vanillad1: flatten repeat draws (P8): between an END and the next BEGIN the game sends constant data and
 					// re-sends the constant load and the index array with their old values: neither
