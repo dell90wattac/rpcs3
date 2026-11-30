@@ -13,9 +13,72 @@
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
 #include <vulkan/vulkan_core.h>
+#include "util/tsc.hpp"     // vanillad1: X527.17f PSTAGE
+#include "util/sysinfo.hpp"
 
 namespace
 {
+	// vanillad1: X527.17f PSTAGE (live SP20=1), counting only: per draw, the dirty bits that ran the program stage, its
+	// cycles (analyse_current_rsx_pipeline + load_program), and whether the result changed. A 10-s line.
+	struct vd1_pstage_stats
+	{
+		u64 draws = 0, ran = 0, same = 0;
+		u64 fp_ucode = 0, vp_ucode = 0, fp_state = 0, vp_state = 0, config = 0, instancing = 0;
+		u64 cycles = 0, cycles_same = 0, cycles_idle = 0;
+		u64 last_us = 0;
+	};
+	vd1_pstage_stats s_vd1_ps;
+
+	void vd1_pstage_note(u32 bits, u64 cycles, bool same)
+	{
+		auto& s = s_vd1_ps;
+		s.draws++;
+		s.cycles += cycles;
+		constexpr u32 stage_bits = rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty;
+		if (bits & stage_bits)
+		{
+			s.ran++;
+			s.fp_ucode += !!(bits & rsx::pipeline_state::fragment_program_ucode_dirty);
+			s.vp_ucode += !!(bits & rsx::pipeline_state::vertex_program_ucode_dirty);
+			s.fp_state += !!(bits & rsx::pipeline_state::fragment_program_state_dirty);
+			s.vp_state += !!(bits & rsx::pipeline_state::vertex_program_state_dirty);
+			s.config += !!(bits & rsx::pipeline_state::pipeline_config_dirty);
+			s.instancing += !!(bits & rsx::pipeline_state::xform_instancing_state_dirty);
+			if (same)
+			{
+				s.same++;
+				s.cycles_same += cycles;
+			}
+		}
+		else
+		{
+			s.cycles_idle += cycles;
+		}
+		if (s.draws & 1023)
+		{
+			return;
+		}
+		const u64 now = get_system_time();
+		if (!s.last_us)
+		{
+			s.last_us = now;
+			return;
+		}
+		if (now - s.last_us < 10'000'000)
+		{
+			return;
+		}
+		const double ms_per_cycle = 1000.0 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+		rsx_log.notice("vanillad1: PSTAGE 10s: draws %llu, the stage ran %llu (fragment ucode %llu, vertex ucode %llu, fragment state %llu, "
+			"vertex state %llu, pipeline config %llu, instancing %llu), of them with the same pipeline and programs after %llu; stage time "
+			"%.1f ms, of it in runs that changed nothing %.1f ms, in draws with no stage bit %.1f ms",
+			s.draws, s.ran, s.fp_ucode, s.vp_ucode, s.fp_state, s.vp_state, s.config, s.instancing, s.same,
+			static_cast<double>(s.cycles) * ms_per_cycle, static_cast<double>(s.cycles_same) * ms_per_cycle,
+			static_cast<double>(s.cycles_idle) * ms_per_cycle);
+		s = {};
+		s.last_us = now;
+	}
+
 	// vanillad1: X467.3 VANILLAD1_AF_WORLD: the config's Anisotropic Filter Override only where the world needs it (the stock
 	// override on every sampler turns Destiny's HUD text into blocks). 0 / unset = stock; 1 = only samplers that filter
 	// linearly over a mip chain; 2 = 1, and only in draws with the depth test on (3D geometry, not the HUD's 2D draws).
@@ -1881,14 +1944,35 @@ void VKGSRender::end()
 		m_current_frame->flags &= ~frame_context_state::dirty;
 	}
 
+	// vanillad1: X527.17f PSTAGE (live SP20=1): the per-draw program stage's ceiling for a memo. Counted per draw: which
+	// dirty bits made the stage run (analyse_current_rsx_pipeline's prefetches, load_program's lookup), its cycles, and
+	// whether its result (the pipeline and both programs) came out the same as the last draw's: a stage that ran and
+	// changed nothing is what any memo of the stage could save, at most. Counting only.
+	const bool vd1_ps = vd1::live(vd1::lf::SP20) == 1;
+	const u32 vd1_ps_bits = vd1_ps ? static_cast<u32>(m_graphics_state.load()) : 0u;
+	const auto* vd1_ps_prog = m_program;
+	const auto* vd1_ps_vp = m_vertex_prog;
+	const auto* vd1_ps_fp = m_fragment_prog;
+	const u64 vd1_ps_t0 = vd1_ps ? utils::get_tsc() : 0;
+
 	analyse_current_rsx_pipeline();
+
+	const u64 vd1_ps_t1 = vd1_ps ? utils::get_tsc() : 0;
 
 	m_frame_stats.setup_time += m_profiler.duration();
 
 	load_texture_env();
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
-	if (!load_program())
+	const u64 vd1_ps_t2 = vd1_ps ? utils::get_tsc() : 0;
+	const bool vd1_ps_ok = load_program();
+	if (vd1_ps) [[unlikely]]
+	{
+		vd1_pstage_note(vd1_ps_bits, (vd1_ps_t1 - vd1_ps_t0) + (utils::get_tsc() - vd1_ps_t2),
+			vd1_ps_ok && m_program == vd1_ps_prog && m_vertex_prog == vd1_ps_vp && m_fragment_prog == vd1_ps_fp);
+	}
+
+	if (!vd1_ps_ok)
 	{
 		// Program is not ready, skip drawing this
 		std::this_thread::yield();
