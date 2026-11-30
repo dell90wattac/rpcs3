@@ -719,7 +719,15 @@ void VKGSRender::load_texture_env()
 					const bool d_ctx = e->desc.upload_context != desc->upload_context;
 					const bool d_cls = e->desc.format_class != desc->format_class;
 					const bool d_cyc = e->desc.is_cyclic_reference != desc->is_cyclic_reference;
-					const bool d_xf = std::memcmp(&e->desc.texcoord_xform, &desc->texcoord_xform, sizeof(desc->texcoord_xform)) != 0;
+					// X527.14k: the transform compared by what is used: scale, bias and the clamp flag, the clamp bounds only when it
+					// is set. sampled_image_descriptor's constructor writes scale, bias and clamp = false but never clamp_min /
+					// clamp_max, so an unclamped descriptor carries whatever bytes the temporary held: the whole-struct memcmp
+					// counted those (build 8: all 8,925 differences of 261,633 were this field and nothing else)
+					const auto& xa = e->desc.texcoord_xform;
+					const auto& xb = desc->texcoord_xform;
+					const bool d_xf = std::memcmp(xa.scale, xb.scale, sizeof(xa.scale)) != 0 || std::memcmp(xa.bias, xb.bias, sizeof(xa.bias)) != 0 ||
+						xa.clamp != xb.clamp || (xa.clamp && (std::memcmp(xa.clamp_min, xb.clamp_min, sizeof(xa.clamp_min)) != 0 ||
+							std::memcmp(xa.clamp_max, xb.clamp_max, sizeof(xa.clamp_max)) != 0));
 					const bool d_smp = e->smp != smp;
 					const bool d_sh = e->lod_shift != shift;
 					if (d_img) t::g[t::rd_img]++;
