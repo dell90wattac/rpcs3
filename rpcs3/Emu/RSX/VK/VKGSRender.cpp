@@ -2923,6 +2923,20 @@ bool VKGSRender::load_program()
 
 		vd1_prog_note(m_vertex_prog, m_fragment_prog); // vanillad1: X527 FPMRU / VPHINT: what the lookup found
 
+		// vanillad1: X527.14n VPCMEMO (live SP46): its 10-s line (program_state_cache::m_vd1_vc_stats)
+		if (const u32 vd1_vc = vd1::live(vd1::lf::SP46))
+		{
+			static u64 s_vc_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_vc_last_us >= 10'000'000)
+			{
+				s_vc_last_us = now;
+				auto& st = m_prog_buffer->m_vd1_vc_stats;
+				rsx_log.notice("vanillad1: VPCMEMO 10s: SP46=%u vertex program searches by content %u, memo hits %u, misses %u, check mismatches %u",
+					vd1_vc, st[0], st[1], st[2], st[3]);
+				for (auto& v : st) v = 0;
+			}
+		}
+
 		// vanillad1: X527.14m FPCMEMO (live SP39): its 10-s line (program_state_cache::m_vd1_fc_stats)
 		if (const u32 vd1_fc = vd1::live(vd1::lf::SP39))
 		{

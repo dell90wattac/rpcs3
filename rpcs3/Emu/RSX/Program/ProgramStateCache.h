@@ -289,8 +289,17 @@ protected:
 	};
 	std::array<vd1_fcmemo_t, 256> m_vd1_fcmemo{};
 
+	// vanillad1: X527.14n VPCMEMO (live SP46, search_vertex_program): map elements found before, by a content index
+	struct vd1_vcmemo_t
+	{
+		const RSXVertexProgram* key = nullptr;
+		vertex_program_type* prog = nullptr;
+	};
+	std::array<vd1_vcmemo_t, 256> m_vd1_vcmemo{};
+
 public:
 	u32 m_vd1_fc_stats[4]{};    // vanillad1: X527.14m FPCMEMO: lookups, hits, misses, check-mode mismatches
+	u32 m_vd1_vc_stats[4]{};    // vanillad1: X527.14n VPCMEMO: lookups, hits, misses, check-mode mismatches
 
 	// vanillad1: X527.14n PGSAME (live SP45): the backend says, per lookup, that the properties it passes are byte for byte
 	// those of the previous lookup (m_vd1_pg_same: not decoded again since, the same topology, restart and render pass, and
@@ -319,6 +328,35 @@ protected:
 			return std::forward_as_tuple(*cache_hint->get_vertex_program<vertex_program_type>(), true);
 		}
 
+		// vanillad1: X527.14n VPCMEMO (live SP46): the vertex program found by content without the map's hash, FPCMEMO's way
+		// (search_vertex_program 1.2-1.6 % of the RSX thread at the cosmodrome headings). 256 entries chosen by the word count,
+		// ctrl, output mask and the first 4 words, each a map element found before (its key, whose data the map owns, and its
+		// program); a hit needs the map's own equality, program_hash_util::vertex_program_compare, so it is the element find()
+		// returns; elements are never moved or erased until clear(), which empties this too. RSX thread lookups only (a cache
+		// hint). 1 = hits returned; 2 = check mode (looked up, stock find used, a different element counted).
+		const u32 vd1_vc = cache_hint ? vd1::live(vd1::lf::SP46) : 0;
+		vd1_vcmemo_t* vd1_vc_e = nullptr;
+		vertex_program_type* vd1_vc_hit = nullptr;
+		if (vd1_vc && rsx_vp.data.size() >= 4)
+		{
+			u64 h = (u64{static_cast<u32>(rsx_vp.data.size())} * 0x9E3779B97F4A7C15ull) ^ (u64{rsx_vp.ctrl} * 0xC2B2AE3D27D4EB4Full) ^ (u64{rsx_vp.output_mask} << 17);
+			for (u32 k = 0; k < 4; k++) h = (h ^ rsx_vp.data[k]) * 0x100000001B3ull;
+			vd1_vc_e = &m_vd1_vcmemo[static_cast<u32>((h ^ (h >> 31)) & 255)];
+			m_vd1_vc_stats[0]++;
+
+			if (vd1_vc_e->key && program_hash_util::vertex_program_compare()(*vd1_vc_e->key, rsx_vp))
+			{
+				vd1_vc_hit = vd1_vc_e->prog;
+			}
+			m_vd1_vc_stats[vd1_vc_hit ? 1 : 2]++;
+
+			if (vd1_vc_hit && vd1_vc == 1)
+			{
+				rsx::program_cache_hint_t::cache_vertex_program(cache_hint, rsx_vp, vd1_vc_hit);
+				return std::forward_as_tuple(*vd1_vc_hit, true);
+			}
+		}
+
 		bool recompile = false;
 		vertex_program_type* new_shader;
 		{
@@ -327,6 +365,12 @@ protected:
 			const auto& I = m_vertex_shader_cache.find(rsx_vp);
 			if (I != m_vertex_shader_cache.end())
 			{
+				if (vd1_vc_e) // vanillad1: X527.14n VPCMEMO: check, then remember the element
+				{
+					if (vd1_vc_hit && vd1_vc_hit != &(I->second)) m_vd1_vc_stats[3]++;
+					vd1_vc_e->key = &(I->first);
+					vd1_vc_e->prog = &(I->second);
+				}
 				rsx::program_cache_hint_t::cache_vertex_program(cache_hint, rsx_vp, &(I->second));
 				return std::forward_as_tuple(I->second, true);
 			}
@@ -737,6 +781,7 @@ public:
 		for (auto& m : m_vd1_pmemo) m.pipe = nullptr; // vanillad1: X527 PMEMO
 		m_vd1_pwide.reset(); // vanillad1: X527.14d PWIDE
 		m_vd1_fcmemo.fill({}); // vanillad1: X527.14m FPCMEMO
+		m_vd1_vcmemo.fill({}); // vanillad1: X527.14n VPCMEMO
 		m_vd1_pg_pipe = nullptr; // vanillad1: X527.14n PGSAME
 		m_vd1_pg_vp = m_vd1_pg_fp = umax;
 		m_vd1_pw_last_vp = m_vd1_pw_last_fp = umax;
