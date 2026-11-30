@@ -2837,6 +2837,7 @@ bool VKGSRender::load_program()
 		// Fallthrough
 		m_pipeline_properties = properties;
 		m_graphics_state.clear(rsx::pipeline_state::pipeline_config_dirty);
+		m_vd1_pg_decoded = true; // vanillad1: X527.14n PGSAME: the properties were built again
 	}
 	else
 	{
@@ -2866,6 +2867,20 @@ bool VKGSRender::load_program()
 			}
 		}
 
+		// vanillad1: X527.14n PGSAME (live SP45): are the properties passed now those of the previous lookup, byte for byte?
+		// Only the decode path above replaces them; the other path sets the topology, the restart flag and the render pass,
+		// compared here; and the lookup's validation ANDs the fragment program's output masks into them in place, so the
+		// previous lookup must have changed nothing there. Stock still decides everything else (see program_state_cache).
+		const u32 vd1_pg = vd1::live(vd1::lf::SP45);
+		const auto& vd1_ia = m_pipeline_properties.state.ia;
+		const auto& vd1_att = m_pipeline_properties.state.att_state;
+		if (vd1_pg)
+		{
+			m_prog_buffer->m_vd1_pg_same = m_vd1_pg_valid && !m_vd1_pg_decoded && vd1_ia.topology == m_vd1_pg_topology &&
+				vd1_ia.primitiveRestartEnable == m_vd1_pg_restart && m_pipeline_properties.renderpass_key == m_vd1_pg_rp;
+		}
+		const u32 vd1_masks_before[4] = { vd1_att[0].colorWriteMask, vd1_att[1].colorWriteMask, vd1_att[2].colorWriteMask, vd1_att[3].colorWriteMask };
+
 		// Load current program from cache
 		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
 			&m_program_cache_hint,
@@ -2873,6 +2888,38 @@ bool VKGSRender::load_program()
 			fragment_program,
 			m_pipeline_properties,
 			shadermode != shader_mode::recompiler, true);
+
+		// vanillad1: X527.14n PGSAME: record this lookup (a pipeline only), check mode, the 10-s line
+		if (vd1_pg)
+		{
+			auto& pc = *m_prog_buffer;
+			if (pc.m_vd1_pg_would && pc.m_vd1_pg_would != m_program) pc.m_vd1_pg_stats[3]++;
+			pc.m_vd1_pg_would = nullptr;
+
+			const bool vd1_noop = vd1_masks_before[0] == vd1_att[0].colorWriteMask && vd1_masks_before[1] == vd1_att[1].colorWriteMask &&
+				vd1_masks_before[2] == vd1_att[2].colorWriteMask && vd1_masks_before[3] == vd1_att[3].colorWriteMask;
+			m_vd1_pg_valid = m_program && m_vertex_prog && m_fragment_prog && vd1_noop;
+			pc.m_vd1_pg_pipe = m_vd1_pg_valid ? m_program : nullptr;
+			pc.m_vd1_pg_vp = m_vertex_prog ? m_vertex_prog->id : umax;
+			pc.m_vd1_pg_fp = m_fragment_prog ? m_fragment_prog->id : umax;
+			m_vd1_pg_topology = vd1_ia.topology;
+			m_vd1_pg_restart = vd1_ia.primitiveRestartEnable;
+			m_vd1_pg_rp = m_pipeline_properties.renderpass_key;
+
+			static u64 s_pg_last_us = 0;
+			if (const u64 now = get_system_time(); now - s_pg_last_us >= 10'000'000)
+			{
+				s_pg_last_us = now;
+				rsx_log.notice("vanillad1: PGSAME 10s: SP45=%u lookups with the previous lookup's properties %u, hits (the same programs) %u, "
+					"misses %u, check mismatches %u", vd1_pg, pc.m_vd1_pg_stats[0], pc.m_vd1_pg_stats[1], pc.m_vd1_pg_stats[2], pc.m_vd1_pg_stats[3]);
+				for (auto& v : pc.m_vd1_pg_stats) v = 0;
+			}
+		}
+		else
+		{
+			m_vd1_pg_valid = false;
+		}
+		m_vd1_pg_decoded = false;
 
 		vd1_prog_note(m_vertex_prog, m_fragment_prog); // vanillad1: X527 FPMRU / VPHINT: what the lookup found
 

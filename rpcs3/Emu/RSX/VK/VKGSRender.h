@@ -57,6 +57,12 @@ private:
 	const VKFragmentProgram *m_fragment_prog = nullptr;
 	const VKVertexProgram *m_vertex_prog = nullptr;
 	vk::glsl::program *m_program = nullptr;
+	// vanillad1: X527.14n PGSAME (live SP45, load_program): the previous lookup's topology, restart flag and render pass;
+	// whether the properties were decoded again since; whether that lookup left them as they were (a pipeline found)
+	bool m_vd1_pg_decoded = true, m_vd1_pg_valid = false;
+	VkPrimitiveTopology m_vd1_pg_topology{};
+	VkBool32 m_vd1_pg_restart{};
+	u64 m_vd1_pg_rp = 0;
 	vk::glsl::program *m_prev_program = nullptr;
 	vk::pipeline_props m_pipeline_properties;
 

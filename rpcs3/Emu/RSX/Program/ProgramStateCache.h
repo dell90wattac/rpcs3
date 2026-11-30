@@ -291,6 +291,18 @@ protected:
 
 public:
 	u32 m_vd1_fc_stats[4]{};    // vanillad1: X527.14m FPCMEMO: lookups, hits, misses, check-mode mismatches
+
+	// vanillad1: X527.14n PGSAME (live SP45): the backend says, per lookup, that the properties it passes are byte for byte
+	// those of the previous lookup (m_vd1_pg_same: not decoded again since, the same topology, restart and render pass, and
+	// the previous lookup's validation changed nothing), and records the previous lookup's result (both program ids and the
+	// non-null pipeline). Then, with both searches finding the same programs, stock's key equals the previous key and its
+	// map entry (never replaced until clear()) is the previous pipeline: returned without PWIDE / PMEMO, the key, its hash
+	// and the map. Read once and cleared by the lookup.
+	bool m_vd1_pg_same = false;
+	u32 m_vd1_pg_vp = umax, m_vd1_pg_fp = umax;
+	pipeline_type* m_vd1_pg_pipe = nullptr;
+	pipeline_type* m_vd1_pg_would = nullptr; // check mode: the pipeline this lookup would have returned
+	u32 m_vd1_pg_stats[4]{}; // lookups with the same properties, hits, misses (other programs), check-mode mismatches
 	u32 m_vd1_pmemo_stats[3]{}; // hits, misses, check-mode mismatches (read and cleared by the backend's 10-s line)
 	u32 m_vd1_pw_stats[5]{};    // vanillad1: X527.14d PWIDE: calls, hits, misses, check-mode mismatches, same key as the previous call
 
@@ -481,6 +493,30 @@ public:
 		const bool already_existing_vertex_program = std::get<1>(vp_search);
 		const vertex_program_type& vertex_program = std::get<0>(vp_search);
 		const fragment_program_type& fragment_program = std::get<0>(fp_search);
+
+		// vanillad1: X527.14n PGSAME (SP45, above): the previous lookup's pipeline when the properties and both programs repeat
+		{
+			const bool vd1_same = m_vd1_pg_same;
+			m_vd1_pg_same = false;
+			m_vd1_pg_would = nullptr;
+			const u32 vd1_pg = cache_hint ? vd1::live(vd1::lf::SP45) : 0;
+			if (vd1_pg && vd1_same && already_existing_vertex_program && already_existing_fragment_program)
+			{
+				m_vd1_pg_stats[0]++;
+				const bool vd1_hit = m_vd1_pg_pipe && m_vd1_pg_vp == vertex_program.id && m_vd1_pg_fp == fragment_program.id;
+				m_vd1_pg_stats[vd1_hit ? 1 : 2]++;
+				if (vd1_hit)
+				{
+					if (vd1_pg == 1)
+					{
+						backend_traits::validate_pipeline_properties(vertex_program, fragment_program, pipeline_properties); // stock's side effect
+						m_cache_miss_flag = false;
+						return { m_vd1_pg_pipe, &vertex_program, &fragment_program };
+					}
+					m_vd1_pg_would = m_vd1_pg_pipe;
+				}
+			}
+		}
 
 		// vanillad1: X527.14d PWIDE (SP4, above): before PMEMO and the key's copy, its hash and the map search
 		const u32 vd1_pw = cache_hint ? vd1::live(vd1::lf::SP4) : 0;
@@ -701,6 +737,8 @@ public:
 		for (auto& m : m_vd1_pmemo) m.pipe = nullptr; // vanillad1: X527 PMEMO
 		m_vd1_pwide.reset(); // vanillad1: X527.14d PWIDE
 		m_vd1_fcmemo.fill({}); // vanillad1: X527.14m FPCMEMO
+		m_vd1_pg_pipe = nullptr; // vanillad1: X527.14n PGSAME
+		m_vd1_pg_vp = m_vd1_pg_fp = umax;
 		m_vd1_pw_last_vp = m_vd1_pw_last_fp = umax;
 	}
 };
