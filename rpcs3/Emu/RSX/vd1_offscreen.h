@@ -6,7 +6,8 @@
 //   SP48=0  stock (one flag load in VKGSRender::end).
 //   SP48=2  counts only: the prover's verdicts, the draws tested and the ones that would be skipped. Nothing is skipped.
 //   SP48=1  the skip, at the start of VKGSRender::end (before textures, program, environment).
-// This file: the vertex-program prover and its cache. RSX thread only.
+// This file: the vertex-program prover and its cache, and the draw's evaluation. RSX thread only. The boxes, the index
+// ranges and the counters: VK/VKVertexBuffers.cpp (vd1_off_draw).
 //
 // The prover. The game writes its position as two or three affine stages (object matrix, then view-projection, through
 // temporaries; re/notes/X527.21/progress.md), never as four DP4 of the input, so the rule is the general one: the backward
@@ -21,11 +22,13 @@
 //     another input, relative constant addressing, a temporary read before the slice wrote it, a position component never
 //     written, any other opcode, more than 48 slice instructions.
 // The verdict is a function of the words from the start instruction to the first end bit only, so it is cached by them.
-// The recipe (the slice in order) is what the draw evaluates with its current constants (evaluate(), stage B).
+// The recipe (the slice in order) is what the draw evaluates with its current constants (evaluate()).
 
 #include "util/types.hpp"
 #include "Program/RSXVertexProgram.h"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -537,6 +540,265 @@ namespace rsx::vd1_off
 		c.cur = made.get();
 		c.all.emplace(hash, std::move(made));
 		return *c.cur;
+	}
+
+	// The draw's test (stage B). Every register component is carried as an affine form over the box: lane [1] the constant,
+	// [2..4] the coefficients of the position's x, y, z, [5..6] those of the clamp dimensions, and lane [0] its magnitude: the
+	// same expression with every term's absolute value, which bounds the value, every intermediate sum, and (times 2^-24 per
+	// operation) the float32 rounding of the host's shader and of this evaluation. An affine form's least value over the box
+	// is its constant plus, per dimension, the lesser of coefficient * low and coefficient * high: exact, so no corner is
+	// enumerated. A MIN / MAX result is a new dimension whose range is the clamp of its operand's range over the box (the
+	// operand's range widened by the slack first): the true vertices lie inside that larger box, so the test stays one-sided.
+	// The host's position is gl_Position * scale_offset_mat (x' = scale_x * x + offset_x * w, likewise y; w unchanged; the
+	// zclip transform touches z only), its view x' and y' in [-w, w] with w > 0 (the viewport is the whole clip area,
+	// VKGSRender::set_viewport). A plane counts only when the whole box is beyond it by more than slack * magnitude: 2^-14
+	// against ~2^-18 of rounding for the longest slice allowed. No z plane (depth clamp and the zclip transform decide those).
+	constexpr u32 lane_count = 8;
+	constexpr f32 slack = 1.f / 16384;
+	constexpr f32 tiny = 1e-30f;
+
+	enum plane_t : u32
+	{
+		plane_x_high = 1,  // x' > w everywhere
+		plane_x_low = 2,   // x' < -w
+		plane_y_high = 4,
+		plane_y_low = 8,
+		plane_behind = 16, // w < 0
+	};
+
+	// lo / hi: the position box in [0..2] ([3..4]: the clamp dimensions, written here); constants: the transform constants'
+	// words. Returns the planes the whole box is beyond (0: draw it). RSX thread only (one static register file).
+	inline u32 evaluate(const program_t& p, const u32 (*constants)[4], f32* lo, f32* hi, f32 scale_x, f32 offset_x, f32 scale_y, f32 offset_y)
+	{
+		const u32 nl = 5u + p.vars;
+		const u32 dims = 3u + p.vars;
+		lo[3] = lo[4] = hi[3] = hi[4] = 0.f;
+
+		static f32 reg[65][4][lane_count]; // every component is written before it is read: the slice's rule (prove)
+
+		const auto load = [&](const src_t& s, u32 comp, f32* out)
+		{
+			if (s.type == RSX_VP_REGISTER_TYPE_TEMP)
+			{
+				const f32* r = reg[s.index][comp];
+				out[0] = r[0];
+				if (s.neg)
+				{
+					for (u32 l = 1; l < nl; l++) out[l] = -r[l];
+				}
+				else
+				{
+					for (u32 l = 1; l < nl; l++) out[l] = r[l];
+				}
+				return;
+			}
+
+			for (u32 l = 1; l < nl; l++) out[l] = 0.f;
+
+			if (s.type == RSX_VP_REGISTER_TYPE_INPUT)
+			{
+				if (comp < 3)
+				{
+					out[0] = std::max(std::fabs(lo[comp]), std::fabs(hi[comp]));
+					out[2 + comp] = s.neg ? -1.f : 1.f;
+				}
+				else
+				{
+					out[0] = 1.f;
+					out[1] = s.neg ? -1.f : 1.f;
+				}
+				return;
+			}
+
+			const f32 c = std::bit_cast<f32>(constants[s.index][comp]);
+			out[0] = std::fabs(c);
+			out[1] = s.neg ? -c : c;
+		};
+
+		// An operand that does not depend on the input: its value and magnitude
+		const auto scalar = [&](const src_t& s, u32 comp, f32& value, f32& mag)
+		{
+			if (s.type == RSX_VP_REGISTER_TYPE_TEMP)
+			{
+				const f32* r = reg[s.index][comp];
+				value = s.neg ? -r[1] : r[1];
+				mag = r[0];
+			}
+			else if (s.type == RSX_VP_REGISTER_TYPE_INPUT)
+			{
+				value = s.neg ? -1.f : 1.f; // w
+				mag = 1.f;
+			}
+			else
+			{
+				const f32 c = std::bit_cast<f32>(constants[s.index][comp]);
+				value = s.neg ? -c : c;
+				mag = std::fabs(c);
+			}
+		};
+
+		const auto lowest = [&](const f32* g) -> f32
+		{
+			f32 r = g[1];
+			for (u32 d = 0; d < dims; d++) r += std::min(g[2 + d] * lo[d], g[2 + d] * hi[d]);
+			return r;
+		};
+
+		const auto highest = [&](const f32* g) -> f32
+		{
+			f32 r = g[1];
+			for (u32 d = 0; d < dims; d++) r += std::max(g[2 + d] * lo[d], g[2 + d] * hi[d]);
+			return r;
+		};
+
+		for (const op_t& op : p.ops)
+		{
+			const u32 hit = op.mask[0] | op.mask[1];
+			f32 res[4][lane_count];
+			f32 a[lane_count], b[lane_count];
+			f32 k = 0.f, kmag = 0.f;
+
+			switch (op.kind)
+			{
+			case RSX_VEC_OPCODE_MOV:
+			{
+				for (u32 c = 0; c < 4; c++)
+				{
+					if (hit & (1u << c)) load(op.s[0], op.s[0].swz[c], res[c]);
+				}
+				break;
+			}
+			case RSX_VEC_OPCODE_ADD:
+			{
+				for (u32 c = 0; c < 4; c++)
+				{
+					if (!(hit & (1u << c))) continue;
+					load(op.s[0], op.s[0].swz[c], a);
+					load(op.s[1], op.s[1].swz[c], b);
+					for (u32 l = 0; l < nl; l++) res[c][l] = a[l] + b[l];
+				}
+				break;
+			}
+			case RSX_VEC_OPCODE_MUL:
+			case RSX_VEC_OPCODE_MAD:
+			{
+				for (u32 c = 0; c < 4; c++)
+				{
+					if (!(hit & (1u << c))) continue;
+					const u32 side = (op.scalar0 >> c) & 1; // 1: source 0 is the constant side, source 1 the other
+					load(op.s[side], op.s[side].swz[c], a);
+					scalar(op.s[side ^ 1], op.s[side ^ 1].swz[c], k, kmag);
+					res[c][0] = a[0] * kmag;
+					for (u32 l = 1; l < nl; l++) res[c][l] = a[l] * k;
+					if (op.kind == RSX_VEC_OPCODE_MAD)
+					{
+						load(op.s[2], op.s[2].swz[c], b);
+						for (u32 l = 0; l < nl; l++) res[c][l] += b[l];
+					}
+				}
+				break;
+			}
+			case RSX_VEC_OPCODE_MIN:
+			case RSX_VEC_OPCODE_MAX:
+			{
+				const bool is_min = op.kind == RSX_VEC_OPCODE_MIN;
+				for (u32 c = 0; c < 4; c++)
+				{
+					if (!(hit & (1u << c))) continue;
+					const u32 side = (op.scalar0 >> c) & 1;
+					scalar(op.s[side ^ 1], op.s[side ^ 1].swz[c], k, kmag);
+					for (u32 l = 1; l < nl; l++) res[c][l] = 0.f;
+
+					if (op.var[c] == no_reg)
+					{
+						// both sides constant
+						f32 k2 = 0.f, k2mag = 0.f;
+						scalar(op.s[side], op.s[side].swz[c], k2, k2mag);
+						res[c][0] = std::max(kmag, k2mag);
+						res[c][1] = is_min ? std::min(k, k2) : std::max(k, k2);
+						continue;
+					}
+
+					load(op.s[side], op.s[side].swz[c], a);
+					const f32 widen = slack * a[0] + tiny;
+					const f32 from = lowest(a) - widen;
+					const f32 to = highest(a) + widen;
+					const u32 dim = 3u + op.var[c];
+					lo[dim] = is_min ? std::min(from, k) : std::max(from, k);
+					hi[dim] = is_min ? std::min(to, k) : std::max(to, k);
+					res[c][0] = std::max(a[0], kmag);
+					res[c][2 + dim] = 1.f;
+				}
+				break;
+			}
+			default: // DP3, DPH, DP4
+			{
+				f32 acc[lane_count]{};
+				const u32 terms = op.kind == RSX_VEC_OPCODE_DP4 ? 4u : 3u;
+				for (u32 j = 0; j < terms; j++)
+				{
+					const u32 side = (op.scalar0 >> j) & 1;
+					load(op.s[side], op.s[side].swz[j], a);
+					scalar(op.s[side ^ 1], op.s[side ^ 1].swz[j], k, kmag);
+					acc[0] += a[0] * kmag;
+					for (u32 l = 1; l < nl; l++) acc[l] += a[l] * k;
+				}
+				if (op.kind == RSX_VEC_OPCODE_DPH)
+				{
+					load(op.s[1], op.s[1].swz[3], b);
+					for (u32 l = 0; l < nl; l++) acc[l] += b[l];
+				}
+				for (u32 c = 0; c < 4; c++)
+				{
+					if (hit & (1u << c)) std::memcpy(res[c], acc, sizeof(f32) * nl);
+				}
+				break;
+			}
+			}
+
+			// The whole right-hand side first, then the masked write (a destination may be one of the sources)
+			for (u32 d = 0; d < 2; d++)
+			{
+				if (op.dst[d] == no_reg) continue;
+				for (u32 c = 0; c < 4; c++)
+				{
+					if (op.mask[d] & (1u << c)) std::memcpy(reg[op.dst[d]][c], res[c], sizeof(f32) * nl);
+				}
+			}
+		}
+
+		const f32* px = reg[reg_output0][0];
+		const f32* py = reg[reg_output0][1];
+		const f32* pw = reg[reg_output0][3];
+		f32 xs[lane_count], ys[lane_count], g[lane_count];
+		xs[0] = std::fabs(scale_x) * px[0] + std::fabs(offset_x) * pw[0];
+		ys[0] = std::fabs(scale_y) * py[0] + std::fabs(offset_y) * pw[0];
+		for (u32 l = 1; l < nl; l++)
+		{
+			xs[l] = scale_x * px[l] + offset_x * pw[l];
+			ys[l] = scale_y * py[l] + offset_y * pw[l];
+		}
+
+		const f32 mag_x = xs[0] + pw[0];
+		const f32 mag_y = ys[0] + pw[0];
+		if (!(mag_x < 1e30f) || !(mag_y < 1e30f))
+		{
+			return 0; // not finite (a NaN fails every compare below too), or past what float32 carries with room
+		}
+
+		u32 planes = 0;
+		g[0] = 0.f;
+		for (u32 l = 1; l < nl; l++) g[l] = xs[l] - pw[l];
+		if (lowest(g) > slack * mag_x + tiny) planes |= plane_x_high;
+		for (u32 l = 1; l < nl; l++) g[l] = -xs[l] - pw[l];
+		if (lowest(g) > slack * mag_x + tiny) planes |= plane_x_low;
+		for (u32 l = 1; l < nl; l++) g[l] = ys[l] - pw[l];
+		if (lowest(g) > slack * mag_y + tiny) planes |= plane_y_high;
+		for (u32 l = 1; l < nl; l++) g[l] = -ys[l] - pw[l];
+		if (lowest(g) > slack * mag_y + tiny) planes |= plane_y_low;
+		for (u32 l = 1; l < nl; l++) g[l] = -pw[l];
+		if (lowest(g) > slack * pw[0] + tiny) planes |= plane_behind;
+		return planes;
 	}
 
 	// What stopped a draw with a proven program before its geometry was looked at (the renderer's state, VKGSRender::end)

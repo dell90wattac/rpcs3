@@ -7,6 +7,7 @@
 #include "../Common/BufferUtils.h"
 #include "../Program/GLSLCommon.h"
 #include "../rsx_methods.h"
+#include "../vd1_offscreen.h" // vanillad1: X527.21 OFFSCREEN (SP48)
 
 #include "VKAsyncScheduler.h"
 #include "VKGSRender.h"
@@ -2183,11 +2184,58 @@ void VKGSRender::end()
 		m_current_frame->flags &= ~frame_context_state::dirty;
 	}
 
-	// vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h, VKVertexBuffers.cpp vd1_off_draw): stage A, counts only (the
-	// prover's verdict for this draw's vertex program; a line every 10 s). 0 = stock: this one flag load.
+	// vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h, VKVertexBuffers.cpp vd1_off_draw): is this draw provably
+	// wholly outside its view? Stages A and B, counts only: the prover's verdict for the draw's vertex program, then its
+	// position box through that program with the draw's constants (two lines every 10 s). The renderer's own reasons not
+	// to skip a draw are found here and counted there. 0 = stock: this one flag load.
 	if (const u32 vd1_off = vd1::live(vd1::lf::SP48)) [[unlikely]]
 	{
-		vd1_off_draw(vd1_off);
+		const auto vd1_ds = std::get<1>(m_rtts.m_bound_depth_stencil);
+		bool vd1_depth_only = vd1_ds != nullptr; // no colour target: a shadow or depth pre-pass (the line's split)
+		bool vd1_inherits = vd1_ds && !vd1_ds->old_contents.empty();
+		for (auto& rtt : m_rtts.m_bound_render_targets)
+		{
+			if (auto surface = std::get<1>(rtt))
+			{
+				vd1_depth_only = false;
+				vd1_inherits = vd1_inherits || !surface->old_contents.empty();
+			}
+		}
+
+		const auto& r = rsx::method_registers;
+		u32 vd1_gate = rsx::vd1_off::g_none;
+		if (capture_current_frame)
+		{
+			vd1_gate = rsx::vd1_off::g_capture;
+		}
+		else if (m_active_query_info ||
+			(m_current_command_buffer->flags & (vk::command_buffer::cb_load_occluson_task | vk::command_buffer::cb_has_open_query)))
+		{
+			vd1_gate = rsx::vd1_off::g_query;
+		}
+		else if (vd1::live(vd1::lf::SP2) || vd1::live(vd1::lf::SP3))
+		{
+			vd1_gate = rsx::vd1_off::g_probe;
+		}
+		else if (m_graphics_state.test(rsx::zeta_address_cyclic_barrier))
+		{
+			vd1_gate = rsx::vd1_off::g_barrier;
+		}
+		else if (vd1_inherits)
+		{
+			vd1_gate = rsx::vd1_off::g_inherit;
+		}
+		else if (r.clip_planes_mask())
+		{
+			vd1_gate = rsx::vd1_off::g_clip_planes;
+		}
+		else if (r.current_draw_clause.classify_mode() != rsx::primitive_class::polygon ||
+			r.polygon_mode_front() != rsx::polygon_mode::fill || r.polygon_mode_back() != rsx::polygon_mode::fill)
+		{
+			vd1_gate = rsx::vd1_off::g_polygon;
+		}
+
+		vd1_off_draw(vd1_off, vd1_gate, vd1_depth_only, m_texture_cache, *m_device, m_texbuffer_view_size);
 	}
 
 	// vanillad1: X527.17f PSTAGE (live SP20=1): the per-draw program stage's ceiling for a memo. Counted per draw: which

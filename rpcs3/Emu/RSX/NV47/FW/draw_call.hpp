@@ -90,6 +90,18 @@ namespace rsx
 		// X527.17j review 5: the open clause ends in the empty range an execution barrier opens (the next draw starts its own pass)
 		bool vd1_ends_with_barrier() const { return !draw_command_ranges.empty() && draw_command_ranges.back().count == 0; }
 
+		// vanillad1: X527.21 OFFSCREEN (SP48): the clause's only subdraw (one range, at most the empty range of a dangling
+		// execution barrier after it: the registers at end() are then that subdraw's), else null
+		const draw_range_t* vd1_only_range() const
+		{
+			const usz n = draw_command_ranges.size();
+			if ((n == 1 || (n == 2 && draw_command_ranges[1].count == 0)) && draw_command_ranges[0].count != 0)
+			{
+				return &draw_command_ranges[0];
+			}
+			return nullptr;
+		}
+
 		rsx::simple_array<u32> inline_vertex_array{};
 
 		void operator()(utils::serial& ar);

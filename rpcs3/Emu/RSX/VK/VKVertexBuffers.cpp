@@ -13,6 +13,7 @@
 #include <span>
 #include <map> // vanillad1: X527.15 SP24: the slot free list
 #include <bit> // vanillad1: X301 p24: std::rotl
+#include <limits> // vanillad1: X527.21 OFFSCREEN
 #include <algorithm>
 #include <cstring>
 
@@ -363,6 +364,8 @@ namespace
 	u64 vd1_ix_finish(vd1_ix_state& s, u32 min_index, u32 max_index, u32 index_count);
 	void vd1_ix_abort(vd1_ix_state& s);
 	void vd1_ix_after_stock(vd1_ix_state& s, const void* stock_bytes, u32 bytes, u32 min_index, u32 max_index, u32 index_count);
+	// vanillad1: X527.21 OFFSCREEN (SP48): an indexed draw's min / max index, for the draw test's index ranges (defined below)
+	void vd1_off_index_note(const std::span<const std::byte>& src, u32 first_index, u32 last_index);
 
 	struct draw_command_visitor
 	{
@@ -423,6 +426,7 @@ namespace
 				if (vd1_ix_begin(vd1_ix, command.raw_index_buffer, index_type, primitive, rsx::method_registers.restart_index_enabled(), emulate_restart,
 					rsx::method_registers.restart_index(), vd1_off, vd1_min, vd1_max, vd1_count))
 				{
+					vd1_off_index_note(command.raw_index_buffer, vd1_min, vd1_max); // vanillad1: X527.21 OFFSCREEN
 					return {prims, true, vd1_min, vd1_max, vd1_count, rsx::method_registers.vertex_data_base_index(),
 						std::make_tuple(VkDeviceSize{vd1_off}, vk::get_index_type(index_type))};
 				}
@@ -465,6 +469,7 @@ namespace
 								rsx::remove_restart_index(static_cast<u32*>(vd1_slot), reinterpret_cast<u32*>(vd1_tmp.get()), cnt, u32{umax});
 						}
 
+						vd1_off_index_note(command.raw_index_buffer, mn, mx); // vanillad1: X527.21 OFFSCREEN
 						const u64 off = vd1_ix_finish(vd1_ix, mn, mx, cnt);
 						return {prims, true, mn, mx, cnt, rsx::method_registers.vertex_data_base_index(),
 							std::make_tuple(VkDeviceSize{off}, vk::get_index_type(index_type))};
@@ -587,6 +592,11 @@ namespace
 
 			std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info =
 				std::make_tuple(offset_in_index_buffer, vk::get_index_type(index_type));
+
+			if (!rsx::method_registers.current_draw_clause.is_immediate_draw)
+			{
+				vd1_off_index_note(command.raw_index_buffer, min_index, max_index); // vanillad1: X527.21 OFFSCREEN
+			}
 
 			const auto index_offset = rsx::method_registers.vertex_data_base_index();
 			return {prims, true, min_index, max_index, index_count, index_offset, index_info};
@@ -1384,19 +1394,268 @@ namespace
 }
 
 // vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h): called at the start of VKGSRender::end for every draw while
-// SP48 is on. Stage A (counts only): the vertex-program prover's verdict for the draw's program. One line every 10 s:
-// "vanillad1: OFFSCREEN 10s: SP48=<n> draws <n>; vertex programs seen <n>: proven <n>, refused <n> (<reason> <n>, ...); draws
-// with a proven program <n> (<%>), refused <n> (<reason> <n>, ...)". Returns true when the draw is proven wholly outside its
-// view (never, at this stage). RSX thread only.
+// SP48 is on; returns true when the draw is proven wholly outside its view (the caller skips it only under SP48=1).
+// The decision is made before the vertex upload, so an indexed draw's vertex range is not scanned here:
+//   - the index range: stock's min / max of the draw's index array, remembered per (address, bytes, type, primitive, restart)
+//     the first time upload_vertex_data computes it (vd1_off_index_note, from the visitor) and valid while the array's
+//     watches hold;
+//   - the box: the least and greatest decoded x, y, z of the position array's vertices [first, first + count), decoded as
+//     the host's vertex fetch does (RSXVertexFetch.glsl: float, CMP 11/11/10, s16 normalised, s16), per (address, count,
+//     stride, type, size), valid while its watches hold.
+// The watches are SP24's (64 KiB read-only chunks of the texture cache, an epoch a chunk that moves when one turns dirty): an
+// entry is made only after every chunk of its range is armed and unchanged since its arming (vd1_vx_ready_chunk), it keeps
+// the sum of their arming epochs, and the bytes are read after that; epochs only grow, so the entry holds exactly while the
+// live sum equals it. The holes are SP24's (re/notes/X527.15/vertex_reuse.md: a PUTLLC store, a host label). An array is
+// watched only at its second sighting (data that moves every frame is never armed).
+// Then evaluate() (the program's recipe with this draw's constants and viewport) says which planes the box is beyond.
+// Refused per draw: more than one subdraw, an SP40 or instanced clause, immediate or inlined data, position not an enabled
+// array of stride > 0 and frequency <= 1, a format the scan does not decode, w read from a 4-component position, an
+// unmapped address, a range past 2 MiB or 32 chunks, a hot or unarmable chunk, a non-finite coordinate.
+// Lines every 10 s: "vanillad1: OFFSCREEN 10s: ..." (programs and draws by verdict) and "vanillad1: OFFSCREEN draws 10s:
+// ..." (proven-program draws by what stopped them, tested, outside by target kind and plane, the tables' work).
 namespace
 {
+	enum vd1_off_stop : u32
+	{
+		off_clause, off_input, off_format, off_reads_w, off_address, off_size, off_unwatchable, off_first_sight, off_index_pending,
+		off_bad_box, off_stops
+	};
+
+	const char* const vd1_off_stop_names[off_stops] =
+	{
+		"clause (subdraws, SP40, instanced, immediate)", "position input", "position format", "w read from data", "address",
+		"range too large", "hot or unarmable watch", "first sighting", "index range not yet known", "non-finite box"
+	};
+
 	struct vd1_off_stats_t
 	{
 		u64 draws = 0;
 		u64 by_verdict[rsx::vd1_off::v_count]{}; // draws by their program's verdict
+		u64 by_gate[rsx::vd1_off::g_count]{};    // proven-program draws stopped by the renderer's state
+		u64 by_stop[off_stops]{};                // proven-program draws stopped here
+		u64 tested = 0, outside[2]{}, by_plane[5]{}; // outside: [0] a colour target bound, [1] depth only
+		u64 boxes_made = 0, box_vertices = 0, boxes_changed = 0, index_noted = 0, index_changed = 0;
 		u64 last_us = 0;
 	};
 	vd1_off_stats_t g_vd1_off{};
+
+	struct vd1_off_watch_t
+	{
+		u32 cfirst = 0, ccount = 0;
+		u32 any_epoch = 0; // rsx::g_vd1_vx_any_epoch when the watch last held
+		u64 epoch_sum = 0; // the chunks' arming epochs
+	};
+
+	struct vd1_off_ix_t
+	{
+		u32 addr = 0, bytes = 0, kind = 0, restart = 0; // kind: index type | primitive << 8 | restart enabled << 16
+		u32 first_index = 0, last_index = 0;            // stock's min / max
+		bool valid = false;
+		vd1_off_watch_t watch;
+	};
+
+	struct vd1_off_box_t
+	{
+		u32 addr = 0, count = 0, format = 0; // format: stride | type << 8 | size << 12
+		f32 lo[3]{}, hi[3]{};
+		bool valid = false, finite = false;
+		vd1_off_watch_t watch;
+	};
+
+	std::array<vd1_off_ix_t, 2048> g_vd1_off_ix{};
+	std::array<vd1_off_box_t, 2048> g_vd1_off_boxes{};
+	std::array<u64, 2048> g_vd1_off_seen{};
+	vd1_off_ix_t g_vd1_off_ix_pending{}; // armed by this draw's test, completed by its index scan (valid = waiting)
+
+	u64 vd1_off_hash(u32 a, u32 b, u32 c, u32 d)
+	{
+		u64 k = (u64{a} << 32 | b) * 0x9E3779B97F4A7C15ull;
+		k = (k ^ (k >> 29) ^ (u64{c} << 32 | d)) * 0xBF58476D1CE4E5B9ull;
+		return k ^ (k >> 31);
+	}
+
+	// True at a key's second sighting
+	bool vd1_off_seen_twice(u64 key)
+	{
+		auto& s = g_vd1_off_seen[key & 2047];
+		if (s == key)
+		{
+			return true;
+		}
+		s = key;
+		return false;
+	}
+
+	// The range's chunks, each armed and unchanged since its arming; the sum is of the arming epochs
+	bool vd1_off_watch(vk::texture_cache& tc, u32 addr, u32 bytes, u32 any_now, vd1_off_watch_t& w)
+	{
+		const u32 shift = vd1_vx_chunk_shift();
+		const u64 first = addr >> shift;
+		const u64 last = (u64{addr} + bytes - 1) >> shift;
+		if (!bytes || last >= (0x1'0000'0000ull >> shift) || last - first >= vd1_vx_max_entry_chunks)
+		{
+			return false;
+		}
+
+		w.cfirst = static_cast<u32>(first);
+		w.ccount = static_cast<u32>(last - first + 1);
+		w.any_epoch = any_now; // read by the caller before this
+		w.epoch_sum = 0;
+		for (u32 i = 0; i < w.ccount; i++)
+		{
+			if (!vd1_vx_ready_chunk(tc, w.cfirst + i, g_vd1_frame))
+			{
+				return false;
+			}
+			w.epoch_sum += g_vd1_vx_chunks[w.cfirst + i].arm_epoch;
+		}
+		return true;
+	}
+
+	// any_now: rsx::g_vd1_vx_any_epoch, read before this
+	bool vd1_off_watch_holds(vd1_off_watch_t& w, u32 any_now)
+	{
+		if (w.any_epoch == any_now)
+		{
+			return true; // no watch anywhere turned dirty since it last held
+		}
+
+		const auto* ep = g_vd1_vx_epoch_store.get();
+		u64 sum = 0;
+		for (u32 i = 0; i < w.ccount; i++)
+		{
+			sum += ep[w.cfirst + i].load();
+		}
+		if (sum != w.epoch_sum)
+		{
+			return false;
+		}
+		w.any_epoch = any_now;
+		return true;
+	}
+
+	// The guest address of an offset as the vertex upload resolves it (rsx::get_address without its exception); umax: not mapped
+	u32 vd1_off_address(u32 offset, u32 location)
+	{
+		const auto render = rsx::get_current_renderer();
+		if (location == CELL_GCM_LOCATION_LOCAL)
+		{
+			if (offset < render->local_mem_size)
+			{
+				return rsx::constants::local_mem_base + offset;
+			}
+			return umax;
+		}
+		if (location == CELL_GCM_LOCATION_MAIN)
+		{
+			return render->iomap_table.get_addr(offset);
+		}
+		return umax;
+	}
+
+	// The bytes one vertex's position takes; 0: a format the scan does not decode
+	u32 vd1_off_element_bytes(rsx::vertex_base_type type, u32 size)
+	{
+		switch (type)
+		{
+		case rsx::vertex_base_type::cmp: return 4;
+		case rsx::vertex_base_type::f: return 4 * size;
+		case rsx::vertex_base_type::s1:
+		case rsx::vertex_base_type::s32k: return 2 * size;
+		default: return 0;
+		}
+	}
+
+	// The box of count positions at p, decoded as RSXVertexFetch.glsl's fetch_attribute does; false: a non-finite float
+	bool vd1_off_scan(const u8* p, u32 stride, rsx::vertex_base_type type, u32 size, u32 count, f32* lo, f32* hi)
+	{
+		const u32 comps = std::min<u32>(size, 3);
+
+		if (type == rsx::vertex_base_type::f)
+		{
+			f32 vlo[3] = { 0.f, 0.f, 0.f }, vhi[3] = { 0.f, 0.f, 0.f }; // a component the array does not carry reads 0
+			for (u32 c = 0; c < comps; c++)
+			{
+				vlo[c] = std::numeric_limits<f32>::max();
+				vhi[c] = std::numeric_limits<f32>::lowest();
+			}
+
+			bool finite = true;
+			for (u32 i = 0; i < count; i++, p += stride)
+			{
+				for (u32 c = 0; c < comps; c++)
+				{
+					const u8* e = p + c * 4; // big-endian
+					const f32 v = std::bit_cast<f32>((u32{e[0]} << 24) | (u32{e[1]} << 16) | (u32{e[2]} << 8) | u32{e[3]});
+					finite = finite && (std::fabs(v) <= std::numeric_limits<f32>::max()); // false for NaN and infinity
+					vlo[c] = std::min(vlo[c], v);
+					vhi[c] = std::max(vhi[c], v);
+				}
+			}
+
+			for (u32 c = 0; c < 3; c++)
+			{
+				lo[c] = vlo[c];
+				hi[c] = vhi[c];
+			}
+			return finite;
+		}
+
+		// The integer formats: the decode is monotonic, so the integers' range is the box's
+		s32 ilo[3] = { 0, 0, 0 }, ihi[3] = { 0, 0, 0 }; // a component the array does not carry reads integer 0
+		const bool cmp = type == rsx::vertex_base_type::cmp;
+		const u32 icomps = cmp ? 3u : comps;
+		for (u32 c = 0; c < icomps; c++)
+		{
+			ilo[c] = 0x7fffffff;
+			ihi[c] = -0x7fffffff;
+		}
+
+		for (u32 i = 0; i < count; i++, p += stride)
+		{
+			s32 v[3]{};
+			if (cmp)
+			{
+				const u32 bits = (u32{p[0]} << 24) | (u32{p[1]} << 16) | (u32{p[2]} << 8) | u32{p[3]}; // big-endian
+				v[0] = static_cast<s16>(static_cast<u16>((bits & 0x7ff) << 5));
+				v[1] = static_cast<s16>(static_cast<u16>(((bits >> 11) & 0x7ff) << 5));
+				v[2] = static_cast<s16>(static_cast<u16>(((bits >> 22) & 0x3ff) << 6));
+			}
+			else
+			{
+				for (u32 c = 0; c < icomps; c++)
+				{
+					v[c] = static_cast<s16>(static_cast<u16>((u32{p[c * 2]} << 8) | u32{p[c * 2 + 1]}));
+				}
+			}
+
+			for (u32 c = 0; c < icomps; c++)
+			{
+				ilo[c] = std::min(ilo[c], v[c]);
+				ihi[c] = std::max(ihi[c], v[c]);
+			}
+		}
+
+		for (u32 c = 0; c < 3; c++)
+		{
+			switch (type)
+			{
+			case rsx::vertex_base_type::cmp:
+				lo[c] = static_cast<f32>(ilo[c]) / 32767.f;
+				hi[c] = static_cast<f32>(ihi[c]) / 32767.f;
+				break;
+			case rsx::vertex_base_type::s1:
+				lo[c] = (static_cast<f32>(ilo[c]) + 0.5f) / 32767.5f;
+				hi[c] = (static_cast<f32>(ihi[c]) + 0.5f) / 32767.5f;
+				break;
+			default: // s32k
+				lo[c] = static_cast<f32>(ilo[c]);
+				hi[c] = static_cast<f32>(ihi[c]);
+				break;
+			}
+		}
+		return true;
+	}
 
 	void vd1_off_tick(u32 mode)
 	{
@@ -1412,8 +1671,8 @@ namespace
 			using namespace rsx::vd1_off;
 			const auto& c = rsx::vd1_off::cache();
 			u32 programs = 0, programs_refused = 0;
-			u64 draws_refused = 0;
-			std::string why_programs, why_draws;
+			u64 draws_refused = 0, gated = 0, stopped = 0;
+			std::string why_programs, why_draws, why_gated, why_stopped;
 			for (u32 v = 0; v < v_count; v++)
 			{
 				programs += c.programs[v];
@@ -1423,28 +1682,272 @@ namespace
 				if (c.programs[v]) fmt::append(why_programs, "%s%s %u", why_programs.empty() ? "" : ", ", verdict_names[v], c.programs[v]);
 				if (st.by_verdict[v]) fmt::append(why_draws, "%s%s %llu", why_draws.empty() ? "" : ", ", verdict_names[v], st.by_verdict[v]);
 			}
+			for (u32 g = 1; g < g_count; g++)
+			{
+				gated += st.by_gate[g];
+				if (st.by_gate[g]) fmt::append(why_gated, "%s%s %llu", why_gated.empty() ? "" : ", ", gate_names[g], st.by_gate[g]);
+			}
+			for (u32 r = 0; r < off_stops; r++)
+			{
+				stopped += st.by_stop[r];
+				if (st.by_stop[r]) fmt::append(why_stopped, "%s%s %llu", why_stopped.empty() ? "" : ", ", vd1_off_stop_names[r], st.by_stop[r]);
+			}
 
 			rsx_log.notice("vanillad1: OFFSCREEN 10s: SP48=%u draws %llu; vertex programs seen %u: proven %u, refused %u (%s); "
 				"draws with a proven program %llu (%.1f %%), refused %llu (%s)",
 				mode, st.draws, programs, c.programs[v_proven], programs_refused, why_programs,
 				st.by_verdict[v_proven], st.draws ? 100. * st.by_verdict[v_proven] / st.draws : 0., draws_refused, why_draws);
+
+			const u64 outside_all = st.outside[0] + st.outside[1];
+			rsx_log.notice("vanillad1: OFFSCREEN draws 10s: SP48=%u proven-program draws %llu: stopped by the renderer's state %llu (%s), "
+				"by the draw %llu (%s); tested %llu, wholly outside %llu (%.1f %% of all draws; %s): colour target bound %llu, depth-only target %llu; "
+				"by first plane: x high %llu, x low %llu, y high %llu, y low %llu, behind %llu; boxes made %llu (%llu vertices scanned), "
+				"found changed %llu; index ranges noted %llu, found changed %llu",
+				mode, st.by_verdict[v_proven], gated, why_gated, stopped, why_stopped, st.tested, outside_all,
+				st.draws ? 100. * outside_all / st.draws : 0., mode == 1 ? "skipped" : "would be skipped", st.outside[0], st.outside[1],
+				st.by_plane[0], st.by_plane[1], st.by_plane[2], st.by_plane[3], st.by_plane[4], st.boxes_made, st.box_vertices,
+				st.boxes_changed, st.index_noted, st.index_changed);
 		}
 
 		st = {};
 		st.last_us = now;
 	}
+
+	// From the visitor, after stock's scan (or a cache of it) gave an indexed draw's min / max: completes the range this
+	// draw's test armed, when the scan read exactly that array
+	void vd1_off_index_note(const std::span<const std::byte>& src, u32 first_index, u32 last_index)
+	{
+		auto& p = g_vd1_off_ix_pending;
+		if (!p.valid)
+		{
+			return; // off, or nothing waiting: one load
+		}
+
+		p.valid = false;
+		if (reinterpret_cast<const u8*>(src.data()) != reinterpret_cast<const u8*>(vm::g_base_addr) + p.addr || src.size() != p.bytes ||
+			first_index > last_index)
+		{
+			return;
+		}
+
+		auto& row = g_vd1_off_ix[vd1_off_hash(p.addr, p.bytes, p.kind, p.restart) & 2047];
+		row = p;
+		row.first_index = first_index;
+		row.last_index = last_index;
+		row.valid = true;
+		g_vd1_off.index_noted++;
+	}
 }
 
-bool vd1_off_draw(u32 mode)
+bool vd1_off_draw(u32 mode, u32 gate, bool depth_only, vk::texture_cache& tc, const vk::render_device& dev, u64 max_view)
 {
 	auto& st = g_vd1_off;
 	vd1_off_tick(mode);
 	st.draws++;
+	g_vd1_off_ix_pending.valid = false;
 
 	const auto& regs = rsx::method_registers;
 	const auto& prog = rsx::vd1_off::current_program(regs.transform_program.data(), regs.transform_program_start());
 	st.by_verdict[prog.verdict]++;
-	return false;
+	if (prog.verdict != rsx::vd1_off::v_proven)
+	{
+		return false;
+	}
+
+	if (gate)
+	{
+		st.by_gate[gate < rsx::vd1_off::g_count ? gate : 0]++;
+		return false;
+	}
+
+	const auto stop = [&st](vd1_off_stop why) -> bool
+	{
+		st.by_stop[why]++;
+		return false;
+	};
+
+	// One subdraw of an array in guest memory
+	const auto& clause = regs.current_draw_clause;
+	const auto* range = clause.vd1_only_range();
+	const bool indexed = clause.command == rsx::draw_command::indexed;
+	if (!range || clause.vd1_dmerge || clause.is_immediate_draw || clause.is_trivial_instanced_draw ||
+		(!indexed && clause.command != rsx::draw_command::array))
+	{
+		return stop(off_clause);
+	}
+
+	// The position: an enabled array, one element a vertex
+	const auto& pos = regs.vertex_arrays_info[0];
+	const u32 size = pos.size();
+	const u32 stride = pos.stride();
+	const rsx::vertex_base_type type = pos.type();
+	if (!(regs.vertex_attrib_input_mask() & 1) || !size || !stride || pos.frequency() > 1 || (regs.frequency_divider_operation_mask() & 1))
+	{
+		return stop(off_input);
+	}
+
+	const u32 element = vd1_off_element_bytes(type, size);
+	if (!element)
+	{
+		return stop(off_format);
+	}
+
+	if (prog.reads_w && size >= 4 && type != rsx::vertex_base_type::cmp)
+	{
+		return stop(off_reads_w); // w comes from the data: the box is of x, y, z only
+	}
+
+	if (!vd1_vx_init(dev, max_view))
+	{
+		return stop(off_unwatchable);
+	}
+
+	const u32 any_now = rsx::g_vd1_vx_any_epoch.load(); // before every validation below
+
+	// The vertex range
+	u32 first = range->first;
+	u32 count = range->count;
+	if (indexed)
+	{
+		const rsx::index_array_type index_type = regs.index_type();
+		const u32 type_size = get_index_type_size(index_type);
+		const u32 base = vd1_off_address(regs.index_array_address(), regs.index_array_location());
+		const u64 bytes = u64{range->count} * type_size;
+		if (base == umax || bytes > 0x200000 || u64{range->first} * type_size + bytes > 0x1000'0000ull)
+		{
+			return stop(base == umax ? off_address : off_size);
+		}
+
+		// stock's span (get_raw_index_array): the aligned address, then the range
+		const u32 addr = ((0u - type_size) & base) + range->first * type_size;
+		const u32 kind = static_cast<u32>(index_type) | (static_cast<u32>(clause.primitive) << 8) | (regs.restart_index_enabled() ? (1u << 16) : 0u);
+		const u32 restart = regs.restart_index();
+		const u64 key = vd1_off_hash(addr, static_cast<u32>(bytes), kind, restart);
+		auto& row = g_vd1_off_ix[key & 2047];
+		const bool same = row.valid && row.addr == addr && row.bytes == bytes && row.kind == kind && row.restart == restart;
+		if (!same || !vd1_off_watch_holds(row.watch, any_now))
+		{
+			if (same)
+			{
+				row.valid = false;
+				st.index_changed++;
+			}
+			else if (!vd1_off_seen_twice(key))
+			{
+				return stop(off_first_sight);
+			}
+
+			// armed now; this draw's own index scan (upload_vertex_data) fills it in
+			vd1_off_ix_t want{};
+			want.addr = addr;
+			want.bytes = static_cast<u32>(bytes);
+			want.kind = kind;
+			want.restart = restart;
+			if (!vd1_off_watch(tc, addr, want.bytes, any_now, want.watch))
+			{
+				return stop(off_unwatchable);
+			}
+			want.valid = true;
+			g_vd1_off_ix_pending = want;
+			return stop(off_index_pending);
+		}
+
+		// as upload_vertex_data: the vertices [min + base index, max + base index]
+		first = rsx::get_index_from_base(row.first_index, regs.vertex_data_base_index());
+		count = row.last_index - row.first_index + 1;
+	}
+
+	if (!count || count > 0x100000)
+	{
+		return stop(off_size);
+	}
+
+	// The position array's block
+	// (stock resolves the address of the interleaved block's lowest attribute, at most one stride below this one, and adds the
+	// difference: the same address unless the two sit in different 1 MiB mapping units, which is refused)
+	const u32 array_offset = rsx::get_vertex_offset_from_base(regs.vertex_data_base_offset(), pos.offset() & 0x7fffffff);
+	const u32 array_base = vd1_off_address(array_offset, pos.offset() >> 31);
+	const u64 block_start = u64{array_base} + u64{first} * stride;
+	const u64 block_bytes = u64{count - 1} * stride + element;
+	if (array_base == umax || (array_offset & 0xfffff) < stride || block_start + block_bytes > 0x1'0000'0000ull)
+	{
+		return stop(off_address);
+	}
+	if (block_bytes > 0x200000)
+	{
+		return stop(off_size);
+	}
+
+	const u32 addr = static_cast<u32>(block_start);
+	const u32 format = stride | (static_cast<u32>(type) << 8) | (size << 12);
+	const u64 key = vd1_off_hash(addr, count, format, 0x626f78);
+	auto& box = g_vd1_off_boxes[key & 2047];
+	const bool same = box.valid && box.addr == addr && box.count == count && box.format == format;
+	if (!same || !vd1_off_watch_holds(box.watch, any_now))
+	{
+		if (same)
+		{
+			box.valid = false;
+			st.boxes_changed++;
+		}
+		else if (!vd1_off_seen_twice(key))
+		{
+			return stop(off_first_sight);
+		}
+
+		vd1_off_box_t made{};
+		made.addr = addr;
+		made.count = count;
+		made.format = format;
+		if (!vd1_off_watch(tc, addr, static_cast<u32>(block_bytes), any_now, made.watch))
+		{
+			return stop(off_unwatchable);
+		}
+		if (!vm::check_addr(addr, vm::page_readable, static_cast<u32>(block_bytes)))
+		{
+			return stop(off_address);
+		}
+
+		// armed first, read after: a write from here on moves a chunk's epoch off the sum
+		made.finite = vd1_off_scan(vm::get_super_ptr<u8>(addr), stride, type, size, count, made.lo, made.hi);
+		made.valid = true;
+		box = made;
+		st.boxes_made++;
+		st.box_vertices += count;
+	}
+
+	if (!box.finite)
+	{
+		return stop(off_bad_box);
+	}
+
+	// The viewport as fill_scale_offset_data gives it to the shader
+	const int clip_w = regs.surface_clip_width();
+	const int clip_h = regs.surface_clip_height();
+	if (clip_w <= 0 || clip_h <= 0)
+	{
+		return stop(off_input);
+	}
+
+	const f32 scale_x = regs.viewport_scale_x() / (clip_w / 2.f);
+	f32 offset_x = regs.viewport_offset_x() - (clip_w / 2.f);
+	offset_x /= clip_w / 2.f;
+	const f32 scale_y = regs.viewport_scale_y() / (clip_h / 2.f);
+	f32 offset_y = regs.viewport_offset_y() - (clip_h / 2.f);
+	offset_y /= clip_h / 2.f;
+
+	f32 lo[5] = { box.lo[0], box.lo[1], box.lo[2], 0.f, 0.f };
+	f32 hi[5] = { box.hi[0], box.hi[1], box.hi[2], 0.f, 0.f };
+	const u32 planes = rsx::vd1_off::evaluate(prog, regs.transform_constants.data(), lo, hi, scale_x, offset_x, scale_y, offset_y);
+	st.tested++;
+	if (!planes)
+	{
+		return false;
+	}
+
+	st.outside[depth_only ? 1 : 0]++;
+	st.by_plane[std::countr_zero(planes)]++;
+	return true;
 }
 
 // vanillad1: index and multi-block vertex caches (X302): the ring offsets they hold last a frame, like the vertex cache's

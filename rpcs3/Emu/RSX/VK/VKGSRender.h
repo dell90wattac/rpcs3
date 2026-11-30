@@ -37,7 +37,8 @@ namespace vk
 
 void vd1_purge_upload_caches(); // vanillad1: index and multi-block vertex caches (X302): VKVertexBuffers.cpp
 void vd1_vx_shutdown();         // vanillad1: X527.15 SP24: VKVertexBuffers.cpp
-bool vd1_off_draw(u32 mode);    // vanillad1: X527.21 OFFSCREEN (SP48): VKVertexBuffers.cpp; true = this draw is wholly outside its view
+// vanillad1: X527.21 OFFSCREEN (SP48): VKVertexBuffers.cpp; true = this draw is proven wholly outside its view
+bool vd1_off_draw(u32 mode, u32 gate, bool depth_only, vk::texture_cache& tc, const vk::render_device& dev, u64 max_view);
 
 class VKGSRender : public GSRender, public ::rsx::reports::ZCULL_control
 {
