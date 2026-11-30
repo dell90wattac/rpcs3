@@ -543,15 +543,32 @@ u32 g_vd1_view_remakes = 0;
 // compared with the guest bytes now. RSX thread only (the slot free list also takes the GPU-done callbacks: locked).
 namespace
 {
-	constexpr u32 vd1_vx_chunk_size = 0x10000;
-	constexpr u32 vd1_vx_max_entry_chunks = 16;
+	// The watch size: VANILLAD1_VXREUSE_CHUNK_KB=16 / 32 / 64 (read once at boot; 64 by default). Smaller chunks share fewer
+	// static blocks with written ones, at more sections and more chunks an entry spans (at most 32).
+	inline u32 vd1_vx_chunk_size_get()
+	{
+		static const u32 s_size = []() -> u32
+		{
+			const char* env = std::getenv("VANILLAD1_VXREUSE_CHUNK_KB");
+			const u32 kb = (env && *env) ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+			const u32 size = (kb == 16 || kb == 32) ? kb * 1024 : 0x10000;
+			rsx_log.notice("vanillad1: vxreuse: %u KiB watches (VANILLAD1_VXREUSE_CHUNK_KB)", size / 1024);
+			return size;
+		}();
+		return s_size;
+	}
+	#define vd1_vx_chunk_size vd1_vx_chunk_size_get()
+	constexpr u32 vd1_vx_max_entry_chunks = 32;
+	constexpr usz vd1_vx_max_entries = 65536;
 
 	struct vd1_vx_chunk_t
 	{
 		vk::cached_texture_section* sec = nullptr;
 		u32 gen = 0;
 		u32 armed_frame = umax;
-		u32 strikes = 0;
+		u32 window_start = 0; // the storm rule: re-arms in a 64-frame window
+		u32 rearms = 0;
+		u32 hot_level = 0;    // each time it goes hot it stays out twice as long (600 frames up to 9,600)
 		u32 hot_until = 0;
 	};
 
@@ -680,21 +697,28 @@ namespace
 		if (clean) return true;
 		if (c.armed_frame == frame) return false; // once a frame
 
-		// the storm guard: found written again within two frames of its arming, three times in a row: not tracked for 600 frames
+		// the storm guard (live build 4baa746f: ~30 chunks re-armed 2,285 times per 10 s and only 9 went hot under "three in a row
+		// within two frames"): found written 4 times within 64 frames: hot, for 600 frames the first time and twice as long each
+		// time after (up to 9,600), so a chunk written every few frames stays out
 		if (c.sec && c.armed_frame != umax)
 		{
-			c.strikes = (frame - c.armed_frame <= 2) ? c.strikes + 1 : 0;
-			if (c.strikes >= 3)
+			if (frame - c.window_start > 64)
 			{
-				c.strikes = 0;
-				c.hot_until = frame + 600;
+				c.window_start = frame;
+				c.rearms = 0;
+			}
+			if (++c.rearms >= 4)
+			{
+				c.rearms = 0;
+				c.hot_until = frame + (600u << std::min<u32>(c.hot_level, 4));
+				c.hot_level++;
 				c.sec = nullptr;
 				g_vd1_vxr.hot++;
 				return false;
 			}
 		}
 
-		if (g_vd1_vx_chunks.size() > 4096) return false;
+		if (g_vd1_vx_chunks.size() > 16384) return false; // 1 GiB of 64 KiB watches, 256 MiB of 16 KiB ones
 		u32 conflicts = 0;
 		auto* sec = tc.vd1_vx_arm(base, vd1_vx_chunk_size, conflicts);
 		g_vd1_vxr.conflicts += conflicts;
@@ -711,6 +735,28 @@ namespace
 	{
 		if (e.slot != umax) vd1_vx_free_later(e.slot, e.total);
 		g_vd1_vx_entries.erase(key);
+	}
+
+	// Entries not drawn for more than max_age frames go, their slots after the GPU (live build 4baa746f: entries were dropped
+	// only when looked up again, so blocks whose address moves every frame filled the 32,768 cap with dead entries on a static
+	// scene: "no slot" 329,667 and "new" 363,217 per 10 s with 40 of 64 MiB used). Every 32 frames (age 32), and at once when
+	// the entries or the slots run out (age 2).
+	u64 g_vd1_vx_swept = 0;
+	void vd1_vx_sweep(u32 frame, u32 max_age)
+	{
+		for (auto it = g_vd1_vx_entries.begin(); it != g_vd1_vx_entries.end();)
+		{
+			if (frame - it->second.last_frame > max_age)
+			{
+				if (it->second.slot != umax) vd1_vx_free_later(it->second.slot, it->second.total);
+				it = g_vd1_vx_entries.erase(it);
+				g_vd1_vx_swept++;
+			}
+			else
+			{
+				++it;
+			}
+		}
 	}
 
 	// The draw: the slot to bind (=1), or umax for the stock copy (=2 always, after its compare)
@@ -782,10 +828,6 @@ namespace
 			g_vd1_vxr.misses_changed++;
 			vd1_vx_drop(key, e);
 		}
-		else
-		{
-			g_vd1_vxr.misses_new++;
-		}
 
 		// A new entry: its chunks armed first (a write after this is seen), then the slot filled by the stock copy routine
 		u32 chunks[vd1_vx_max_entry_chunks];
@@ -822,10 +864,14 @@ namespace
 			}
 		}
 
-		if (g_vd1_vx_entries.size() >= 32768)
+		if (g_vd1_vx_entries.size() >= vd1_vx_max_entries)
 		{
-			g_vd1_vxr.misses_slot++;
-			return umax;
+			vd1_vx_sweep(frame, 2);
+			if (g_vd1_vx_entries.size() >= vd1_vx_max_entries)
+			{
+				g_vd1_vxr.misses_slot++;
+				return umax;
+			}
 		}
 
 		const u32 aligned = (want.total + 255) & ~255u;
@@ -833,21 +879,11 @@ namespace
 		if (slot == umax)
 		{
 			// full: entries not drawn for two frames go (their slots come back once the GPU is done with them)
-			for (auto it = g_vd1_vx_entries.begin(); it != g_vd1_vx_entries.end();)
-			{
-				if (frame - it->second.last_frame > 2)
-				{
-					if (it->second.slot != umax) vd1_vx_free_later(it->second.slot, it->second.total);
-					it = g_vd1_vx_entries.erase(it);
-				}
-				else
-				{
-					++it;
-				}
-			}
+			vd1_vx_sweep(frame, 2);
 			g_vd1_vxr.misses_slot++;
 			return umax;
 		}
+		g_vd1_vxr.misses_new++; // counted when an entry is made (hot, unarmable and no-slot misses have their own counts)
 
 		want.slot = slot;
 		want.total = aligned;
@@ -899,6 +935,10 @@ void vd1_purge_upload_caches()
 		g_vd1_ixc_guard_ok = vd1_xc_guard(frame_alloc, g_vd1_idx_ring_size);
 	}
 	g_vd1_frame++; // X301: entries from earlier frames count only under VXC
+	if (vd1::live(vd1::lf::SP24) && !(g_vd1_frame & 31))
+	{
+		vd1_vx_sweep(g_vd1_frame, 32); // vanillad1: X527.15 SP24: entries not drawn for 32 frames go
+	}
 
 	// X301 p24: this frame's attribute allocation; VXC=1 reuses older entries next frame only if it stayed under 1/8 ring
 	{
@@ -957,16 +997,23 @@ void vd1_purge_upload_caches()
 			{
 				const auto& r = g_vd1_vxr;
 				auto& by = rsx::g_vd1_vx_dirty_by;
-				u32 tracked = 0;
-				for (const auto& [base, c] : g_vd1_vx_chunks) if (c.sec) tracked++;
+				u32 tracked = 0, hot_now = 0;
+				for (const auto& [base, c] : g_vd1_vx_chunks)
+				{
+					if (c.sec) tracked++;
+					if (g_vd1_frame < c.hot_until) hot_now++;
+				}
 				rsx_log.notice("vanillad1: vxreuse 10s: SP24=%u frames %u; draws eligible %llu, reuse hits %llu (%.1f MiB not copied), misses: new %llu, "
 					"chunk changed %llu, hot or unarmable %llu, no slot %llu, uncacheable %llu; chunks armed %llu, re-armed %llu, made hot %llu, "
 					"refused %llu, tracked %u; entries %u, slot MiB used %.1f of %u; watches dirtied by: write fault %u, read with write-back %u, "
-					"surface over it %u, unmap %u, other %u, direct %u; =2 compared %llu, different %llu",
+					"surface over it %u, unmap %u, other %u, direct %u; =2 compared %llu, different %llu; entries swept (not drawn for 32 frames) %llu, "
+					"chunks hot now %u",
 					vd1_vx_mode, s_frames, r.eligible, r.hits, r.hit_bytes / 1048576., r.misses_new, r.misses_changed, r.misses_unarmable, r.misses_slot,
 					r.uncacheable, r.armed, r.rearmed, r.hot, r.conflicts, tracked, ::size32(g_vd1_vx_entries), g_vd1_vx_used / 1048576.,
-					g_vd1_vx_buf_size >> 20, by[1].load(), by[2].load(), by[3].load(), by[4].load(), by[5].load(), by[0].load(), r.compared, r.different);
+					g_vd1_vx_buf_size >> 20, by[1].load(), by[2].load(), by[3].load(), by[4].load(), by[5].load(), by[0].load(), r.compared, r.different,
+					g_vd1_vx_swept, hot_now);
 			}
+			g_vd1_vx_swept = 0;
 			for (auto& c : rsx::g_vd1_vx_dirty_by) c = 0;
 			g_vd1_vxr = {};
 
