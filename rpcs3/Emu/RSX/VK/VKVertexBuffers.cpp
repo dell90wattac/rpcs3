@@ -5,6 +5,7 @@
 #include "../Common/BufferUtils.h"
 #include "../rsx_methods.h"
 #include "../vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
+#include "../vd1_offscreen.h" // vanillad1: X527.21 OFFSCREEN (SP48)
 #include "vkutils/buffer_object.h"
 #include "util/asm.hpp" // vanillad1: X527.15 SP22: utils::get_tsc, get_tsc_freq
 #include "Emu/system_config.h" // vanillad1: X527.15 SP23: g_cfg.video.multithreaded_rsx (the check mode)
@@ -1380,6 +1381,70 @@ namespace
 			vd1_ix_finish(s, min_index, max_index, index_count);
 		}
 	}
+}
+
+// vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h): called at the start of VKGSRender::end for every draw while
+// SP48 is on. Stage A (counts only): the vertex-program prover's verdict for the draw's program. One line every 10 s:
+// "vanillad1: OFFSCREEN 10s: SP48=<n> draws <n>; vertex programs seen <n>: proven <n>, refused <n> (<reason> <n>, ...); draws
+// with a proven program <n> (<%>), refused <n> (<reason> <n>, ...)". Returns true when the draw is proven wholly outside its
+// view (never, at this stage). RSX thread only.
+namespace
+{
+	struct vd1_off_stats_t
+	{
+		u64 draws = 0;
+		u64 by_verdict[rsx::vd1_off::v_count]{}; // draws by their program's verdict
+		u64 last_us = 0;
+	};
+	vd1_off_stats_t g_vd1_off{};
+
+	void vd1_off_tick(u32 mode)
+	{
+		auto& st = g_vd1_off;
+		const u64 now = get_system_time();
+		if (now - st.last_us < 10'000'000)
+		{
+			return;
+		}
+
+		if (st.last_us)
+		{
+			using namespace rsx::vd1_off;
+			const auto& c = rsx::vd1_off::cache();
+			u32 programs = 0, programs_refused = 0;
+			u64 draws_refused = 0;
+			std::string why_programs, why_draws;
+			for (u32 v = 0; v < v_count; v++)
+			{
+				programs += c.programs[v];
+				if (v == v_proven) continue;
+				programs_refused += c.programs[v];
+				draws_refused += st.by_verdict[v];
+				if (c.programs[v]) fmt::append(why_programs, "%s%s %u", why_programs.empty() ? "" : ", ", verdict_names[v], c.programs[v]);
+				if (st.by_verdict[v]) fmt::append(why_draws, "%s%s %llu", why_draws.empty() ? "" : ", ", verdict_names[v], st.by_verdict[v]);
+			}
+
+			rsx_log.notice("vanillad1: OFFSCREEN 10s: SP48=%u draws %llu; vertex programs seen %u: proven %u, refused %u (%s); "
+				"draws with a proven program %llu (%.1f %%), refused %llu (%s)",
+				mode, st.draws, programs, c.programs[v_proven], programs_refused, why_programs,
+				st.by_verdict[v_proven], st.draws ? 100. * st.by_verdict[v_proven] / st.draws : 0., draws_refused, why_draws);
+		}
+
+		st = {};
+		st.last_us = now;
+	}
+}
+
+bool vd1_off_draw(u32 mode)
+{
+	auto& st = g_vd1_off;
+	vd1_off_tick(mode);
+	st.draws++;
+
+	const auto& regs = rsx::method_registers;
+	const auto& prog = rsx::vd1_off::current_program(regs.transform_program.data(), regs.transform_program_start());
+	st.by_verdict[prog.verdict]++;
+	return false;
 }
 
 // vanillad1: index and multi-block vertex caches (X302): the ring offsets they hold last a frame, like the vertex cache's

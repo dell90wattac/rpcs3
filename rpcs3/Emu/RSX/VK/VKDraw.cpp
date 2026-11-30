@@ -2183,6 +2183,13 @@ void VKGSRender::end()
 		m_current_frame->flags &= ~frame_context_state::dirty;
 	}
 
+	// vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h, VKVertexBuffers.cpp vd1_off_draw): stage A, counts only (the
+	// prover's verdict for this draw's vertex program; a line every 10 s). 0 = stock: this one flag load.
+	if (const u32 vd1_off = vd1::live(vd1::lf::SP48)) [[unlikely]]
+	{
+		vd1_off_draw(vd1_off);
+	}
+
 	// vanillad1: X527.17f PSTAGE (live SP20=1): the per-draw program stage's ceiling for a memo. Counted per draw: which
 	// dirty bits made the stage run (analyse_current_rsx_pipeline's prefetches, load_program's lookup), its cycles, and
 	// whether its result (the pipeline and both programs) came out the same as the last draw's: a stage that ran and
