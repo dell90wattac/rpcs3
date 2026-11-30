@@ -837,12 +837,17 @@ namespace vk
 			cacheable = true;
 
 			const u64 gen = m_descriptor_pool->vd1_generation();
-			if (mode == 2)
+			if (mode == 4)
 			{
-				vd1_why(gen); // X527.17c: which slots made this commit, and what a dynamic offset would have saved
+				vd1_why(gen); // X527.17c: which slots made this commit, and what a dynamic offset would have saved (SP17=4, was 2)
 			}
-			for (const auto& e : m_vd1_mru)
+			for (usz n = 0; n < m_vd1_mru_hash.size(); ++n)
 			{
+				if (m_vd1_mru_hash[n] != h) // X527.17l: the hashes first (one contiguous array; 0 = empty also fails mostly)
+				{
+					continue;
+				}
+				const auto& e = m_vd1_mru[n];
 				if (e.set == VK_NULL_HANDLE || e.hash != h || e.written.size() != m_descriptor_slots.size())
 				{
 					continue;
@@ -866,20 +871,35 @@ namespace vk
 				}
 
 				g_vd1_dsmru[dsmru_hits]++;
-				return mode == 1 ? e.set : VK_NULL_HANDLE;
+				return mode != 4 ? e.set : VK_NULL_HANDLE; // X527.17l: 1, 2, 3 reuse; 4 checks
 			}
 
 			g_vd1_dsmru[dsmru_misses]++;
 			return VK_NULL_HANDLE;
 		}
 
-		void descriptor_table_t::vd1_mru_record(u64 hash)
+		void descriptor_table_t::vd1_mru_record(u32 mode, u64 hash)
 		{
-			auto& e = m_vd1_mru[m_vd1_mru_next++ % vd1_mru_size];
+			// X527.17l: the capacity follows the switch; the arrays only grow (a smaller value then cycles over its first
+			// entries; the others stay exact and are still found until their subpool retires)
+			const u32 cap = vd1_mru_capacity(mode);
+			if (m_vd1_mru.size() < cap)
+			{
+				m_vd1_mru.resize(cap);
+				m_vd1_mru_hash.resize(cap, 0);
+			}
+			const u32 n = m_vd1_mru_next++ % cap;
+			auto& e = m_vd1_mru[n];
+			const u64 gen = m_descriptor_pool->vd1_generation();
+			if (e.set != VK_NULL_HANDLE && e.generation == gen)
+			{
+				g_vd1_dsmru[dsmru_evicted_valid]++;
+			}
 			e.set = m_descriptor_set.value();
-			e.generation = m_descriptor_pool->vd1_generation();
+			e.generation = gen;
 			e.hash = hash;
 			e.written.assign(m_descriptor_slots.begin(), m_descriptor_slots.end());
+			m_vd1_mru_hash[n] = hash;
 		}
 
 		// vanillad1: X527.17c, SP17=2's miss reasons. Each commit that needs a set (a slot changed since the last one) is
@@ -1079,7 +1099,7 @@ namespace vk
 
 			if (vd1_cacheable) // vanillad1: X527.17 DSMRU: this set now holds exactly the slots
 			{
-				vd1_mru_record(vd1_hash);
+				vd1_mru_record(vd1::live(vd1::lf::SP17), vd1_hash);
 			}
 
 			return m_descriptor_set.value();

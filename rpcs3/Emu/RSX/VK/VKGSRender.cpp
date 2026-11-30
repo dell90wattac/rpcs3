@@ -3601,16 +3601,18 @@ void VKGSRender::vd1_subn_on_submit()
 	pm[0] = pm[1] = pm[2] = 0;
 	m_texture_cache.vd1_cf_flush = m_texture_cache.vd1_cf_drop = 0;
 
-	// vanillad1: X527.17 DSMRU (SP17): descriptor-set reuse, every 10 s while the switch is on (1 reuse, 2 count only)
+	// vanillad1: X527.17 DSMRU (SP17): descriptor-set reuse, every 10 s while the switch is on (reuse remembering 1: 8 sets,
+	// 2: 32, 3: 128 a table; 4: count only, with the miss reasons; X527.17l)
 	if (const u32 vd1_ds = vd1::live(vd1::lf::SP17))
 	{
 		namespace g = vk::glsl;
 		auto& d = g::g_vd1_dsmru;
 		const u64 commits = d[g::dsmru_commits];
-		rsx_log.notice("vanillad1: DSMRU 10s: SP17=%u commits %llu hits %llu (%.1f %%) misses %llu stale-gen %llu uncacheable %llu",
+		rsx_log.notice("vanillad1: DSMRU 10s: SP17=%u commits %llu hits %llu (%.1f %%) misses %llu stale-gen %llu uncacheable %llu "
+			"evicted while still valid %llu",
 			vd1_ds, commits, d[g::dsmru_hits], commits ? 100.0 * static_cast<double>(d[g::dsmru_hits]) / static_cast<double>(commits) : 0.0,
-			d[g::dsmru_misses], d[g::dsmru_stale], d[g::dsmru_uncacheable]);
-		if (vd1_ds == 2) // vanillad1: X527.17c: why each commit was needed (VKProgramPipeline.cpp vd1_why)
+			d[g::dsmru_misses], d[g::dsmru_stale], d[g::dsmru_uncacheable], d[g::dsmru_evicted_valid]);
+		if (vd1_ds == 4) // vanillad1: X527.17c: why each commit was needed (VKProgramPipeline.cpp vd1_why; SP17=4 since X527.17l)
 		{
 			if (const std::string why = g::vd1_dsmru_why_take(); !why.empty())
 			{

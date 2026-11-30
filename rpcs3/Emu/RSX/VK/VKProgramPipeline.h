@@ -168,11 +168,14 @@ namespace vk
 				u64 hash = 0;
 				std::vector<descriptor_slot_t> written; // not "slots": a Qt macro
 			};
-			static constexpr u32 vd1_mru_size = 8;
-			std::array<vd1_mru_entry_t, vd1_mru_size> m_vd1_mru{};
+			// X527.17l: the number remembered by the switch: SP17=1 -> 8 (as before), 2 -> 32, 3 -> 128, 4 = check (8, stock sets,
+			// the miss reasons; was 2). Grown on first use; the hashes kept apart so a miss scans one contiguous array
+			static u32 vd1_mru_capacity(u32 mode) { return mode == 2 ? 32u : mode == 3 ? 128u : 8u; }
+			std::vector<vd1_mru_entry_t> m_vd1_mru;
+			std::vector<u64> m_vd1_mru_hash;
 			u32 m_vd1_mru_next = 0;
 			VkDescriptorSet vd1_mru_lookup(u32 mode, u64& hash, bool& cacheable);
-			void vd1_mru_record(u64 hash);
+			void vd1_mru_record(u32 mode, u64 hash);
 
 			// vanillad1: X527.17c, SP17=2's miss reasons: the slots of the last set this table committed or reused
 			std::vector<descriptor_slot_t> m_vd1_prev_slots;
@@ -273,7 +276,8 @@ namespace vk
 
 		// vanillad1: X527.17 DSMRU counters (all tables; read and zeroed by the RSX thread's 10-s line):
 		// commits that needed a set, hits (reused, or would-be under SP17=2), misses, an equal set of a retired subpool, uncacheable
-		enum vd1_dsmru_stat : u32 { dsmru_commits, dsmru_hits, dsmru_misses, dsmru_stale, dsmru_uncacheable, dsmru_count };
+		// X527.17l: evicted_valid = an entry overwritten while its set was still of the current subpool (size the limit)
+		enum vd1_dsmru_stat : u32 { dsmru_commits, dsmru_hits, dsmru_misses, dsmru_stale, dsmru_uncacheable, dsmru_evicted_valid, dsmru_count };
 		extern u64 g_vd1_dsmru[dsmru_count];
 
 		// vanillad1: X527.17c: SP17=2's miss reasons and DYNUBO's counters, as the 10-s lines' text (read and zeroed)
