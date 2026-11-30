@@ -2887,6 +2887,12 @@ namespace rsx
 		// clean, flush_once render target inside it; anything else is left to its fault. RSX thread only.
 		u32 vd1_rb32_stats[5]{}; // pages queued, submits, pages written back, pages that would be (check mode), pages declined
 
+		// vanillad1: X527.14i RMEMO: the cache's update tag (every classification, flush, lock and new section moves it)
+		u64 vd1_cache_tag() const
+		{
+			return m_cache_update_tag.load();
+		}
+
 		void vd1_rb32_queue(u32 page)
 		{
 			if (m_vd1_rb32_pages.size() < 8 && std::find(m_vd1_rb32_pages.begin(), m_vd1_rb32_pages.end(), page) == m_vd1_rb32_pages.end())

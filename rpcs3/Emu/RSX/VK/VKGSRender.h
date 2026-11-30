@@ -83,6 +83,21 @@ private:
 	std::array<std::array<vk::sampler*, 4>, rsx::limits::fragment_textures_count> m_vd1_smemo{};
 	std::array<u32, rsx::limits::fragment_textures_count> m_vd1_smemo_next{};
 	u32 m_vd1_smemo_stats[3]{}; // hits, misses, check-mode mismatches
+	// vanillad1: X527.14i RMEMO (live SP31=2, 3 = check; VKDraw.cpp load_texture_env): a fragment unit's whole resolve by its
+	// 9 registers: the finished descriptor and its sampler (a reference of the memo's own), valid while the texture cache's
+	// update tag and the surface store's cache tag are those it was stored with; emptied whenever the samplers are dirty
+	struct vd1_rmemo_t
+	{
+		bool valid = false;
+		u32 regs[9]{};
+		u32 flags = 0;
+		u64 ctag = 0, stag = 0;
+		vk::texture_cache::sampled_image_descriptor desc{};
+		vk::sampler* smp = nullptr;
+		u8 lod_shift = 0;
+	};
+	std::array<vd1_rmemo_t, 256> m_vd1_rmemo{};
+	bool m_vd1_rmemo_any = false; // an entry was stored since the last emptying
 	std::array<vk::sampler*, rsx::limits::vertex_textures_count> vs_sampler_handles{};
 
 	std::unique_ptr<vk::buffer_view> m_persistent_attribute_storage;
