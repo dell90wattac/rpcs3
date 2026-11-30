@@ -729,6 +729,14 @@ void VKGSRender::load_texture_env()
 		bool vd1_rm_would = false;
 		u32 r9[9]{};
 		u32 vd1_rm_flags = 0;
+
+		// X527.14o (SP31 = 4 / 5): a texture under 8,192 texels whose section is under 4 KiB (stock guards it by a hash of its
+		// bytes) has its bytes copied here, BEFORE stock's lookup and upload, so the copy is never newer than the uploaded
+		// image; the store below refuses it when the bytes moved meanwhile. Its address and length are stock's own:
+		// rsx::get_address(offset, location) and get_texture_size, as upload_texture's shader_read range.
+		std::array<u8, 4096> vd1_rm_pre;
+		u32 vd1_rm_pre_addr = 0, vd1_rm_pre_len = 0;
+		bool vd1_rm_pre_ok = false; // under 8,192 texels and storable by its bytes (or by its tags, at 4 KiB or more)
 		if (vd1_rm_mode >= 2)
 		{
 			std::memcpy(r9, &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
@@ -763,8 +771,11 @@ void VKGSRender::load_texture_env()
 				else if (vd1_rm_e->btag != m_texture_cache.vd1_block_epoch(vd1_rm_e->desc.ref_address)) vd1_texu::g[vd1_texu::rm_old_block]++;
 				// X527.14m (SP31 = 4 / 5): a texture under 8,192 texels may sit in a hash-guarded section (stock: under 4 KiB, no
 				// fault on a write, its bytes compared at each lookup): its entry holds the 4 KiB from its address, compared here
+				// X527.14o: only the texture's own bytes (its section's length, under 4 KiB), and only while they are still mapped
+				// (an unmapping elsewhere moves neither tag): never a read past the range proven readable
 				else if (!vd1_rm_e->bytes.empty() &&
-					std::memcmp(vd1_rm_e->bytes.data(), vm::get_super_ptr<u8>(vd1_rm_e->desc.ref_address), vd1_rm_e->bytes.size()) != 0)
+					(!vm::check_addr(vd1_rm_e->desc.ref_address, vm::page_readable, ::size32(vd1_rm_e->bytes)) ||
+					std::memcmp(vd1_rm_e->bytes.data(), vm::get_super_ptr<u8>(vd1_rm_e->desc.ref_address), vd1_rm_e->bytes.size()) != 0))
 					vd1_texu::g[vd1_texu::rm_old_bytes]++;
 				else vd1_rm_would = true;
 			}
@@ -805,6 +816,23 @@ void VKGSRender::load_texture_env()
 			// per 10 s that are not storable (render targets, small textures) stop evicting the ones that are
 		}
 
+		// X527.14o: the copy (see vd1_rm_pre above), after the memo's own hit has returned and before stock's lookup below
+		if (vd1_rm_mode >= 4 && vd1_rm_e && !vd1_rm_would && u64{tex.width()} * tex.height() < 8192)
+		{
+			const u32 len = static_cast<u32>(rsx::get_texture_size(tex));
+			vd1_rm_pre_addr = rsx::get_address(tex.offset(), tex.location());
+			if (len >= 4096)
+			{
+				vd1_rm_pre_ok = true; // page-guarded: a CPU write faults and moves the cache tag
+			}
+			else if (len && vd1_rm_pre_addr && vm::check_addr(vd1_rm_pre_addr, vm::page_readable, len))
+			{
+				std::memcpy(vd1_rm_pre.data(), vm::get_super_ptr<u8>(vd1_rm_pre_addr), len);
+				vd1_rm_pre_len = len;
+				vd1_rm_pre_ok = true;
+			}
+		}
+
 		// Stored (or, check mode, compared) at every exit of this unit's resolve: the descriptor and sampler stock ended on
 		struct vd1_rm_scope_t
 		{
@@ -817,6 +845,10 @@ void VKGSRender::load_texture_env()
 			const rsx::fragment_texture* tex;
 			const u32* regs;
 			u32 flags;
+			const u8* pre;   // X527.14o: the bytes copied before stock's lookup
+			u32 pre_addr;
+			u32 pre_len;     // 0 = no copy (a section of 4 KiB or more, or none taken)
+			bool pre_ok;
 
 			~vd1_rm_scope_t()
 			{
@@ -865,11 +897,17 @@ void VKGSRender::load_texture_env()
 				}
 				if (auto ds = std::get<1>(self->m_rtts.m_bound_depth_stencil); ds && ds->get_memory_range().overlaps(range)) overlap = true;
 
-				// X527.14m: SP31 = 4 / 5 also store a texture under 8,192 texels, with the 4 KiB from its address (a hash-guarded
-				// section is under 4 KiB and starts there: the copy covers it) when that range is readable
+				// X527.14o: SP31 = 4 / 5 also store a texture under 8,192 texels: by its tags when its section is 4 KiB or more
+				// (page-guarded), else by the copy of its bytes taken before stock's lookup, refused when the address is another
+				// or the bytes moved since (a write in that window would leave the copy newer than the uploaded image)
 				const bool wide = mode >= 4;
 				const bool under = u64{tex->width()} * tex->height() < 8192;
-				const bool bytes_ok = !under || (wide && vm::check_addr(desc->ref_address, vm::page_readable, 4096));
+				bool bytes_ok = !under;
+				if (under && wide && pre_ok && desc->ref_address == pre_addr)
+				{
+					bytes_ok = !pre_len || (vm::check_addr(pre_addr, vm::page_readable, pre_len) &&
+						std::memcmp(pre, vm::get_super_ptr<u8>(pre_addr), pre_len) == 0);
+				}
 				const bool storable = smp && desc->image_handle && !desc->is_cyclic_reference &&
 					desc->upload_context == rsx::texture_upload_context::shader_read &&
 					bytes_ok && !overlap &&
@@ -897,10 +935,9 @@ void VKGSRender::load_texture_env()
 				e->ctag = self->m_texture_cache.vd1_cache_tag();
 				e->stag = self->m_rtts.cache_tag;
 				e->btag = self->m_texture_cache.vd1_block_epoch(desc->ref_address); // X527.14j: the section's block (SP21's epoch)
-				if (under) // X527.14m: the bytes a hash-guarded section's lookup would compare (a superset of them)
+				if (under && pre_len) // X527.14o: the section's own bytes, as copied before the lookup (and still equal)
 				{
-					e->bytes.resize(4096);
-					std::memcpy(e->bytes.data(), vm::get_super_ptr<u8>(desc->ref_address), 4096);
+					e->bytes.assign(pre, pre + pre_len);
 				}
 				else
 				{
@@ -910,7 +947,8 @@ void VKGSRender::load_texture_env()
 				self->m_vd1_rmemo_any = true;
 				vd1_texu::g[vd1_texu::rm_stored]++;
 			}
-		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex, r9, vd1_rm_flags };
+		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex, r9, vd1_rm_flags,
+			vd1_rm_pre.data(), vd1_rm_pre_addr, vd1_rm_pre_len, vd1_rm_pre_ok };
 
 		// vanillad1: texture bind memo (X302)
 		bool vd1_memo_hit = false;

@@ -540,9 +540,15 @@ public:
 
 		// vanillad1: X527.14n PGSAME (SP45, above): the previous lookup's pipeline when the properties and both programs repeat
 		{
-			const bool vd1_same = m_vd1_pg_same;
-			m_vd1_pg_same = false;
-			m_vd1_pg_would = nullptr;
+			// X527.14o: the flags are the RSX thread's (the only caller with a cache hint): read and cleared only there, so a
+			// shader-cache loader thread's lookup cannot clear them between the backend's set and this read
+			bool vd1_same = false;
+			if (cache_hint)
+			{
+				vd1_same = m_vd1_pg_same;
+				m_vd1_pg_same = false;
+				m_vd1_pg_would = nullptr;
+			}
 			const u32 vd1_pg = cache_hint ? vd1::live(vd1::lf::SP45) : 0;
 			if (vd1_pg && vd1_same && already_existing_vertex_program && already_existing_fragment_program)
 			{
