@@ -141,6 +141,14 @@ namespace rsx
 			u32 vd1m_run = 0;              // draws in the open run
 			u32 vd1m_run_pos = 0;          // FIFO position of the run's first BEGIN
 			bool vd1m_touched = false;     // SP40 deferred an END or chained a BEGIN: run_FIFO marks the open clause
+			// X527.17j review (agent 20) 3: a constant load / vertex offset / base change was deferred in the open clause, so those
+			// registers hold their old values until it is drawn (push_draw_parameter_change's rollback): never "same, drop"
+			bool vd1m_held = false;
+			bool vd1m_load_held = false;   // of them the constant load, its pending value:
+			u32 vd1m_load_value = 0;
+			u32 vd1m_draw_reg = 0;         // review 4: the open clause's DRAW_ARRAYS / DRAW_INDEX_ARRAY (0: none yet)
+
+			void vd1m_clear_clause() { vd1m_held = vd1m_load_held = false; vd1m_draw_reg = 0; }
 
 			void reset(bool _enabled);
 
@@ -158,6 +166,7 @@ namespace rsx
 			inline flatten_op test(register_pair& command, const u32* regs = nullptr, u64 vd1_range = 0);
 
 			u32 vd1m_pos = 0;              // vanillad1: X527.17h DMERGE: the FIFO position of the command test() looks at (run_FIFO sets it)
+			bool vd1m_open_barrier = false; // X527.17j review 5: at a BEGIN, the open clause ends in a barrier's empty range (run_FIFO sets it)
 			bool vd1m_take_touched() { return std::exchange(vd1m_touched, false); }
 		};
 

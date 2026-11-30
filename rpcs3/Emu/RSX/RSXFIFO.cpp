@@ -737,12 +737,27 @@ namespace rsx
 		//   (barriers); the index array address / DMA and any register without a handler only when rewritten with the value it
 		//   holds (no effect: dropped); INVALIDATE_* (stock ignores them). Anything else ends the run first (the clause is drawn
 		//   before that command is decoded), counted by kind;
-		// - the same primitive as the run's; at most vd1m_run_cap draws; the run's FIFO span at most vd1m_span_cap bytes (the
-		//   constants barriers are read back from the FIFO when the clause is drawn: the producer must not have reused it);
+		// - the same primitive as the run's; at most vd1m_run_cap draws; the run's FIFO span at most vd1m_span_cap bytes;
 		// - stage 1's fixes: the constant-load replay register and patch_transform_constants' window (P8's device loss).
 		// SP40=3 keeps only constant data (a changed load or vertex offset ends the run): the safer first stage to try.
+		// X527.17j, agent 20's review (re/notes/X527.20/review_sp40.md):
+		// - 2: an SP40 clause copies its constant words (draw_call.cpp vd1_insert_constants_copy), never read from the FIFO again;
+		// - 3: once a load / vertex change is deferred in the open clause, those 19 registers hold old values (the handler rolls
+		//   them back): a write of one is then never dropped, and constant data end the run unless the packet fits under both
+		//   the old and the pending load (set_transform_constant clamps with the old one);
+		// - 4: one clause, one draw kind: a chained draw with the other DRAW_* draws the clause first (EMIT_BARRIER);
+		// - 5: a BEGIN chains only if the open clause really ends in a barrier's empty range (a write the handler dropped, out
+		//   of range, inserted none: the draw would join the pass before, or be dropped as a duplicate).
 		constexpr u32 vd1m_run_cap = 64;
 		constexpr u32 vd1m_span_cap = 256 * 1024;
+		constexpr u32 vd1m_load_fits = 460; // (load + id) * 4 + count + sub <= load * 4 + 32 <= 468 * 4 (set_transform_constant::impl)
+
+		static bool vd1m_is_param(u32 reg)
+		{
+			return reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ||
+				(reg >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET && reg < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 16) ||
+				reg == NV4097_SET_VERTEX_DATA_BASE_OFFSET || reg == NV4097_SET_VERTEX_DATA_BASE_INDEX;
+		}
 
 		enum vd1m_kind : u32
 		{
@@ -760,7 +775,7 @@ namespace rsx
 
 		enum vd1m_reason : u32
 		{
-			vd1m_r_primitive = vd1m_k_count, vd1m_r_no_barrier, vd1m_r_run_cap, vd1m_r_span_cap, vd1m_r_count
+			vd1m_r_primitive = vd1m_k_count, vd1m_r_no_barrier, vd1m_r_run_cap, vd1m_r_span_cap, vd1m_r_draw_kind, vd1m_r_count
 		};
 
 		struct vd1m_stats_t
@@ -771,6 +786,8 @@ namespace rsx
 			// SP40=2's own tracking of the stream (the flattener's for 1 / 3)
 			bool between = false, barrier = false, needs_full = false;
 			u32 breaker = 0, prim = 0, run = 0, run_pos = 0;
+			bool held = false, load_held = false; // X527.17j review 3 / 4, as the flattener's
+			u32 load_value = 0, load_old = 0, draw_reg = 0;
 		};
 
 		vd1m_stats_t g_vd1m;
@@ -886,6 +903,9 @@ namespace rsx
 				{
 					s.run = 1;
 					s.run_pos = pos;
+					s.held = s.load_held = false;
+					s.draw_reg = 0;
+					s.load_old = regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD]; // what a held clause's register would keep
 				}
 				vd1m_note_begin(chained, reason, !s.needs_full, s.run);
 				s.prim = value;
@@ -893,7 +913,27 @@ namespace rsx
 				return;
 			}
 
-			if (!s.between || s.breaker || reg == NV4097_DRAW_ARRAYS || reg == NV4097_DRAW_INDEX_ARRAY)
+			if (reg == NV4097_DRAW_ARRAYS || reg == NV4097_DRAW_INDEX_ARRAY)
+			{
+				// X527.17j review 4: a chained draw of the other kind draws the clause first
+				if (!s.between && s.draw_reg && reg != s.draw_reg && s.run > 1)
+				{
+					s.absorbed -= s.absorbed > 0;
+					s.why[vd1m_r_draw_kind]++;
+					s.run = 1;
+					s.run_pos = pos;
+					s.held = s.load_held = false;
+					s.load_old = regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD];
+					s.draw_reg = reg;
+				}
+				else if (!s.between && !s.draw_reg)
+				{
+					s.draw_reg = reg;
+				}
+				return;
+			}
+
+			if (!s.between || s.breaker)
 			{
 				return;
 			}
@@ -904,12 +944,27 @@ namespace rsx
 				return; // the flattener's always_ignore set
 			}
 
-			switch (const u32 k = vd1m_classify(reg, value, regs))
+			u32 k = vd1m_classify(reg, value, regs);
+			if (k == vd1m_k_drop && s.held && vd1m_is_param(reg))
+			{
+				k = reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ? vd1m_k_load : vd1m_k_vertex; // review 3: never "same, drop"
+			}
+			switch (k)
 			{
 			case vd1m_k_drop: break;
-			case vd1m_k_constants: s.barrier = true; break;
+			case vd1m_k_constants:
+				if (s.load_held && std::max(s.load_old, s.load_value) > vd1m_load_fits)
+				{
+					s.breaker = vd1m_k_load; // review 3: the packet may not fit under the old or the pending load
+					break;
+				}
+				s.barrier = true;
+				break;
 			case vd1m_k_load:
-			case vd1m_k_vertex: s.barrier = true; s.needs_full = true; break;
+				s.load_held = true;
+				s.load_value = value;
+				[[fallthrough]];
+			case vd1m_k_vertex: s.barrier = true; s.needs_full = true; s.held = true; break;
 			default: s.breaker = k; break;
 			}
 		}
@@ -929,15 +984,18 @@ namespace rsx
 			}
 			rsx_log.notice("vanillad1: DMERGE 10s: SP40=%u draws %llu, absorbed into the draw before %llu (of them with constants only %llu), "
 				"runs of 2+ %llu, longest %llu; not chained by: primitive %llu, no barrier %llu, constant load %llu, vertex offset %llu, "
-				"index array %llu, vertex format %llu, program %llu, texture %llu, other state %llu, run cap %llu, FIFO span cap %llu",
+				"index array %llu, vertex format %llu, program %llu, texture %llu, other state %llu, run cap %llu, FIFO span cap %llu, "
+				"draw kind %llu",
 				vd1m_mode(), s.blocks, s.absorbed, s.absorbed_constants_only, s.runs, s.longest, s.why[vd1m_r_primitive], s.why[vd1m_r_no_barrier],
 				s.why[vd1m_k_load], s.why[vd1m_k_vertex], s.why[vd1m_k_index], s.why[vd1m_k_format], s.why[vd1m_k_program],
-				s.why[vd1m_k_texture], s.why[vd1m_k_state], s.why[vd1m_r_run_cap], s.why[vd1m_r_span_cap]);
+				s.why[vd1m_k_texture], s.why[vd1m_k_state], s.why[vd1m_r_run_cap], s.why[vd1m_r_span_cap], s.why[vd1m_r_draw_kind]);
 			const vd1m_stats_t keep = s;
 			s = {};
 			s.last_us = now;
 			s.between = keep.between; s.barrier = keep.barrier; s.needs_full = keep.needs_full;
 			s.breaker = keep.breaker; s.prim = keep.prim; s.run = keep.run; s.run_pos = keep.run_pos;
+			s.held = keep.held; s.load_held = keep.load_held; s.load_value = keep.load_value; s.load_old = keep.load_old;
+			s.draw_reg = keep.draw_reg;
 		}
 
 		void flattening_helper::reset(bool _enabled)
@@ -1085,6 +1143,7 @@ namespace rsx
 							vd1m_note_begin(false, vd1m_r_count, false, 1);
 						}
 						vd1m_barrier = vd1m_needs_full = false;
+						vd1m_clear_clause(); // X527.17j: a new clause
 					}
 					// vanillad1: X527.17h DMERGE (SP40=1 / 3): chain this draw into the open clause only by the rules above
 					// (a barrier since the END, the same primitive, the caps); else draw the clause first, as stock does
@@ -1093,7 +1152,7 @@ namespace rsx
 					{
 						u32 reason = vd1m_r_count;
 						if (deferred_primitive != command.value) reason = vd1m_r_primitive;
-						else if (!vd1m_barrier) reason = vd1m_r_no_barrier;
+						else if (!vd1m_barrier || !vd1m_open_barrier) reason = vd1m_r_no_barrier; // X527.17j review 5: one inserted
 						else if (vd1m_run >= vd1m_run_cap) reason = vd1m_r_run_cap;
 						else if (vd1m_pos - vd1m_run_pos > vd1m_span_cap) reason = vd1m_r_span_cap;
 
@@ -1159,6 +1218,24 @@ namespace rsx
 			case NV4097_DRAW_INDEX_ARRAY:
 			{
 				// TODO: Check type
+				// vanillad1: X527.17j DMERGE review 4: the handlers set the command for the whole clause: a chained draw of the
+				// other kind draws the clause first (END, BEGIN, then this word into the new clause; the gap's barriers dangle
+				// and are replayed in order)
+				if (vd1m_on && in_begin_end && deferred_primitive)
+				{
+					if (vd1m_draw_reg && reg != vd1m_draw_reg && vd1m_run > 1)
+					{
+						g_vd1m.absorbed -= g_vd1m.absorbed > 0;
+						g_vd1m.why[vd1m_r_draw_kind]++;
+						vd1m_run = 1;
+						vd1m_run_pos = vd1m_pos;
+						flush_cmd = deferred_primitive; // vd1m_draw_reg is set to this word after the flush below
+					}
+					else if (!vd1m_draw_reg)
+					{
+						vd1m_draw_reg = reg;
+					}
+				}
 				break;
 			}
 			default:
@@ -1175,7 +1252,23 @@ namespace rsx
 					// (the clause is drawn before this command is decoded: EMIT_END)
 					else if (regs && !in_begin_end && vd1m_on)
 					{
-						switch (const u32 k = vd1m_classify(reg, command.value, regs))
+						u32 k = vd1m_classify(reg, command.value, regs);
+						bool vd1m_cut = false; // constant data that must end the run (review 3)
+						if (k == vd1m_k_drop && vd1m_held && vd1m_is_param(reg))
+						{
+							// X527.17j review 3: the register holds its old value while a change sits in a barrier: an A -> B -> A
+							// return to A must be passed on, never dropped
+							k = reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD ? vd1m_k_load : vd1m_k_vertex;
+						}
+						if (k == vd1m_k_constants && vd1m_load_held &&
+							std::max(regs[NV4097_SET_TRANSFORM_CONSTANT_LOAD], vd1m_load_value) > vd1m_load_fits)
+						{
+							// X527.17j review 3: set_transform_constant clamps with the old load: end the run unless the packet
+							// fits under both
+							k = vd1m_k_load;
+							vd1m_cut = true;
+						}
+						switch (k)
 						{
 						case vd1m_k_drop:
 							command.reg = FIFO_DISABLED_COMMAND;
@@ -1185,10 +1278,16 @@ namespace rsx
 							break;
 						case vd1m_k_load:
 						case vd1m_k_vertex:
-							if (vd1m_now == 1)
+							if (vd1m_now == 1 && !vd1m_cut)
 							{
 								vd1m_barrier = true;
 								vd1m_needs_full = true;
+								vd1m_held = true;
+								if (reg == NV4097_SET_TRANSFORM_CONSTANT_LOAD)
+								{
+									vd1m_load_held = true;
+									vd1m_load_value = command.value;
+								}
 								break;
 							}
 							[[fallthrough]];
@@ -1233,6 +1332,14 @@ namespace rsx
 				num_collapsed += draw_count? (draw_count - 1) : 0;
 				draw_count = 0;
 				deferred_primitive = flush_cmd;
+
+				// vanillad1: X527.17j DMERGE: the clause is drawn here: what was held in it is applied (review 3 / 4); a draw
+				// word that caused this flush is the new clause's kind
+				vd1m_clear_clause();
+				if (const u32 vd1_reg = command.reg >> 2; vd1_reg == NV4097_DRAW_ARRAYS || vd1_reg == NV4097_DRAW_INDEX_ARRAY)
+				{
+					vd1m_draw_reg = vd1_reg;
+				}
 
 				return in_begin_end ? EMIT_BARRIER : EMIT_END;
 			}
@@ -2057,6 +2164,11 @@ namespace rsx
 				// vanillad1: flatten repeat draws (P8): at a BEGIN, look ahead at the block's draw words (one contiguous range or none)
 				const bool vd1_begin = FIFO::vd1_flatten_enabled() && (command.reg >> 2) == NV4097_SET_BEGIN_END && command.value;
 				m_flattener.vd1m_pos = fifo_ctrl->get_pos(); // vanillad1: X527.17h DMERGE: the run's FIFO span
+				if ((command.reg >> 2) == NV4097_SET_BEGIN_END && command.value && in_begin_end) [[unlikely]]
+				{
+					// X527.17j review 5: a BEGIN the flattener may chain: did the gap's writes insert a barrier into the open clause
+					m_flattener.vd1m_open_barrier = method_registers.current_draw_clause.vd1_ends_with_barrier();
+				}
 				const auto vd1_op = m_flattener.test(command, m_ctx->register_state->registers.data(), vd1_begin ? vd1_peek_range() : 0);
 				if (m_flattener.vd1m_take_touched()) [[unlikely]]
 				{
