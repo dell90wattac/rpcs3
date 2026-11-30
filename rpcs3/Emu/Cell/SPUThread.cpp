@@ -34,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <bit>
+#include <atomic> // vanillad1 (X527.16e)
 #include "util/vm.hpp"
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -3802,29 +3803,211 @@ namespace vd1_jq
 			return;
 		}
 
+		// X527.16e: the sums only; heartbeat() prints them every 10 s, takes or not
+		s_jobs += std::exchange(t_s.jobs, 0);
+		s_delay_us += std::exchange(t_s.delay_us, 0);
+	}
+
+	// X527.16e: build 4baa746f printed no "dlyspu 10s" line with DLYSPU=10 held: the take detector (the decrement's PUTLLC at
+	// pc 0x4e18 on the line of the last count read at 0x4e84, the kernel's code words checked) never matched, and the line
+	// printed only from takes. Now a take is proved from the data instead: the kernel's context (LS 0x3e00, read by find_job
+	// 0x55f8: the queue count at +0x4c, the queues' EAs at +0x50 + 4i, each queue's job count at its EA + 40) gives the
+	// count words, and a take is a successful PUTLLC on such a line whose count word goes from c to c - 1 (only a take
+	// lowers it; a push raises it). The context is accepted when two reads 256 GETLLARs apart agree. The old pc test stays
+	// as a diagnostic, with a per-SPU table of the most frequent GETLLAR pcs at or above LS 0x4000. The 10-s line prints
+	// whenever DLYSPU, SPUPARK, SP10 or SP11 is non-zero (it is driven by every GETLLAR), so a dead detector shows as 0.
+	struct queue_state
+	{
+		u32 n, line[8], off[8];   // accepted: the count words' lines and offsets
+		u32 cand_n, cand[8];      // the last read of the context, awaiting a second equal read
+		u64 calls;
+		u64 d[5];                 // GETLLARs seen, at pc 0x4e84, of them kernel resident, PUTLLC ok at 0x4e18, of them on the last count read's line
+		u64 takes;
+	};
+
+	static thread_local queue_state t_q{};
+	static atomic_t<u64> s_d[5]{}, s_takes{0}, s_hb_last{0};
+	static atomic_t<u32> s_qn{0}, s_q0{0};
+
+	struct pc_slot
+	{
+		std::atomic<u32> pc{0}, n{0};
+	};
+
+	static pc_slot s_top[8][8]{}; // per SPU index (each row written by its own thread only): the most frequent GETLLAR pcs
+
+	static void top_add(u32 index, u32 pc)
+	{
+		auto& row = s_top[index % 8];
+		usz low = 0;
+
+		for (usz i = 0; i < 8; i++)
+		{
+			if (row[i].pc.load(std::memory_order_relaxed) == pc)
+			{
+				row[i].n.store(row[i].n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+				return;
+			}
+
+			if (row[i].n.load(std::memory_order_relaxed) < row[low].n.load(std::memory_order_relaxed))
+			{
+				low = i;
+			}
+		}
+
+		// Space-saving: the least counted slot takes the new pc
+		row[low].pc.store(pc, std::memory_order_relaxed);
+		row[low].n.store(row[low].n.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+	}
+
+	static void learn_queues(const spu_thread& spu)
+	{
+		const u32 n = spu._ref<u32>(0x3e4c);
+		u32 q[8]{};
+		bool ok = n >= 1 && n <= 8;
+
+		for (u32 i = 0; ok && i < n; i++)
+		{
+			q[i] = spu._ref<u32>(0x3e50 + 4 * i);
+			ok = q[i] % 8 == 0 && q[i] >= 0x10000 && q[i] < 0xc0000000u && vm::check_addr(q[i] + 40);
+		}
+
+		if (!ok)
+		{
+			t_q.cand_n = 0;
+			return;
+		}
+
+		if (n == t_q.cand_n && std::equal(q, q + n, t_q.cand))
+		{
+			t_q.n = n;
+
+			for (u32 i = 0; i < n; i++)
+			{
+				t_q.line[i] = (q[i] + 40) & -128;
+				t_q.off[i] = (q[i] + 40) & 127;
+			}
+
+			s_qn = n;
+			s_q0 = q[0];
+		}
+
+		t_q.cand_n = n;
+		std::copy(q, q + n, t_q.cand);
+	}
+
+	// Every hooked GETLLAR: the diagnostics, the context's refresh, the 10-s line
+	static void heartbeat(const spu_thread& spu, u32 pc)
+	{
+		t_q.d[0]++;
+
+		if (pc >= 0x4000)
+		{
+			top_add(spu.index, pc);
+		}
+
+		if (++t_q.calls % 256)
+		{
+			return;
+		}
+
+		learn_queues(spu);
+
+		for (usz i = 0; i < 5; i++)
+		{
+			if (t_q.d[i]) s_d[i] += std::exchange(t_q.d[i], 0);
+		}
+
+		if (t_q.takes) s_takes += std::exchange(t_q.takes, 0);
 		s_jobs += std::exchange(t_s.jobs, 0);
 		s_delay_us += std::exchange(t_s.delay_us, 0);
 
 		const u64 now = get_system_time();
-		const u64 last = s_last_us.load();
+		const u64 last = s_hb_last.load();
 
 		if (!last)
 		{
-			s_last_us.compare_and_swap(0, now);
+			s_hb_last.compare_and_swap(0, now);
 			return;
 		}
 
-		if (now - last < 10'000'000 || !s_last_us.compare_and_swap_test(last, now))
+		if (now - last < 10'000'000 || !s_hb_last.compare_and_swap_test(last, now))
 		{
 			return;
 		}
 
+		u64 d[5];
+
+		for (usz i = 0; i < 5; i++)
+		{
+			d[i] = s_d[i].exchange(0);
+		}
+
+		const u64 takes = s_takes.exchange(0);
 		const u64 jobs = s_jobs.exchange(0);
 		const u64 us = s_delay_us.exchange(0);
 		const double secs = (now - last) / 1e6;
 
-		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u (%u us a job), jobs taken %llu (%.0f a second), added %.1f ms (%.2f ms a second, %.1f us a job) (%.1f s)",
-			vd1::live(vd1::lf::DLYSPU), std::min<u32>(vd1::live(vd1::lf::DLYSPU), 1000) * 10, jobs, jobs / secs, us / 1000., us / 1000. / secs, jobs ? 1. * us / jobs : 0., secs);
+		// The most frequent GETLLAR pcs over all SPUs (counts since boot)
+		std::pair<u32, u32> top[64]{};
+		usz nt = 0;
+
+		for (auto& row : s_top)
+		{
+			for (auto& s : row)
+			{
+				const u32 p = s.pc.load(std::memory_order_relaxed), c = s.n.load(std::memory_order_relaxed);
+
+				if (!c)
+				{
+					continue;
+				}
+
+				usz k = 0;
+
+				while (k < nt && top[k].first != p)
+				{
+					k++;
+				}
+
+				if (k == nt)
+				{
+					top[nt++] = {p, 0};
+				}
+
+				top[k].second += c;
+			}
+		}
+
+		std::sort(top, top + nt, [](const auto& a, const auto& b) { return a.second > b.second; });
+		std::string pcs;
+
+		for (usz k = 0; k < nt && k < 8; k++)
+		{
+			fmt::append(pcs, " 0x%05x:%u", top[k].first, top[k].second);
+		}
+
+		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u SPUPARK=%u SP10=%u SP11=%u: jobs taken (data) %llu (%.0f a second), delayed %llu, added %.1f ms (%.1f us a job); queues %u (first 0x%x); GETLLARs %llu, at 0x4e84 %llu (kernel resident %llu), PUTLLC ok at 0x4e18 %llu (on the count read's line %llu); top GETLLAR pcs since boot:%s (%.1f s)",
+			vd1::live(vd1::lf::DLYSPU), vd1::live(vd1::lf::SPUPARK), vd1::live(vd1::lf::SP10), vd1::live(vd1::lf::SP11), takes, takes / secs, jobs, us / 1000.,
+			jobs ? 1. * us / jobs : 0., s_qn.load(), s_q0.load(), d[0], d[1], d[2], d[3], d[4], pcs, secs);
+	}
+
+	// A successful PUTLLC on a learned queue line whose count word dropped by exactly one: a job taken (any pc, any image)
+	static bool data_take(const spu_thread& spu, u32 line, u32 lsa)
+	{
+		for (u32 i = 0; i < t_q.n; i++)
+		{
+			if (t_q.line[i] == line)
+			{
+				be_t<u32> before_be, after_be;
+				std::memcpy(&before_be, spu.rdata + t_q.off[i], 4);
+				std::memcpy(&after_be, spu.ls + (lsa & 0x3ff80) + t_q.off[i], 4);
+				const u32 before = before_be, after = after_be;
+				return before != 0 && after == before - 1;
+			}
+		}
+
+		return false;
 	}
 
 	// SPUPARK=T (X527.16): park an SPU in the kernel's idle cycle instead of letting it go round. The kernel's job loop runs
@@ -4257,6 +4440,15 @@ namespace vd1_jq
 	{
 		const u32 pc = spu.pc;
 
+		// X527.16e: the diagnostics and the 10-s line (every hooked GETLLAR)
+		heartbeat(spu, pc);
+
+		if (pc == ls_load_getllar)
+		{
+			t_q.d[1]++;
+			t_q.d[2] += kernel_resident(spu);
+		}
+
 		if (pc < 0x4000)
 		{
 			// The SPURS kernel or its modules (the workload selection between two rounds of the idle cycle)
@@ -4285,16 +4477,23 @@ namespace vd1_jq
 		}
 	}
 
-	// A PUTLLC that succeeded: a job take when it is the decrement of the line the last count read was on
-	static void on_putllc_ok(spu_thread& spu, u32 line)
+	// A PUTLLC that succeeded: a job take when a learned queue's count word dropped by one (X527.16e; the old pc test,
+	// the decrement at 0x4e18 on the last count read's line, is only counted)
+	static void on_putllc_ok(spu_thread& spu, u32 line, u32 lsa)
 	{
-		if (spu.pc != ls_dec_putllc || !t_s.load_line || line != t_s.load_line || !kernel_resident(spu))
+		if (spu.pc == ls_dec_putllc)
+		{
+			t_q.d[3]++;
+			t_q.d[4] += t_s.load_line && line == t_s.load_line;
+		}
+
+		if (!data_take(spu, line, lsa))
 		{
 			return;
 		}
 
-		// The job's own counter and the mutex's count are decremented by the same helper later: never a take
 		t_s.load_line = 0;
+		t_q.takes++;
 
 		// SPUPARK: a job taken ends the idle cycle (the set starts again); after a park that ended at the bound it is late
 		if (vd1::live(vd1::lf::SPUPARK))
@@ -5818,7 +6017,7 @@ bool spu_thread::process_mfc_cmd()
 			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU, SPUPARK); the test_stopped below ends the wait state
 			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK)) [[unlikely]]
 			{
-				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128);
+				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128, ch_mfc_cmd.lsa);
 			}
 		}
 		else
