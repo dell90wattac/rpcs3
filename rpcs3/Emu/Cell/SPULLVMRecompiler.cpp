@@ -56,6 +56,7 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Analysis/ProfileSummaryInfo.h> // vanillad1: X527.18 VANILLAD1_SPU_OPT
 #ifdef _MSC_VER
 #pragma warning(pop)
 #else
@@ -3934,12 +3935,42 @@ public:
 		pb.crossRegisterProxies(lam, fam, cgam, mam);
 
 		FunctionPassManager fpm;
+
+		// vanillad1 (X527.18): VANILLAD1_SPU_OPT, a boot switch read once (logged once): the LLVM passes on each translated SPU
+		// function. 0 / unset = stock (below). 1 / 2 / 3 = LLVM's own per-function simplification pipeline at O1 / O2 / O3
+		// (InstCombine, GVN, SROA, loop passes, ...; no inliner), as VANILLAD1_PPU_OPT 2 / 3 does for PPU code. SPU programs are
+		// recompiled every boot (the SPU cache keeps the SPU code, not compiled objects), so no stale object can answer. Main
+		// memory is reached through calls into the emulator (opaque to LLVM) or the inline GET copy, which the stock EarlyCSE
+		// and LICM already may merge or hoist: the bigger pipeline adds no new kind of reordering. Costs compile time.
+		static const u32 s_vd1_opt = []() -> u32
+		{
+			const char* env = std::getenv("VANILLAD1_SPU_OPT");
+			const bool ok = env && *env >= '0' && *env <= '3' && !env[1];
+			if (env && *env && !ok)
+			{
+				spu_log.error("vanillad1: spu opt: VANILLAD1_SPU_OPT='%s' unknown (0 to 3): stock", env);
+			}
+			const u32 level = ok ? static_cast<u32>(*env - '0') : 0u;
+			spu_log.notice("vanillad1: spu opt: VANILLAD1_SPU_OPT=%u (0 stock, 1 / 2 / 3 LLVM's O1 / O2 / O3 function pipeline)", level);
+			return level;
+		}();
+
+		if (s_vd1_opt)
+		{
+			// Some of its passes read the module's profile summary from the outer proxy as a cached result: compute it now
+			mam.getResult<ProfileSummaryAnalysis>(*m_module);
+			fpm = pb.buildFunctionSimplificationPipeline(s_vd1_opt == 3 ? OptimizationLevel::O3 : s_vd1_opt == 2 ? OptimizationLevel::O2 : OptimizationLevel::O1,
+				ThinOrFullLTOPhase::None);
+		}
+		else
+		{
 		// Basic optimizations
 		fpm.addPass(EarlyCSEPass(true));
 		fpm.addPass(SimplifyCFGPass());
 		fpm.addPass(DSEPass());
 		fpm.addPass(createFunctionToLoopPassAdaptor(LICMPass(LICMOptions()), true));
 		fpm.addPass(ADCEPass());
+		}
 
 		for (auto& f : *m_module)
 		{
