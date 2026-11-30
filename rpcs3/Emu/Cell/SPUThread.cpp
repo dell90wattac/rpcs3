@@ -8906,19 +8906,19 @@ DECLARE(spu_thread::g_spu_waiters_by_value){};
 // SP37 (vd1_live.h): Destiny's edge_culling job, its transform + cull function (LS 0x72d8 -> 0x72e8 -> 0x6f20, ~52 % of
 // the job's SPU time: re/notes/X527.20/edge_culling.md) run natively (vd1_edge_cull.h). The JIT calls vd1_ec_hook at the
 // function's entry and at its one return site, only in a program whose words there are the job's (SPULLVMRecompiler.cpp);
-// the host also checks a hash of the code and constants it stands for on every call.
+// the host also checks the code and constants it stands for (a hash, taken again when a 16-word fingerprint changes).
 //   SP37=1: the host writes every byte the function would (or declines: then the SPU runs it), sets r3 and resumes the
 //           SPU at the return address.
 //   SP37=2: check: the host computes into a copy of the LS, the SPU runs the function as stock, and at the return site
 //           the whole LS (every byte) and r3 are compared with the copy; the first differences are logged.
-//   SP37=3: as 1, but the list the PS3's SPU writes: cull modes 2 and 3 also cull backfaces (RPCS3's FNMS clamps
-//           drop that bit, edge_culling.md); not bit-exact with RPCS3's run, fewer triangles leave the job.
+//   SP37=3 / 4: the same as 1 / 2. They were "the PS3's rule" (backfaces culled in cull modes 2 / 3), but build
+//           83e2d805 showed RPCS3 applies it too: the SPU thread rounds toward zero, so the job's FNMS mask trick keeps
+//           the backface bit (edge_culling.md). One rule, bit-exact with RPCS3 and the PS3 alike.
 //   0: stock (the hook returns at once).
 // Every 10 s while SP37 is on: "vanillad1: ec 10s: SP37=<n>: calls <n>, replaced <n>, checked <n>: equal <n>, different
 // <n> (r3 <n>, LS bytes <n>), missed <n>; declined: <reason> <n> ...; modes 0/1/2/3 <n>/<n>/<n>/<n>; vertices <n>;
-// by cull mode 1/2/3: triangles <n>/<n>/<n>, kept RPCS3 <n>/<n>/<n>, kept PS3 <n>/<n>/<n> (cut <pct> %); host <ms>
-// (<us> a call), stock <ms> (<us> a call, check mode) (<s>)". The kept counts come from every call the host computed
-// (any SP37 value), so SP37=2's line already shows what SP37=3 would cut.
+// by cull mode 1/2/3: triangles <n>/<n>/<n>, kept <n>/<n>/<n>, kept without backface <n>/<n>/<n> (backface cut <pct> %);
+// host <ms> (<us> a call), stock <ms> (<us> a call, check mode) (<s>)".
 // "stock" is the SPU's own time for the function (entry to return, check mode): host / stock is the speed-up.
 #include "vd1_edge_cull.h"
 #include <chrono>
@@ -8933,7 +8933,7 @@ namespace
 		atomic_t<u64> declined[vd1_ec::r_count]{};
 		atomic_t<u64> modes[4]{};
 		atomic_t<u64> vertices{0};
-		atomic_t<u64> triangles[4]{}, kept_rpcs3[4]{}, kept_ps3[4]{}; // by cull mode (1..3)
+		atomic_t<u64> triangles[4]{}, kept[4]{}, kept_nobf[4]{}; // by cull mode (1..3)
 		atomic_t<u64> host_ns{0}, host_n{0}, stock_ns{0}, stock_n{0};
 		atomic_t<u64> last_us{0};
 		atomic_t<u32> diff_logged{0};
@@ -8989,21 +8989,21 @@ namespace
 		const u64 calls = s.calls.exchange(0), host_ns = s.host_ns.exchange(0), host_n = s.host_n.exchange(0);
 		const u64 stock_ns = s.stock_ns.exchange(0), stock_n = s.stock_n.exchange(0);
 		const u64 m0 = s.modes[0].exchange(0), m1 = s.modes[1].exchange(0), m2 = s.modes[2].exchange(0), m3 = s.modes[3].exchange(0);
-		u64 tri[4]{}, kr[4]{}, kp[4]{};
+		u64 tri[4]{}, kp[4]{}, kn[4]{};
 
 		for (u32 i = 1; i < 4; i++)
 		{
 			tri[i] = s.triangles[i].exchange(0);
-			kr[i] = s.kept_rpcs3[i].exchange(0);
-			kp[i] = s.kept_ps3[i].exchange(0);
+			kp[i] = s.kept[i].exchange(0);
+			kn[i] = s.kept_nobf[i].exchange(0);
 		}
 
-		const u64 kr_all = kr[1] + kr[2] + kr[3], kp_all = kp[1] + kp[2] + kp[3];
+		const u64 kp_all = kp[1] + kp[2] + kp[3], kn_all = kn[1] + kn[2] + kn[3];
 
-		spu_log.warning("vanillad1: ec 10s: SP37=%u: calls %llu, replaced %llu, checked %llu: equal %llu, different %llu (r3 %llu, LS bytes %llu), missed %llu; declined:%s; modes 0/1/2/3 %llu/%llu/%llu/%llu; vertices %llu; by cull mode 1/2/3: triangles %llu/%llu/%llu, kept RPCS3 %llu/%llu/%llu, kept PS3 %llu/%llu/%llu (cut %.1f %%); host %.2f ms (%.1f us a call), stock %.2f ms (%.1f us a call, check mode) (%.1f s)",
+		spu_log.warning("vanillad1: ec 10s: SP37=%u: calls %llu, replaced %llu, checked %llu: equal %llu, different %llu (r3 %llu, LS bytes %llu), missed %llu; declined:%s; modes 0/1/2/3 %llu/%llu/%llu/%llu; vertices %llu; by cull mode 1/2/3: triangles %llu/%llu/%llu, kept %llu/%llu/%llu, kept without backface %llu/%llu/%llu (backface cut %.1f %%); host %.2f ms (%.1f us a call), stock %.2f ms (%.1f us a call, check mode) (%.1f s)",
 			vd1::live(vd1::lf::SP37), calls, s.replaced.exchange(0), s.checked.exchange(0), s.equal.exchange(0), s.diff.exchange(0), s.diff_r3.exchange(0),
 			s.diff_bytes.exchange(0), s.missed.exchange(0), decl.empty() ? " none" : decl.c_str(), m0, m1, m2, m3, s.vertices.exchange(0),
-			tri[1], tri[2], tri[3], kr[1], kr[2], kr[3], kp[1], kp[2], kp[3], kr_all ? 100. * (kr_all - kp_all) / kr_all : 0.,
+			tri[1], tri[2], tri[3], kp[1], kp[2], kp[3], kn[1], kn[2], kn[3], kn_all ? 100. * (kn_all - kp_all) / kn_all : 0.,
 			host_ns / 1e6, host_n ? host_ns / 1e3 / host_n : 0., stock_ns / 1e6, stock_n ? stock_ns / 1e3 / stock_n : 0., (now - last) / 1e6);
 	}
 
@@ -9174,7 +9174,7 @@ bool vd1_ec_hook(spu_thread& spu, u32 pc)
 	const bool use_fma = s_vd1_ec_jit_fma != 0;
 	vd1_ec::result res{};
 
-	// the counts of a call the host computed: kept under RPCS3's rule and under the PS3's, by cull mode
+	// the counts of a call the host computed: kept, and kept without the backface term, by cull mode
 	const auto count = [&]()
 	{
 		s.vertices += res.vertices;
@@ -9182,12 +9182,13 @@ bool vd1_ec_hook(spu_thread& spu, u32 pc)
 		if (res.mode >= 1 && res.mode <= 3)
 		{
 			s.triangles[res.mode] += res.triangles;
-			s.kept_rpcs3[res.mode] += res.kept_rpcs3;
-			s.kept_ps3[res.mode] += res.kept_ps3;
+			s.kept[res.mode] += res.kept;
+			s.kept_nobf[res.mode] += res.kept_nobf;
 		}
 	};
 
-	if (sw == 2)
+	// 2 and 4: check; any other non-zero value: replace (3 = 1, 4 = 2: one rule since build 83e2d805's reading)
+	if (sw == 2 || sw == 4)
 	{
 		p.ls.resize(SPU_LS_SIZE);
 		std::memcpy(p.ls.data(), spu._ptr<u8>(0), SPU_LS_SIZE);
@@ -9213,9 +9214,8 @@ bool vd1_ec_hook(spu_thread& spu, u32 pc)
 		return false;
 	}
 
-	// SP37=3: the PS3's list (backfaces culled in cull modes 2 / 3); any other non-zero value but 2: RPCS3's, bit-exact
 	const auto t0 = std::chrono::steady_clock::now();
-	const u32 r = vd1_ec::run(spu._ptr<u8>(0), in, res, use_fma, s_cpu_ok, sw == 3);
+	const u32 r = vd1_ec::run(spu._ptr<u8>(0), in, res, use_fma, s_cpu_ok);
 	s.host_ns += vd1_ec_ns(std::chrono::steady_clock::now() - t0);
 	s.host_n++;
 
