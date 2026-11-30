@@ -5,7 +5,8 @@
 // Exact or refused: a draw is skipped only when no vertex it can reach produces a fragment on the host.
 //   SP48=0  stock (one flag load in VKGSRender::end).
 //   SP48=2  counts only: the prover's verdicts, the draws tested and the ones that would be skipped. Nothing is skipped.
-//   SP48=1  the skip, at the start of VKGSRender::end (before textures, program, environment).
+//   SP48=1  the skip, at the start of VKGSRender::end (before textures, program, environment): the surfaces' write barriers
+//           and write marking still run, every dirty bit stays set for the next draw.
 // This file: the vertex-program prover and its cache, and the draw's evaluation. RSX thread only. The boxes, the index
 // ranges and the counters: VK/VKVertexBuffers.cpp (vd1_off_draw).
 //

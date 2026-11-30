@@ -2185,9 +2185,9 @@ void VKGSRender::end()
 	}
 
 	// vanillad1: X527.21 OFFSCREEN (live SP48; ../vd1_offscreen.h, VKVertexBuffers.cpp vd1_off_draw): is this draw provably
-	// wholly outside its view? Stages A and B, counts only: the prover's verdict for the draw's vertex program, then its
-	// position box through that program with the draw's constants (two lines every 10 s). The renderer's own reasons not
-	// to skip a draw are found here and counted there. 0 = stock: this one flag load.
+	// wholly outside its view? The prover's verdict for the draw's vertex program, then its position box through that
+	// program with the draw's constants (two lines every 10 s). The renderer's own reasons not to skip a draw are found
+	// here and counted there. 1 = such a draw is not drawn (below); 2 = counted only; 0 = stock: this one flag load.
 	if (const u32 vd1_off = vd1::live(vd1::lf::SP48)) [[unlikely]]
 	{
 		const auto vd1_ds = std::get<1>(m_rtts.m_bound_depth_stencil);
@@ -2235,7 +2235,39 @@ void VKGSRender::end()
 			vd1_gate = rsx::vd1_off::g_polygon;
 		}
 
-		vd1_off_draw(vd1_off, vd1_gate, vd1_depth_only, m_texture_cache, *m_device, m_texbuffer_view_size);
+		if (vd1_off_draw(vd1_off, vd1_gate, vd1_depth_only, m_texture_cache, *m_device, m_texbuffer_view_size) && vd1_off == 1)
+		{
+			// The skip. No fragment of this draw exists on the host, so nothing it would record is recorded: no texture or
+			// program work, no environment, no bind, no geometry. Every dirty bit stays set: the next draw that is drawn loads
+			// what this one would have, from the same registers. What a drawn draw leaves behind besides pixels is kept:
+			//   - begin() dropped m_program when a pipeline bit was dirty; nothing reloads it here, so it is put back (the bits
+			//     are still set: the next begin() drops it again, with m_prev_program as stock would have it);
+			//   - the bound surfaces' write barriers (nothing to inherit and no cyclic barrier: the gates above) and their
+			//     write marking, in stock's order around the subdraw bookkeeping of a draw that draws nothing
+			//     (execute_nop_draw, as stock's own "program not ready" path).
+			if (!m_program && (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits))
+			{
+				m_program = m_prev_program;
+			}
+
+			if (vd1_ds)
+			{
+				vd1_ds->write_barrier(*m_current_command_buffer);
+			}
+
+			for (auto& rtt : m_rtts.m_bound_render_targets)
+			{
+				if (auto surface = std::get<1>(rtt))
+				{
+					surface->write_barrier(*m_current_command_buffer);
+				}
+			}
+
+			execute_nop_draw();
+			m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
+			rsx::thread::end();
+			return;
+		}
 	}
 
 	// vanillad1: X527.17f PSTAGE (live SP20=1): the per-draw program stage's ceiling for a memo. Counted per draw: which
