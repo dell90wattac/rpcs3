@@ -8901,3 +8901,314 @@ DECLARE(spu_thread::g_raw_spu_ctr){};
 DECLARE(spu_thread::g_raw_spu_id){};
 DECLARE(spu_thread::g_spu_work_count){};
 DECLARE(spu_thread::g_spu_waiters_by_value){};
+
+// vanillad1 (X527.20) ------------------------------------------------------------------------------------------------
+// SP37 (vd1_live.h): Destiny's edge_culling job, its transform + cull function (LS 0x72d8 -> 0x72e8 -> 0x6f20, ~52 % of
+// the job's SPU time: re/notes/X527.20/edge_culling.md) run natively (vd1_edge_cull.h). The JIT calls vd1_ec_hook at the
+// function's entry and at its one return site, only in a program whose words there are the job's (SPULLVMRecompiler.cpp);
+// the host also checks a hash of the code and constants it stands for on every call.
+//   SP37=1: the host writes every byte the function would (or declines: then the SPU runs it), sets r3 and resumes the
+//           SPU at the return address.
+//   SP37=2: check: the host computes into a copy of the LS, the SPU runs the function as stock, and at the return site
+//           the whole LS (every byte) and r3 are compared with the copy; the first differences are logged.
+//   0: stock (the hook returns at once).
+// Every 10 s while SP37 is on: "vanillad1: ec 10s: SP37=<n>: calls <n>, replaced <n>, checked <n>: equal <n>, different
+// <n> (r3 <n>, LS bytes <n>), missed <n>; declined: <reason> <n> ...; modes 0/1/2/3 <n>/<n>/<n>/<n>; vertices <n>,
+// triangles <n>, kept <n>; host <ms> (<us> a call), stock <ms> (<us> a call, check mode) (<s>)".
+// "stock" is the SPU's own time for the function (entry to return, check mode): host / stock is the speed-up.
+#include "vd1_edge_cull.h"
+#include <chrono>
+#include <string>
+#include <vector>
+
+namespace
+{
+	struct vd1_ec_stats_t
+	{
+		atomic_t<u64> calls{0}, replaced{0}, checked{0}, equal{0}, diff{0}, diff_r3{0}, diff_bytes{0}, missed{0};
+		atomic_t<u64> declined[vd1_ec::r_count]{};
+		atomic_t<u64> modes[4]{};
+		atomic_t<u64> vertices{0}, triangles{0}, kept{0};
+		atomic_t<u64> host_ns{0}, host_n{0}, stock_ns{0}, stock_n{0};
+		atomic_t<u64> last_us{0};
+		atomic_t<u32> diff_logged{0};
+	};
+
+	vd1_ec_stats_t s_vd1_ec;
+	atomic_t<u32> s_vd1_ec_jit_fma{1};
+
+	struct vd1_ec_pending_t
+	{
+		bool active = false;
+		u32 reason = 0;
+		u32 sp = 0;
+		u32 r3 = 0;
+		std::chrono::steady_clock::time_point t0{};
+		std::vector<u8> ls;
+	};
+
+	thread_local vd1_ec_pending_t t_vd1_ec;
+
+	u64 vd1_ec_ns(std::chrono::steady_clock::duration d)
+	{
+		return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+	}
+
+	void vd1_ec_log()
+	{
+		auto& s = s_vd1_ec;
+		const u64 now = get_system_time();
+		const u64 last = s.last_us.load();
+
+		if (!last)
+		{
+			s.last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s.last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		std::string decl;
+
+		for (u32 i = 1; i < vd1_ec::r_count; i++)
+		{
+			if (const u64 v = s.declined[i].exchange(0))
+			{
+				fmt::append(decl, " %s %llu", vd1_ec::reason_name(i), v);
+			}
+		}
+
+		const u64 calls = s.calls.exchange(0), host_ns = s.host_ns.exchange(0), host_n = s.host_n.exchange(0);
+		const u64 stock_ns = s.stock_ns.exchange(0), stock_n = s.stock_n.exchange(0);
+		const u64 m0 = s.modes[0].exchange(0), m1 = s.modes[1].exchange(0), m2 = s.modes[2].exchange(0), m3 = s.modes[3].exchange(0);
+
+		spu_log.warning("vanillad1: ec 10s: SP37=%u: calls %llu, replaced %llu, checked %llu: equal %llu, different %llu (r3 %llu, LS bytes %llu), missed %llu; declined:%s; modes 0/1/2/3 %llu/%llu/%llu/%llu; vertices %llu, triangles %llu, kept %llu; host %.2f ms (%.1f us a call), stock %.2f ms (%.1f us a call, check mode) (%.1f s)",
+			vd1::live(vd1::lf::SP37), calls, s.replaced.exchange(0), s.checked.exchange(0), s.equal.exchange(0), s.diff.exchange(0), s.diff_r3.exchange(0),
+			s.diff_bytes.exchange(0), s.missed.exchange(0), decl.empty() ? " none" : decl.c_str(), m0, m1, m2, m3, s.vertices.exchange(0), s.triangles.exchange(0),
+			s.kept.exchange(0), host_ns / 1e6, host_n ? host_ns / 1e3 / host_n : 0., stock_ns / 1e6, stock_n ? stock_ns / 1e3 / stock_n : 0., (now - last) / 1e6);
+	}
+
+	// At the return site in check mode: the SPU's LS and r3 against the host's copy
+	void vd1_ec_compare(spu_thread& spu)
+	{
+		auto& p = t_vd1_ec;
+		auto& s = s_vd1_ec;
+		const u8* ls = spu._ptr<u8>(0);
+		s.checked++;
+
+		const bool r3_ok = spu.gpr[3]._u32[3] == p.r3;
+		const bool ls_ok = std::memcmp(ls, p.ls.data(), SPU_LS_SIZE) == 0;
+
+		if (r3_ok && ls_ok)
+		{
+			s.equal++;
+			return;
+		}
+
+		s.diff++;
+
+		if (!r3_ok)
+		{
+			s.diff_r3++;
+		}
+
+		u64 bytes = 0;
+		u32 quads[4]{};
+		u32 nq = 0;
+
+		for (u32 a = 0; a < SPU_LS_SIZE; a += 16)
+		{
+			if (std::memcmp(ls + a, p.ls.data() + a, 16) == 0)
+			{
+				continue;
+			}
+
+			for (u32 i = 0; i < 16; i++)
+			{
+				bytes += ls[a + i] != p.ls[a + i];
+			}
+
+			if (nq < 4)
+			{
+				quads[nq++] = a;
+			}
+		}
+
+		s.diff_bytes += bytes;
+
+		if (s.diff_logged++ < 16)
+		{
+			std::string text;
+
+			for (u32 i = 0; i < nq; i++)
+			{
+				fmt::append(text, " [0x%05x spu ", quads[i]);
+
+				for (u32 j = 0; j < 16; j++)
+				{
+					fmt::append(text, "%02x", static_cast<u32>(ls[quads[i] + j]));
+				}
+
+				text += " host ";
+
+				for (u32 j = 0; j < 16; j++)
+				{
+					fmt::append(text, "%02x", static_cast<u32>(p.ls[quads[i] + j]));
+				}
+
+				text += ']';
+			}
+
+			spu_log.error("vanillad1: ec check: r3 spu %u host %u, %llu LS bytes differ (sp 0x%05x):%s", spu.gpr[3]._u32[3], p.r3, bytes, p.sp, text);
+		}
+	}
+}
+
+void vd1_ec_set_jit_fma(bool on)
+{
+	s_vd1_ec_jit_fma = on ? 1 : 0;
+}
+
+bool vd1_ec_hook(spu_thread& spu, u32 pc)
+{
+	auto& p = t_vd1_ec;
+	auto& s = s_vd1_ec;
+
+	if (pc == vd1_ec::return_pc)
+	{
+		if (!p.active)
+		{
+			return false;
+		}
+
+		p.active = false;
+
+		if (spu.gpr[1]._u32[3] != p.sp)
+		{
+			s.missed++;
+			return false;
+		}
+
+		s.stock_ns += vd1_ec_ns(std::chrono::steady_clock::now() - p.t0);
+		s.stock_n++;
+
+		if (p.reason == vd1_ec::done)
+		{
+			vd1_ec_compare(spu);
+		}
+
+		return false;
+	}
+
+	if (pc != vd1_ec::entry_pc)
+	{
+		return false;
+	}
+
+	if (p.active)
+	{
+		p.active = false;
+		s.missed++;
+	}
+
+	const u32 sw = vd1::live(vd1::lf::SP37);
+
+	if (!sw)
+	{
+		return false;
+	}
+
+	vd1_ec_log();
+	s.calls++;
+
+	vd1_ec::input in{};
+	in.ctx = spu.gpr[3]._u32[3];
+	in.mode = spu.gpr[4]._u32[3];
+	in.base = spu.gpr[5]._u32[3];
+	in.sp = spu.gpr[1]._u32[3];
+
+	// a register quad as stqd stores it (the preferred word first, big-endian)
+	const auto quad = [&](u32 r, u8* dst)
+	{
+		for (u32 i = 0; i < 16; i++)
+		{
+			dst[i] = spu.gpr[r]._u8[15 - i];
+		}
+	};
+
+	quad(0, in.r0);
+	quad(1, in.r1);
+	quad(4, in.r4);
+	quad(126, in.r126);
+
+	for (u32 i = 0; i < 14; i++)
+	{
+		quad(80 + i, in.r80[i]);
+	}
+
+	if (in.mode < 4)
+	{
+		s.modes[in.mode]++;
+	}
+
+	static const bool s_cpu_ok = utils::has_sse41();
+	const bool use_fma = s_vd1_ec_jit_fma != 0;
+	vd1_ec::result res{};
+
+	if (sw == 2)
+	{
+		p.ls.resize(SPU_LS_SIZE);
+		std::memcpy(p.ls.data(), spu._ptr<u8>(0), SPU_LS_SIZE);
+		const auto t0 = std::chrono::steady_clock::now();
+		const u32 r = vd1_ec::run(p.ls.data(), in, res, use_fma, s_cpu_ok);
+		s.host_ns += vd1_ec_ns(std::chrono::steady_clock::now() - t0);
+		s.host_n++;
+
+		if (r != vd1_ec::done)
+		{
+			s.declined[r]++;
+		}
+		else
+		{
+			s.vertices += res.vertices;
+			s.triangles += res.triangles;
+			s.kept += res.kept;
+		}
+
+		p.active = true;
+		p.reason = r;
+		p.sp = in.sp;
+		p.r3 = res.r3;
+		p.t0 = std::chrono::steady_clock::now();
+		return false;
+	}
+
+	const auto t0 = std::chrono::steady_clock::now();
+	const u32 r = vd1_ec::run(spu._ptr<u8>(0), in, res, use_fma, s_cpu_ok);
+	s.host_ns += vd1_ec_ns(std::chrono::steady_clock::now() - t0);
+	s.host_n++;
+
+	if (r != vd1_ec::done)
+	{
+		s.declined[r]++;
+		return false;
+	}
+
+	s.replaced++;
+	s.vertices += res.vertices;
+	s.triangles += res.triangles;
+	s.kept += res.kept;
+
+	// r3 = 3 x kept in all four words (the SPU's `ori r3, r80, 0` of a splat); the volatile registers it leaves
+	// otherwise are dead at the return (the SPU ABI)
+	for (u32 i = 0; i < 4; i++)
+	{
+		spu.gpr[3]._u32[i] = res.r3;
+	}
+
+	spu.pc = spu.gpr[0]._u32[3] & 0x3fffc;
+	return true;
+}
