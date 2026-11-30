@@ -4,6 +4,7 @@
 #include "VKGSRender.h"
 #include "../Common/BufferUtils.h"
 #include "../rsx_methods.h"
+#include "../vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 #include "vkutils/buffer_object.h"
 #include "util/asm.hpp" // vanillad1: X527.15 SP22: utils::get_tsc, get_tsc_freq
 #include "Emu/system_config.h" // vanillad1: X527.15 SP23: g_cfg.video.multithreaded_rsx (the check mode)
@@ -443,9 +444,12 @@ namespace
 						}
 
 						u32 mn, mx, cnt;
-						std::tie(mn, mx, cnt) = write_index_array_data_to_buffer(vd1_dst, command.raw_index_buffer, index_type, primitive,
-							rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index(),
-							[](auto prim) { return !vk::is_primitive_native(prim); });
+						{
+							const rsx::vd1_split::scoped_tsc vd1_split_t(rsx::vd1_split::field_if_on(rsx::vd1_split::ctr().index_tsc)); // vanillad1: X527.18 SPLIT
+							std::tie(mn, mx, cnt) = write_index_array_data_to_buffer(vd1_dst, command.raw_index_buffer, index_type, primitive,
+								rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index(),
+								[](auto prim) { return !vk::is_primitive_native(prim); });
+						}
 
 						if (mn >= mx)
 						{
@@ -529,6 +533,8 @@ namespace
 			u32 min_index, max_index;
 			const u32 vd1_cnt = vd1::live(vd1::lf::SP22); // vanillad1: X527.15 SP22
 			const u64 vd1_t0 = vd1_vx_tsc(vd1_cnt);
+			{
+			const rsx::vd1_split::scoped_tsc vd1_split_t(rsx::vd1_split::field_if_on(rsx::vd1_split::ctr().index_tsc)); // vanillad1: X527.18 SPLIT
 			std::tie(min_index, max_index, index_count) = write_index_array_data_to_buffer(
 				dst,
 				command.raw_index_buffer, index_type,
@@ -536,6 +542,7 @@ namespace
 				rsx::method_registers.restart_index_enabled(),
 				rsx::method_registers.restart_index(),
 				[](auto prim) { return !vk::is_primitive_native(prim); });
+			}
 			if (vd1_cnt)
 			{
 				g_vd1_vx.idx_ticks += vd1_vx_tsc(vd1_cnt) - vd1_t0;
@@ -1157,7 +1164,10 @@ namespace
 		if (!e) return umax;
 		g_vd1_vxr.misses_new++;
 
-		dp.write_vertex_data_to_memory(layout, vertex_base, vertex_count, g_vd1_vx_map + e->slot, nullptr);
+		{
+			const rsx::vd1_split::scoped_tsc vd1_split_t(rsx::vd1_split::field_if_on(rsx::vd1_split::ctr().vertex_tsc)); // vanillad1: X527.18 SPLIT
+			dp.write_vertex_data_to_memory(layout, vertex_base, vertex_count, g_vd1_vx_map + e->slot, nullptr);
+		}
 		if (front_mode) vd1_vx_front_note(*e, any_now, frame); // its chunks were armed after any_now was read: a later dirty moves it
 		return mode == 1 ? e->slot : umax;
 	}
@@ -1713,7 +1723,10 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		const usz volatile_offset_in_block = volatile_offset - persistent_offset;
 
 		void *block_mapping = m_attrib_ring_info.map(persistent_offset, block_size);
-		m_draw_processor.write_vertex_data_to_memory(m_vertex_layout, vertex_base, vertex_count, block_mapping, static_cast<char*>(block_mapping) + volatile_offset_in_block);
+		{
+			const rsx::vd1_split::scoped_tsc vd1_split_t(rsx::vd1_split::field_if_on(rsx::vd1_split::ctr().vertex_tsc)); // vanillad1: X527.18 SPLIT
+			m_draw_processor.write_vertex_data_to_memory(m_vertex_layout, vertex_base, vertex_count, block_mapping, static_cast<char*>(block_mapping) + volatile_offset_in_block);
+		}
 		m_attrib_ring_info.unmap();
 	}
 	else

@@ -11,6 +11,7 @@
 #include "NV47/HW/context.h"
 #include "NV47/HW/nv4097.h" // vanillad1: X527.16g SP42 (the pure setters' addresses)
 #include "gcm_printing.h" // vanillad1: X527.17d MCOUNT (method names)
+#include "vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 
 #include "util/asm.hpp"
 
@@ -1168,8 +1169,80 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X527.18 SPLIT (live SP41, vd1_rsx_split.h): one method word before its dispatch: what kind of stop it would be for a
+	// decode thread, and (SP41=2) its trip through the queue
+	static void vd1_split_word(u32 reg, u32 value, u32 mode)
+	{
+		auto& c = vd1_split::ctr();
+		c.words++;
+		switch (reg)
+		{
+		case NV406E_SEMAPHORE_ACQUIRE: c.acquires++; break;
+		case NV406E_SEMAPHORE_RELEASE:
+		case NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE:
+		case NV4097_TEXTURE_READ_SEMAPHORE_RELEASE: c.releases++; break;
+		case NV406E_SET_REFERENCE: c.references++; break;
+		case NV4097_GET_REPORT: c.reports++; break;
+		case NV0039_BUFFER_NOTIFY:
+		case NV3089_IMAGE_IN: c.transfers++; break;
+		case GCM_FLIP_COMMAND: c.flips++; break;
+		default: break;
+		}
+
+		if (mode == 2)
+		{
+			auto& q = vd1_split::word_queue();
+			vd1_split::method_word w{};
+			if (q.push({ reg, value }) && q.pop(w))
+			{
+				c.queue_words++;
+				c.queue_differ += (w.reg != reg || w.value != value) ? 1u : 0u;
+			}
+		}
+	}
+
+	// vanillad1: X527.18 SPLIT: a run_FIFO call that dispatched methods ends; the line every 10 s
+	static void vd1_split_run_done(u64 t0)
+	{
+		auto& c = vd1_split::ctr();
+		c.fifo_tsc += utils::get_tsc() - t0;
+
+		const u64 now = get_system_time();
+		if (!c.last_log_us)
+		{
+			c.last_log_us = now;
+			return;
+		}
+		if (now - c.last_log_us < 10'000'000)
+		{
+			return;
+		}
+
+		const f64 secs = static_cast<f64>(now - c.last_log_us) / 1e6;
+		const f64 ms_per_tick = 1000. / static_cast<f64>(utils::get_tsc_freq());
+		const auto ms = [&](u64 t) { return static_cast<f64>(t) * ms_per_tick / secs; }; // ms of the thread a second
+		const u64 flush_tsc = c.flush_tsc_rsx.exchange(0);
+		const u64 flush_calls = c.flush_calls_rsx.exchange(0);
+		const f64 others = ms(c.other_tsc_sampled) * 8.; // the tick steps once per other handled word: one in 8 timed
+		rsx_log.notice("vanillad1: SPLIT 10s: SP41=%u, ms a second on the RSX thread: run_FIFO busy %.1f = draw begin/end %.1f + other handlers ~%.1f + "
+			"fetch and parse ~%.1f; index scans %.1f, vertex copies %.1f, descriptor flush %.1f (%.0f submits/s); per second: words %.0f, "
+			"acquires %.0f, releases %.0f, references %.0f, reports %.0f, transfers %.0f, flips %.0f; queue words %llu, differ %llu",
+			vd1::live(vd1::lf::SP41), ms(c.fifo_tsc), ms(c.end_tsc), others, ms(c.fifo_tsc) - ms(c.end_tsc) - others,
+			ms(c.index_tsc), ms(c.vertex_tsc), ms(flush_tsc), static_cast<f64>(flush_calls) / secs, static_cast<f64>(c.words) / secs,
+			static_cast<f64>(c.acquires) / secs, static_cast<f64>(c.releases) / secs, static_cast<f64>(c.references) / secs,
+			static_cast<f64>(c.reports) / secs, static_cast<f64>(c.transfers) / secs, static_cast<f64>(c.flips) / secs, c.queue_words, c.queue_differ);
+
+		c.fifo_tsc = c.end_tsc = c.other_tsc_sampled = c.words = c.sampled_words = c.index_tsc = c.vertex_tsc = 0;
+		c.acquires = c.releases = c.references = c.reports = c.transfers = c.flips = c.queue_words = c.queue_differ = 0;
+		c.last_log_us = now;
+	}
+
 	void thread::run_FIFO()
 	{
+		// vanillad1: X527.18 SPLIT (live SP41): this call's start; recorded only when it reaches the end of a dispatch (idle returns are not)
+		const u32 vd1_split = vd1::live(vd1::lf::SP41);
+		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
+
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
 		static u32 s_vd1_fifo_live = 0;
@@ -1752,6 +1825,11 @@ namespace rsx
 				}
 			}
 
+			if (vd1_split) [[unlikely]]
+			{
+				vd1_split_word(reg, value, vd1_split); // vanillad1: X527.18 SPLIT (SP41)
+			}
+
 			// vanillad1 (X527.16g): SP42: an already held value to a pure setter or a register without a handler
 			if (vd1_held) [[unlikely]]
 			{
@@ -1783,6 +1861,21 @@ namespace rsx
 					method(m_ctx, reg, value);
 					m_frame_stats.vd1_methods += static_cast<s64>(get_system_time() - vd1_t0);
 				}
+				else if (vd1_split) [[unlikely]]
+				{
+					// vanillad1: X527.18 SPLIT (SP41): the draw's begin / end always timed, every other handler one word in 8
+					auto& c = vd1_split::ctr();
+					const bool draw = reg == NV4097_SET_BEGIN_END;
+					const bool timed = draw || (++c.sample_tick & 7u) == 0;
+					const u64 t0 = timed ? utils::get_tsc() : 0;
+					method(m_ctx, reg, value);
+					if (timed)
+					{
+						const u64 d = utils::get_tsc() - t0;
+						if (draw) c.end_tsc += d;
+						else { c.other_tsc_sampled += d; c.sampled_words++; }
+					}
+				}
 				else
 				{
 					method(m_ctx, reg, value);
@@ -1803,5 +1896,10 @@ namespace rsx
 		while (fifo_ctrl->read_unsafe(command) || vd1_fchain_next(command)); // vanillad1: X527.17 FCHAIN (SP18)
 
 		fifo_ctrl->sync_get();
+
+		if (vd1_split) [[unlikely]]
+		{
+			vd1_split_run_done(vd1_split_t0); // vanillad1: X527.18 SPLIT (SP41)
+		}
 	}
 }
