@@ -4,6 +4,7 @@
 #include "Emu/RSX/gcm_enums.h"
 
 #include <span>
+#include <utility>
 
 struct RsxDmaControl;
 
@@ -69,6 +70,14 @@ namespace rsx
 		// d = dropping unchanged registers, c = chaining of repeat blocks
 		bool vd1_flatten_off(char what);
 
+		// vanillad1: X527.17h DMERGE (live SP40): 0 = stock; 1 = runs of draws that differ only in transform constants, a
+		// changed constant load, vertex data offsets / bases chained into one clause (each draw its own subdraw, the changes
+		// as barriers between them); 3 = constants only (a changed load or vertex offset ends the run); 2 = count only
+		// (vd1m_observe: what 1 would chain, nothing changed). RSXFIFO.cpp has the rules and the 10-s line.
+		u32 vd1m_mode();
+		void vd1m_observe(u32 reg, u32 value, const u32* regs, u32 pos);
+		void vd1m_log();
+
 		class flattening_helper
 		{
 			enum register_props : u8
@@ -126,6 +135,12 @@ namespace rsx
 			u32  num_collapsed = 0;
 			optimization_hint fifo_hint = unknown;
 
+			// vanillad1: X527.17h DMERGE (live SP40, RSXFIFO.cpp vd1m_*): the run of draws the flattener holds open under SP40
+			bool vd1m_barrier = false;     // an execution barrier (constants, a changed constant load or vertex offset) since the END
+			u32 vd1m_run = 0;              // draws in the open run
+			u32 vd1m_run_pos = 0;          // FIFO position of the run's first BEGIN
+			bool vd1m_touched = false;     // SP40 deferred an END or chained a BEGIN: run_FIFO marks the open clause
+
 			void reset(bool _enabled);
 
 		public:
@@ -140,6 +155,9 @@ namespace rsx
 			void evaluate_performance(u32 total_draw_count);
 			void vd1_peek_fail(u32 why, u32 a, u32 b, u32 c);
 			inline flatten_op test(register_pair& command, const u32* regs = nullptr, u64 vd1_range = 0);
+
+			u32 vd1m_pos = 0;              // vanillad1: X527.17h DMERGE: the FIFO position of the command test() looks at (run_FIFO sets it)
+			bool vd1m_take_touched() { return std::exchange(vd1m_touched, false); }
 		};
 
 		class FIFO_control
