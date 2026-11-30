@@ -9,6 +9,7 @@
 #include "Emu/Memory/vm_reservation.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "NV47/HW/context.h"
+#include "NV47/HW/nv4097.h" // vanillad1: X527.16g SP42 (the pure setters' addresses)
 #include "gcm_printing.h" // vanillad1: X527.17d MCOUNT (method names)
 
 #include "util/asm.hpp"
@@ -951,6 +952,90 @@ namespace rsx
 	// plain packet, declined for anything else); the same loop body then runs the same handlers in the same order with the
 	// same arguments. SP18=2 = check: stock runs, and at each packet end the shadow decode's prediction is compared with what
 	// read() reads next. 0 = stock (one live-flag load a packet end).
+	// vanillad1 (X527.16g): SP42 (live, read once a run_FIFO call): a register write whose value the register already holds
+	// skips the decode and the handler when the handler is a pure state setter or there is none. MCOUNT (SP20) at the
+	// Cosmodrome's slow heading: 14.8 M of 33.9 M words per 10 s already held (7.8 M of them with a handler). Pure = the
+	// handler returns at once when the value equals the latch and does nothing else: set_surface_dirty_bit,
+	// set_surface_format (it compares the low 16 bits: equal when all 32 are), set_surface_options_dirty_bit,
+	// set_color_mask, set_stencil_op, set_aa_control, set_face_property, set_blend_equation, set_blend_factor,
+	// set_shading_mode. No handler: decode stores the same value (the latch is read only by the same word's handler, and
+	// the no-handler path raises state signals only when the latch differs). Not pure, never skipped: set_begin_end, the
+	// draws, the transform constants / program / constant load, the vertex data, set_vertex_array_offset and the base
+	// offsets (push_draw_parameter_change: a change may sit in a pending barrier, so it cannot test the latch),
+	// check_index_array_dma, the texture dirty bits (a volatile texture unit is dirtied even when equal), the shader
+	// program, labels, semaphores, notify, reports, clears, zcull, NV308A / NV3089 / NV0039, flips, user commands.
+	// The capture, the flattener, the label batching and MCOUNT run before the skip as before.
+	// 1 = skip; 2 = count only (what 1 would skip); 0 = stock. Line every 10 s: "vanillad1: HELD 10s".
+	namespace
+	{
+		struct vd1_held_stats
+		{
+			u64 words = 0, pure = 0, none = 0, last_us = 0;
+		};
+
+		vd1_held_stats s_vd1_held; // the RSX thread only
+
+		// 1 = a pure state setter, 2 = no handler, 0 = anything else
+		const std::array<u8, 0x10000 / 4>& vd1_held_table()
+		{
+			static const std::array<u8, 0x10000 / 4> table = []()
+			{
+				std::array<u8, 0x10000 / 4> t{};
+				const rsx_method_t pure[] =
+				{
+					&nv4097::set_surface_dirty_bit, &nv4097::set_surface_format, &nv4097::set_surface_options_dirty_bit,
+					&nv4097::set_color_mask, &nv4097::set_stencil_op, &nv4097::set_aa_control, &nv4097::set_face_property,
+					&nv4097::set_blend_equation, &nv4097::set_blend_factor, &nv4097::set_shading_mode,
+				};
+
+				for (usz i = 0; i < t.size(); i++)
+				{
+					if (!methods[i])
+					{
+						t[i] = 2;
+						continue;
+					}
+
+					for (const rsx_method_t p : pure)
+					{
+						if (methods[i] == p)
+						{
+							t[i] = 1;
+							break;
+						}
+					}
+				}
+
+				return t;
+			}();
+
+			return table;
+		}
+
+		void vd1_held_log(u32 mode)
+		{
+			auto& h = s_vd1_held;
+			const u64 now = get_system_time();
+
+			if (!h.last_us)
+			{
+				h.last_us = now;
+				return;
+			}
+
+			if (now - h.last_us < 10'000'000)
+			{
+				return;
+			}
+
+			const double secs = (now - h.last_us) / 1e6;
+			rsx_log.warning("vanillad1: HELD 10s: SP42=%u: words %llu, held and %s %llu (%.1f %%: pure setters %llu, no handler %llu) (%.1f s)",
+				mode, h.words, mode == 1 ? "skipped" : "skippable", h.pure + h.none, h.words ? 100. * (h.pure + h.none) / h.words : 0., h.pure, h.none, secs);
+			h = {};
+			h.last_us = now;
+		}
+	}
+
 	namespace
 	{
 		struct vd1_fchain_stats
@@ -1404,6 +1489,9 @@ namespace rsx
 		// debugger; a run is at most 63 packets (the 64th cycle ends it), so get trails by at most that, a few us. 3 = check:
 		// stock runs, the tight decode's prediction compared at the next read() (the FCHAIN check's counters).
 		const u32 vd1_tight = vd1::live(vd1::lf::SP30);
+		// vanillad1 (X527.16g): SP42, read once a run (see vd1_held_table)
+		const u32 vd1_held_mode = vd1::live(vd1::lf::SP42);
+		const std::array<u8, 0x10000 / 4>* vd1_held = vd1_held_mode ? &vd1_held_table() : nullptr;
 		const bool vd1_tight_run_ok = vd1_tight && !m_profiler.enabled && !g_cfg.core.rsx_fifo_accuracy && vd1::live(vd1::lf::B7) == s_vd1_fifo_live;
 		u32 vd1_put = fifo_ctrl->get_pos();     // forces the first read of put
 		auto vd1_tight_next = [&](FIFO::register_pair& next) -> bool
@@ -1661,6 +1749,27 @@ namespace rsx
 				if ((m.words & 0xffff) == 0)
 				{
 					vd1_mc_log();
+				}
+			}
+
+			// vanillad1 (X527.16g): SP42: an already held value to a pure setter or a register without a handler
+			if (vd1_held) [[unlikely]]
+			{
+				auto& h = s_vd1_held;
+
+				if ((++h.words & 0xffff) == 0)
+				{
+					vd1_held_log(vd1_held_mode);
+				}
+
+				if (const u8 kind = (*vd1_held)[reg]; kind && m_ctx->register_state->registers[reg] == value)
+				{
+					(kind == 1 ? h.pure : h.none)++;
+
+					if (vd1_held_mode == 1)
+					{
+						continue;
+					}
 				}
 			}
 
