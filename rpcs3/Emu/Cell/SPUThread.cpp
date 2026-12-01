@@ -4456,6 +4456,7 @@ namespace vd1_jq
 		u32 n, used;
 		u32 after;     // bytes it PUT after its push started (the push itself: the 0x80-byte entry and an 8-byte link)
 		u32 rotate;    // SP50=4: no-op runs this SPU still goes through without a park (it looks for an entry whose input changed)
+		bool count_push; // SP50=4 (build 5): this run's push is a no-op re-queue: count its entry when it is written to the queue
 		u32 ea[rq_max_reads];
 		u16 size[rq_max_reads];
 		u16 at[rq_max_reads];
@@ -4482,6 +4483,7 @@ namespace vd1_jq
 		t_r.n = 0;
 		t_r.used = 0;
 		t_r.after = 0;
+		t_r.count_push = false;
 	}
 
 	static void census_flush(bool force = false)
@@ -4640,6 +4642,7 @@ namespace vd1_jq
 		t_c.t_idle = 0;
 		t_c.zero_reads = 0;
 		t_r.c[19] += t_r.pushed && t_r.after > 0x88;
+		t_r.c[23] += t_r.count_push; // build 5: its entry's PUT was never seen: the push stays uncounted
 		rq_reset();
 		census_flush();
 	}
@@ -4712,6 +4715,89 @@ namespace vd1_jq
 
 	static rq_watch_slot s_rq_watch[rq_watch_slots];
 	static atomic_t<u32> s_rq_est{0};
+
+	// X529 build 5: the estimate per entry. Build 4's counters: the estimate sat at 1-2 while 16,000 no-op pushes a second
+	// were counted, because it was lowered at EVERY run of a re-queuing kind, also for an entry that had never been
+	// counted (a fresh one from the PPU, one whose push followed a run that worked). So only 9 % of the no-op runs parked
+	// and 70 % of the parks ended "by a count". Now an entry is known by its bytes: the module descriptor's EA (entry + 0)
+	// and its 16 parameter bytes (entry + 0x10), hashed. The count rises when a counted run writes its entry to the queue
+	// (the 0x80-byte PUT of the push: the bytes that really go in) and falls when a run starts on an entry with that key
+	// whose count is above 0. The estimate is the sum. Copies of one entry (several SPUs on one work list) share a key.
+	constexpr u32 rq_key_slots = 64;
+	static atomic_t<u64> s_rq_key[rq_key_slots]{};
+	static atomic_t<u32> s_rq_key_n[rq_key_slots]{};
+
+	static u64 rq_key_of(const u8* entry)
+	{
+		u64 h = 0xcbf29ce484222325ull;
+
+		for (u32 i = 0; i < 4; i++)
+		{
+			h = (h ^ entry[i]) * 0x100000001b3ull;
+		}
+
+		for (u32 i = 0x10; i < 0x20; i++)
+		{
+			h = (h ^ entry[i]) * 0x100000001b3ull;
+		}
+
+		return h | 1;
+	}
+
+	// One more counted entry with this key in the queues (false: the table is full, the push stays uncounted)
+	static bool rq_key_add(u64 key)
+	{
+		u32 spare = rq_key_slots;
+
+		for (u32 k = 0; k < rq_key_slots; k++)
+		{
+			const u64 have = s_rq_key[k].load();
+
+			if (have == key)
+			{
+				s_rq_key_n[k]++;
+				return true;
+			}
+
+			if (spare == rq_key_slots && (!have || !s_rq_key_n[k].load()))
+			{
+				spare = k;
+			}
+		}
+
+		if (spare == rq_key_slots)
+		{
+			return false;
+		}
+
+		// A slot whose count is 0 changes hands (two SPUs may both take it: the loser's entry stays uncounted once)
+		s_rq_key[spare].store(key);
+		s_rq_key_n[spare]++;
+		return true;
+	}
+
+	// A run starts on an entry with this key: one counted entry less, when there is one
+	static bool rq_key_take(u64 key)
+	{
+		for (u32 k = 0; k < rq_key_slots; k++)
+		{
+			if (s_rq_key[k].load() == key)
+			{
+				return s_rq_key_n[k].fetch_op([](u32& v)
+				{
+					if (!v)
+					{
+						return false;
+					}
+
+					v--;
+					return true;
+				}).second;
+			}
+		}
+
+		return false;
+	}
 
 	static u32 rq_counts_sum()
 	{
@@ -4868,17 +4954,23 @@ namespace vd1_jq
 
 			if (t_r.kind != 0xff)
 			{
-				// SP50=4: a run of a re-queuing kind took one entry out of the queues: one counted no-op less (never below 0)
-				s_rq_est.fetch_op([](u32& v)
-				{
-					if (!v)
-					{
-						return false;
-					}
+				// SP50=4: a run of a re-queuing kind took one entry out of the queues. Build 5: one counted no-op less only
+				// when this entry was counted (the entry the kernel took is at the LS address in its context, LS 0x3e94)
+				const u32 entry = spu._ref<u32>(0x3e94) & 0x3fff0;
 
-					v--;
-					return true;
-				});
+				if (entry && rq_key_take(rq_key_of(spu._ptr<u8>(entry))))
+				{
+					s_rq_est.fetch_op([](u32& v)
+					{
+						if (!v)
+						{
+							return false;
+						}
+
+						v--;
+						return true;
+					});
+				}
 			}
 		}
 
@@ -5090,8 +5182,7 @@ namespace vd1_jq
 				// has work: not counted, so the count rises above the estimate and the parked SPUs wake)
 				if (rq_inputs_same() && rq_watch_register())
 				{
-					s_rq_est++;
-					t_r.c[22]++;
+					t_r.count_push = true; // counted when its 0x80-byte entry is written to the queue (on_mfc)
 				}
 				else
 				{
@@ -5134,6 +5225,22 @@ namespace vd1_jq
 			if (c == MFC_PUT_CMD)
 			{
 				t_r.after += spu.ch_mfc_cmd.size;
+
+				// Build 5: the push writes its 0x80-byte entry to a queue node: these are the bytes the next run will find
+				if (t_r.count_push && spu.ch_mfc_cmd.size == 0x80)
+				{
+					t_r.count_push = false;
+
+					if (rq_key_add(rq_key_of(spu._ptr<u8>(spu.ch_mfc_cmd.lsa & 0x3fff0))))
+					{
+						s_rq_est++;
+						t_r.c[22]++;
+					}
+					else
+					{
+						t_r.c[23]++;
+					}
+				}
 			}
 			else if (c == (MFC_PUT_CMD | MFC_LIST_MASK))
 			{
