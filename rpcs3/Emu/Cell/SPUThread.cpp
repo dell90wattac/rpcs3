@@ -4690,13 +4690,16 @@ namespace vd1_jq
 	//   still as it read them, - 1 at every run of a re-queuing kind; it can only be too low, which wakes too often);
 	//   the park is taken when counts - estimate is 0 (nothing but no-ops queued) and ends when it is above 0 (a push
 	//   that is not a no-op re-queue), when an own input changed, at the bound, or
-	//   when an input of an entry that SITS in a queue changed: every no-op run leaves its ranges (512 bytes each at
+	//   when an input of an entry that SITS in a queue changed: every no-op run leaves its ranges (4096 bytes each at
 	//   most, else its push is not counted as a no-op) in a shared table, the parked SPUs watch them all, and the one
 	//   that sees a change takes it (the slot is brought up to date) and goes round without parks until it has met as
 	//   many no-op runs as there were entries queued, so the entry that has work is reached.
 	// A delay only, as before: exact. Its line adds the v2 counters.
 	constexpr u32 rq_watch_slots = 64;
-	constexpr u32 rq_watch_bytes = 512;
+	// X529 build 4: 4096 (was 512). Build 3's count: every sdsm and deferred_lighting no-op run reads a range above 512
+	// bytes, so none of their pushes was counted as a no-op (114,755 of 153,827 in 10 s) and each of them woke every
+	// parked SPU: the herd stayed for two of the three kinds.
+	constexpr u32 rq_watch_bytes = 4096;
 
 	struct rq_watch_slot
 	{
