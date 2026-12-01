@@ -3777,14 +3777,24 @@ namespace vd1_asr
 //   10-s line "vanillad1: dlyspu 10s": jobs taken (all SPUs), the time added.
 namespace vd1_jq
 {
-	constexpr u32 ls_load_getllar = 0x4e84; // the atomic-load helper's GETLLAR (its MFC_Cmd write)
-	constexpr u32 ls_load_putllc = 0x4ea4;  // the same helper's unchanged PUTLLC
-	constexpr u32 ls_dec_putllc = 0x4e18;   // the atomic-decrement helper's PUTLLC
+	// X529: the kernel image runs at LS 0xA00 (where SPURS loads a workload's module), not at 0x4000: the listing the
+	// addresses in the comments here came from was based at 0x4000, so a real kernel pc is the listing's - 0x3600 (the
+	// image's own string pointers and its `lqa 0xa00` prove the base; every job is loaded and called at LS 0x4000). The
+	// compiled SPU functions are position-independent and spu.pc is the real pc, which is why the tests on 0x4e84 and
+	// `pc < 0x4000` (meant as "the SPURS kernel") never saw the kernel: SPUPARK and SP10 / SP11 / SP12 only ever acted
+	// on the jobs' own copies of the lock. From here on: below ls_kernel = the SPURS kernel itself, ls_kernel .. ls_job =
+	// the JobQueue kernel, ls_job and above = a job.
+	constexpr u32 ls_kernel = 0xa00;        // the kernel image's first byte
+	constexpr u32 ls_job = 0x4000;          // where the kernel loads and calls every job
+	constexpr u32 ls_load_getllar = 0x1884; // the atomic-load helper's GETLLAR (its MFC_Cmd write; the listing's 0x4e84)
+	constexpr u32 ls_load_putllc = 0x18a4;  // the same helper's unchanged PUTLLC (0x4ea4)
+	constexpr u32 ls_dec_putllc = 0x1818;   // the atomic-decrement helper's PUTLLC (0x4e18)
+	constexpr u32 ls_image_ea = 0x2fd0;     // a kernel static: the EA of the job image now at LS 0x4000 (its size at 0x2fe0)
 
 	static bool kernel_resident(const spu_thread& spu)
 	{
-		// The delay function's count 2400 (LS 0x4074) and the two helpers' MFC_Cmd writes
-		return spu._ref<u32>(0x4074) == 0x4084b004u && spu._ref<u32>(ls_dec_putllc) == 0x21a00a8du && spu._ref<u32>(ls_load_getllar) == 0x21a00a8cu;
+		// The delay function's count 2400 (the listing's 0x4074) and the two helpers' MFC_Cmd writes
+		return spu._ref<u32>(0xa74) == 0x4084b004u && spu._ref<u32>(ls_dec_putllc) == 0x21a00a8du && spu._ref<u32>(ls_load_getllar) == 0x21a00a8cu;
 	}
 
 	struct thread_state
@@ -3913,7 +3923,8 @@ namespace vd1_jq
 	{
 		t_q.d[0]++;
 
-		if (pc >= 0x4000)
+		// X529: the kernel's own pcs too (0xa00 and up), so the line shows where its atomics really are
+		if (pc >= ls_kernel)
 		{
 			top_add(spu.index, pc);
 		}
@@ -3999,7 +4010,7 @@ namespace vd1_jq
 			fmt::append(pcs, " 0x%05x:%u", top[k].first, top[k].second);
 		}
 
-		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u SPUPARK=%u SP10=%u SP11=%u: jobs taken (data) %llu (%.0f a second), delayed %llu, added %.1f ms (%.1f us a job); queues %u (first 0x%x), mutex 0x%x; GETLLARs %llu, at 0x4e84 %llu (kernel resident %llu), PUTLLC ok at 0x4e18 %llu (on the count read's line %llu); top GETLLAR pcs since boot:%s (%.1f s)",
+		spu_log.warning("vanillad1: dlyspu 10s: DLYSPU=%u SPUPARK=%u SP10=%u SP11=%u: jobs taken (data) %llu (%.0f a second), delayed %llu, added %.1f ms (%.1f us a job); queues %u (first 0x%x), mutex 0x%x; GETLLARs %llu, at 0x1884 %llu (kernel resident %llu), PUTLLC ok at 0x1818 %llu (on the count read's line %llu); top GETLLAR pcs since boot:%s (%.1f s)",
 			vd1::live(vd1::lf::DLYSPU), vd1::live(vd1::lf::SPUPARK), vd1::live(vd1::lf::SP10), vd1::live(vd1::lf::SP11), takes, takes / secs, jobs, us / 1000.,
 			jobs ? 1. * us / jobs : 0., s_qn.load(), s_q0.load(), t_q.mutex_ea, d[0], d[1], d[2], d[3], d[4], pcs, secs);
 	}
@@ -4034,7 +4045,8 @@ namespace vd1_jq
 	// and the snapshots only decide when parking is worth it. A job pushed to a queue whose line is not in the set is seen at
 	// the bound: counted as a late wake (a job taken after a park that ended at the bound).
 	//   SP9 (SPUPARK's mode, bits): 1 = also wake on any change to the SPURS line (spurs_addr .. +0x80, by data);
-	//   2 = after the first 20 us yield the host thread between checks (default: a pause spin, ~0.1 us a check).
+	//   2 = after the first 20 us yield the host thread between checks (default: a pause spin, ~0.1 us a check);
+	//   4 (X529) = sleep on the count line's reservation until a store to it wakes the SPU (the core is given back).
 	//   No park while the SPU has DMA queued or interrupts enabled with events masked in.
 	//   10-s line "vanillad1: spupark 10s": parks, the time parked (in SPUs), the wake reasons, the jobs taken, late wakes.
 	constexpr u32 park_lines = 8;
@@ -4043,7 +4055,8 @@ namespace vd1_jq
 	{
 		u32 n;         // lines in the set
 		u32 next;      // the slot a new line takes when the set is full
-		u32 spurs_mfc; // atomics at pc < 0x4000 (the SPURS kernel and its modules) so far
+		u32 spurs_mfc; // atomics of the SPURS kernel (pc below 0xa00, or on the SPURS line) so far
+		u32 take_line; // the count line of this SPU's last take (X529: where SP9 bit 4 sleeps)
 		bool after_bound; // the last park ended at the bound and no job was taken since
 		u32 line[park_lines];
 		u32 epoch[park_lines]; // spurs_mfc when the line was last read
@@ -4091,7 +4104,7 @@ namespace vd1_jq
 
 		const double secs = (now - last) / 1e6;
 
-		spu_log.warning("vanillad1: spupark 10s: SPUPARK=%u us SP9=%u: parks %llu (%.0f a second), parked %.1f ms (%.2f SPUs on average, %.1f us a park); woke by a set line %llu, by the SPURS line %llu, by state %llu, at the bound %llu; skipped %llu; jobs taken %llu, of them after a park at the bound (late) %llu (%.1f s)",
+		spu_log.warning("vanillad1: spupark 10s: SPUPARK=%u us SP9=%u: parks %llu (%.0f a second), parked %.1f ms (%.2f SPUs on average, %.1f us a park); woke by a count above 0 %llu, by the SPURS line %llu, by state %llu, at the bound %llu; skipped %llu; jobs taken %llu, of them after a park at the bound (late) %llu (%.1f s)",
 			vd1::live(vd1::lf::SPUPARK), vd1::live(vd1::lf::SP9), r[0], r[0] / secs, r[1] / 1000., r[1] / 1e6 / secs, r[0] ? 1. * r[1] / r[0] : 0., r[2], r[3], r[4], r[5], r[8], r[6], r[7], secs);
 	}
 
@@ -4101,10 +4114,13 @@ namespace vd1_jq
 		t_p.next = 0;
 	}
 
+	static bool all_counts_zero();
+
 	static void park(spu_thread& spu)
 	{
 		const u64 bound = std::min<u32>(vd1::live(vd1::lf::SPUPARK), 5000);
 		const u32 mode = vd1::live(vd1::lf::SP9);
+		const u32 wline = t_p.take_line && vm::check_addr(t_p.take_line) ? t_p.take_line : t_p.line[0];
 		const u32 spurs = spu.spurs_addr;
 		const bool watch_spurs = (mode & 1) && spurs && spurs % 128 == 0 && spurs != 0u - 0x80u && vm::check_addr(spurs);
 
@@ -4139,11 +4155,16 @@ namespace vd1_jq
 				break;
 			}
 
+			// X529: a job is there to take when a queue's count word is above 0. The lines themselves are no signal: the
+			// main queue's head, tail, free list and count share one 128-byte line (queue headers of 0x30 bytes at
+			// 0x1a5e500 / 30 / 60 in the 01.00 EBOOT), which changes at every pop and push by anyone.
 			bool changed = false;
 
-			for (u32 i = 0; i < t_p.n && !changed; i++)
+			for (u32 i = 0; i < t_q.n && !changed; i++)
 			{
-				changed = std::memcmp(t_p.snap[i], vm::base(t_p.line[i]), 128) != 0;
+				be_t<u32> count_be;
+				std::memcpy(&count_be, vm::base(t_q.line[i] + t_q.off[i]), 4);
+				changed = static_cast<u32>(count_be) != 0;
 			}
 
 			if (changed)
@@ -4165,7 +4186,28 @@ namespace vd1_jq
 				break;
 			}
 
-			if ((mode & 2) && now - t0 >= 20)
+			if (mode & 4)
+			{
+				// X529 (SP9 bit 4): a real sleep instead of a spin, on the reservation of the count line this SPU last
+				// took a job from. Every pop, push and count change on that line is a conditional store, and a
+				// successful one wakes the line's waiters (SPU and PPU alike). No wake can be lost: the wait is refused
+				// when the line has moved on since `rtime` was read, and the counts are read after `rtime`. A push seen
+				// by no store on this line is seen at the bound.
+				const u64 rtime = vm::reservation_acquire(wline) & -128;
+
+				if (!all_counts_zero())
+				{
+					why = 2;
+					break;
+				}
+
+				if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(wline, rtime); wait_var)
+				{
+					utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{(bound - (now - t0)) * 1000});
+					vm::reservation_notifier_end_wait(*wait_var);
+				}
+			}
+			else if ((mode & 2) && now - t0 >= 20)
 			{
 				std::this_thread::yield();
 			}
@@ -4187,10 +4229,34 @@ namespace vd1_jq
 		flush_park();
 	}
 
-	// SPUPARK at a count read (kernel resident, pc 0x4e84)
-	static void park_at_read(spu_thread& spu, u32 line)
+	static bool all_counts_zero()
+	{
+		for (u32 i = 0; i < t_q.n; i++)
+		{
+			be_t<u32> count_be;
+			std::memcpy(&count_be, vm::base(t_q.line[i] + t_q.off[i]), 4);
+
+			if (static_cast<u32>(count_be) != 0)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// SPUPARK at a count read. X529: the kernel's idle state is a loop inside the kernel (its job loop runs with "keep
+	// polling": a count read per queue, the SPURS poll, again at once), and whether the SPURS poll issues an atomic of its
+	// own is not known, so the round is recognised from the data alone: a count line this SPU already read since its last
+	// changing store or take (any of those clears the set), **its count word 0 and every queue's count 0**. With work in
+	// a queue the kernel also reads a count twice in a row (find a job, then the pop loop), but never a 0. The park ends
+	// when a count word is above 0 (or at the bound, a state flag, a mailbox).
+	static void park_at_read(spu_thread& spu, u32 line, u32 off)
 	{
 		const u8* mem = static_cast<const u8*>(vm::base(line));
+		be_t<u32> count_be;
+		std::memcpy(&count_be, mem + off, 4);
+		const u32 count = count_be;
 		u32 i = 0;
 
 		while (i < t_p.n && t_p.line[i] != line)
@@ -4213,9 +4279,9 @@ namespace vd1_jq
 
 			t_p.line[i] = line;
 		}
-		else if (t_p.epoch[i] != t_p.spurs_mfc && std::memcmp(t_p.snap[i], mem, 128) == 0)
+		else if (!count && all_counts_zero())
 		{
-			// Read before, the SPU went round (SPURS kernel atomics since), and the line is unchanged: the idle cycle
+			// Read before with nothing changed by this SPU since, and no job in any queue: the idle loop
 			if (spu.mfc_size || (spu.interrupts_enabled && spu.ch_events.load().mask))
 			{
 				t_p.c[8]++;
@@ -4248,7 +4314,8 @@ namespace vd1_jq
 	//   DRDEC=2 the guest's 2400 pauses run before the hook sees the retry.
 	//   SP11=1: the counters and the 10-s line without any wait (the stock back-off measured; implied by SP10).
 	//   SP12 (bits): 1 = wait the full n us without watching the owner (a fixed host back-off, e.g. n = 5 for the PS3's length);
-	//   2 = after the first 20 us yield the host thread between checks (default: a pause spin).
+	//   2 = after the first 20 us yield the host thread between checks (default: a pause spin);
+	//   4 (X529) = sleep on the mutex line's reservation until a store to it (the unlock) wakes the SPU.
 	//   10-s line "vanillad1: jqmutex 10s": takes (contended), tries per take, guest back-offs and their time, host waits
 	//   and their time by how they ended, the hold time.
 	constexpr u32 ls_cas_getllar = 0x4f8c;     // the CAS64 helper's GETLLAR
@@ -4321,6 +4388,237 @@ namespace vd1_jq
 		return t_q.mutex_ea & -128;
 	}
 
+	// SP49 (X529): the job census, counting only. Who are the jobs, how long is one, and where does an SPU's time go
+	// between them? All from the data, per SPU:
+	//   a job starts at its take (the queue count's decrement, data_take) and ends at the kernel's first atomic on the
+	//   mutex line afterwards (its completion code takes the mutex once after every job); its kind is the image the kernel
+	//   holds at LS 0x4000 then (the kernel's static at ls_image_ea: the image's EA in the EBOOT);
+	//   the time from that end to the next take is the kernel's (bookkeeping, back-off, the SPURS poll, find, pop), except
+	//   from the moment the SPU has read more zero counts than there are queues: from then to the next take it is idle
+	//   (the idle loop, or outside the workload);
+	//   a mutex take by a job's own code (pc at or above ls_job) while a job is open is that job pushing work;
+	//   the mutex's back-offs are split by who waited: the kernel or a job.
+	// 10-s line "vanillad1: jqcensus 10s": jobs, the three shares of SPU time, the back-offs, and the kinds by count as
+	// image EA:jobs:us a job:pushes a job. Nothing is changed: no wait, no store.
+	constexpr u32 census_kinds = 48;
+
+	struct census_state
+	{
+		u64 t_take;     // when this SPU took its open job (0 = none open)
+		u64 t_close;    // when its last job ended (0 = none yet)
+		u64 t_idle;     // when it was first seen idle since (0 = not idle)
+		u32 zero_reads; // zero count reads since the last take
+		u32 pushes;     // the open job's own mutex takes
+		// jobs, job us, kernel us, idle us, idle count reads, kernel back-offs, their us, jobs' back-offs, their us,
+		// takes over an open job, jobs with no image EA
+		u64 c[11];
+		u32 ea[census_kinds];
+		u64 n[census_kinds], us[census_kinds], push[census_kinds];
+		u64 n_flush;
+	};
+
+	static thread_local census_state t_c{};
+	static atomic_t<u64> s_cen[11]{};
+	static atomic_t<u32> s_cen_ea[census_kinds]{};
+	static atomic_t<u64> s_cen_n[census_kinds]{}, s_cen_us[census_kinds]{}, s_cen_push[census_kinds]{};
+	static atomic_t<u64> s_cen_last_us{0};
+
+	static void census_flush(bool force = false)
+	{
+		if (++t_c.n_flush % 512 && !force)
+		{
+			return;
+		}
+
+		for (usz i = 0; i < 11; i++)
+		{
+			if (t_c.c[i]) s_cen[i] += std::exchange(t_c.c[i], 0);
+		}
+
+		for (u32 i = 0; i < census_kinds; i++)
+		{
+			if (!t_c.n[i])
+			{
+				continue;
+			}
+
+			// The shared slot of this kind (the last one collects what does not fit)
+			u32 k = 0;
+
+			for (; k < census_kinds - 1; k++)
+			{
+				const u32 have = s_cen_ea[k].load();
+
+				if (have == t_c.ea[i] || (!have && (s_cen_ea[k].compare_and_swap_test(0, t_c.ea[i]) || s_cen_ea[k].load() == t_c.ea[i])))
+				{
+					break;
+				}
+			}
+
+			s_cen_n[k] += std::exchange(t_c.n[i], 0);
+			s_cen_us[k] += std::exchange(t_c.us[i], 0);
+			s_cen_push[k] += std::exchange(t_c.push[i], 0);
+		}
+
+		const u64 now = get_system_time();
+		const u64 last = s_cen_last_us.load();
+
+		if (!last)
+		{
+			s_cen_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_cen_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		u64 r[11];
+
+		for (usz i = 0; i < 11; i++)
+		{
+			r[i] = s_cen[i].exchange(0);
+		}
+
+		struct kind_row
+		{
+			u32 ea;
+			u64 n, us, push;
+		};
+
+		kind_row rows[census_kinds]{};
+		usz nr = 0;
+
+		for (u32 k = 0; k < census_kinds; k++)
+		{
+			const u64 n = s_cen_n[k].exchange(0);
+			const u64 us = s_cen_us[k].exchange(0);
+			const u64 push = s_cen_push[k].exchange(0);
+
+			if (n)
+			{
+				rows[nr++] = {k == census_kinds - 1 ? 0xffffffffu : s_cen_ea[k].load(), n, us, push};
+			}
+		}
+
+		std::sort(rows, rows + nr, [](const kind_row& a, const kind_row& b) { return a.n > b.n; });
+		std::string kinds;
+
+		for (usz k = 0; k < nr && k < 24; k++)
+		{
+			fmt::append(kinds, " 0x%08x:%llu:%.1f:%.2f", rows[k].ea, rows[k].n, 1. * rows[k].us / rows[k].n, 1. * rows[k].push / rows[k].n);
+		}
+
+		const double secs = (now - last) / 1e6;
+
+		spu_log.warning("vanillad1: jqcensus 10s: SP49=%u: jobs %llu (%.0f a second), in jobs %.1f ms (%.1f us a job), kernel between jobs %.1f ms (%.1f us a job), idle %.1f ms (%.2f SPUs), idle count reads %llu; back-offs: kernel %llu %.1f ms, jobs %llu %.1f ms; takes over an open job %llu, no image %llu; kinds %u, image EA:jobs:us a job:pushes a job:%s (%.1f s)",
+			vd1::live(vd1::lf::SP49), r[0], r[0] / secs, r[1] / 1000., r[0] ? 1. * r[1] / r[0] : 0., r[2] / 1000., r[0] ? 1. * r[2] / r[0] : 0., r[3] / 1000., r[3] / 1e6 / secs, r[4],
+			r[5], r[6] / 1000., r[7], r[8] / 1000., r[9], r[10], static_cast<u32>(nr), kinds, secs);
+	}
+
+	// A job taken (data_take): the time since the last job's end is the kernel's, or idle from the moment it was seen idle
+	static void census_take()
+	{
+		const u64 now = get_system_time();
+
+		if (t_c.t_take)
+		{
+			t_c.c[9]++;
+		}
+		else if (t_c.t_close)
+		{
+			if (t_c.t_idle)
+			{
+				t_c.c[2] += t_c.t_idle - t_c.t_close;
+				t_c.c[3] += now - t_c.t_idle;
+			}
+			else
+			{
+				t_c.c[2] += now - t_c.t_close;
+			}
+		}
+
+		t_c.t_take = now;
+		t_c.t_idle = 0;
+		t_c.zero_reads = 0;
+		t_c.pushes = 0;
+	}
+
+	// The kernel's atomic on the mutex line with a job open: the job is over
+	static void census_close(const spu_thread& spu, u32 line)
+	{
+		u32 off = 0;
+
+		if (!t_c.t_take || !line || line != mutex_line(spu, off))
+		{
+			return;
+		}
+
+		const u64 now = get_system_time();
+		const u64 us = now - t_c.t_take;
+		const u32 raw = spu._ref<u32>(ls_image_ea);
+		const u32 ea = raw ? raw : 1; // 0 marks a free slot
+		u32 i = 0;
+
+		while (i < census_kinds - 1 && t_c.ea[i] != ea && t_c.ea[i])
+		{
+			i++;
+		}
+
+		t_c.ea[i] = i == census_kinds - 1 ? 0xffffffffu : ea;
+		t_c.n[i]++;
+		t_c.us[i] += us;
+		t_c.push[i] += t_c.pushes;
+		t_c.c[0]++;
+		t_c.c[1] += us;
+		t_c.c[10] += !raw;
+		t_c.t_take = 0;
+		t_c.t_close = now;
+		t_c.t_idle = 0;
+		t_c.zero_reads = 0;
+		census_flush();
+	}
+
+	// A count read: more zero counts than there are queues since the last job = the SPU is idle from here on
+	static void census_count_read(u32 line, u32 off)
+	{
+		be_t<u32> count_be;
+		std::memcpy(&count_be, vm::base(line + off), 4);
+
+		if (static_cast<u32>(count_be) != 0 || t_c.t_take)
+		{
+			return;
+		}
+
+		if (++t_c.zero_reads > t_q.n)
+		{
+			t_c.c[4]++;
+
+			if (!t_c.t_idle && t_c.t_close)
+			{
+				t_c.t_idle = get_system_time();
+			}
+
+			// The line must go on printing while no job ends
+			if (t_c.zero_reads % 4096 == 0)
+			{
+				// An idle stretch is booked as it grows, so a long one shows in the line it happens in
+				const u64 now = get_system_time();
+
+				if (t_c.t_idle)
+				{
+					t_c.c[2] += t_c.t_idle - t_c.t_close;
+					t_c.c[3] += now - t_c.t_idle;
+					t_c.t_close = now;
+					t_c.t_idle = now;
+				}
+
+				census_flush(true);
+			}
+		}
+	}
+
 	static void mutex_wait(spu_thread& spu, u32 line, u32 off)
 	{
 		const u64 bound = std::min<u32>(vd1::live(vd1::lf::SP10), 5000);
@@ -4357,7 +4655,25 @@ namespace vd1_jq
 				break;
 			}
 
-			if ((mode & 2) && now - t0 >= 20)
+			if (mode & 4)
+			{
+				// X529 (SP12 bit 4): a real sleep on the mutex line's reservation: the unlock is a store to this line and
+				// wakes its waiters. The owner is read after `rtime`, and the wait is refused when the line has moved on.
+				const u64 rtime = vm::reservation_acquire(line) & -128;
+
+				if (!(mode & 1) && *owner == 0)
+				{
+					why = 7;
+					break;
+				}
+
+				if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(line, rtime); wait_var)
+				{
+					utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{(bound - (now - t0)) * 1000});
+					vm::reservation_notifier_end_wait(*wait_var);
+				}
+			}
+			else if ((mode & 2) && now - t0 >= 20)
 			{
 				std::this_thread::yield();
 			}
@@ -4393,9 +4709,15 @@ namespace vd1_jq
 		// Never while this SPU holds it (t_take): the owner would not reach 0 before the bound.
 		if (t_m.fails >= 2 && t_m.t_fail && !t_m.t_take)
 		{
+			const u64 backoff_us = get_system_time() - t_m.t_fail;
 			t_m.c[3]++;
-			t_m.c[4] += get_system_time() - t_m.t_fail;
+			t_m.c[4] += backoff_us;
 			t_m.contended = true;
+
+			// X529 (SP49's line): who waited, the kernel after a job or a job's own copy of the lock
+			const usz who = spu.pc < ls_job ? 5 : 7;
+			t_c.c[who]++;
+			t_c.c[who + 1] += backoff_us;
 
 			if (vd1::live(vd1::lf::SP10) && !(spu.interrupts_enabled && spu.ch_events.load().mask) && !spu.mfc_size)
 			{
@@ -4438,6 +4760,12 @@ namespace vd1_jq
 				t_m.fails = 0;
 				t_m.contended = false;
 				t_m.t_take = get_system_time();
+
+				// X529 (SP49): a take by a job's own code while a job is open = that job pushing work
+				if (t_c.t_take && spu.pc >= ls_job)
+				{
+					t_c.pushes++;
+				}
 			}
 			else if (before && !after && t_m.t_take)
 			{
@@ -4465,28 +4793,40 @@ namespace vd1_jq
 			t_q.d[2] += kernel_resident(spu);
 		}
 
-		// X527.16f: everything below from the data (lines learned from the kernel's context), not from pcs
-		if (pc < 0x4000 || line == spu.spurs_addr)
+		// X527.16f: everything below from the data (lines learned from the kernel's context), not from pcs.
+		// X529: the SPURS kernel itself is below LS 0xA00 (the test was `pc < 0x4000`, which also threw away every atomic
+		// of the JobQueue kernel: its count reads and its mutex tries never reached the code below)
+		if (pc < ls_kernel || line == spu.spurs_addr)
 		{
-			// The SPURS kernel or its modules (the workload selection between two rounds of the idle cycle)
+			// The SPURS kernel (its poll between two rounds of the idle loop, its workload selection)
 			t_p.spurs_mfc++;
 			return;
 		}
 
-		// The mutex's tries (SP10 / SP11)
-		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11))
+		const bool census = vd1::live(vd1::lf::SP49) != 0;
+
+		// X529 (SP49): the kernel's first atomic on the mutex line after a job = that job is over (the completion code)
+		if (census && pc < ls_job)
+		{
+			census_close(spu, line);
+		}
+
+		// The mutex's tries (SP10 / SP11; counted under SP49 too)
+		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11) | vd1::live(vd1::lf::SP49))
 		{
 			mutex_on_getllar(spu, line);
 		}
 
-		// A count read: a GETLLAR on a learned queue line (the pop's CAS and the take's decrement too: they come with no
-		// SPURS activity in between, so park_at_read never parks on them). Other GETLLARs leave the set alone: what ends
-		// the idle cycle is a changing store (on_putllc_ok) or a take.
+		// A count read: a GETLLAR on a learned queue line (the pop's CAS and the take's decrement too, when they share
+		// the count's line: they come with a count above 0, so park_at_read never parks on them). Other GETLLARs leave the
+		// set alone: what ends the idle loop is a changing store (on_putllc_ok) or a take.
 		bool queue = false;
+		u32 off = 0;
 
 		for (u32 i = 0; i < t_q.n && !queue; i++)
 		{
 			queue = t_q.line[i] == line;
+			off = t_q.off[i];
 		}
 
 		if (!queue)
@@ -4496,9 +4836,21 @@ namespace vd1_jq
 
 		t_s.load_line = line;
 
+		// Only the kernel reads a count to look for work (pc below ls_job). A job's atomics on a queue's line are its
+		// pushes: parking one of those would hold back the very job the idle SPUs wait for.
+		if (pc >= ls_job)
+		{
+			return;
+		}
+
+		if (census)
+		{
+			census_count_read(line, off);
+		}
+
 		if (vd1::live(vd1::lf::SPUPARK))
 		{
-			park_at_read(spu, line);
+			park_at_read(spu, line, off);
 		}
 	}
 
@@ -4514,7 +4866,8 @@ namespace vd1_jq
 
 		// X527.16f: SPUPARK's idle cycle ends at a changing store outside the SPURS kernel (a pop, the mutex, the bookkeeping,
 		// a job's atomics); unchanged write-backs (the count reads, failed compares) leave it
-		if (vd1::live(vd1::lf::SPUPARK) && spu.pc >= 0x4000 && line != spu.spurs_addr && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
+		// X529: `spu.pc >= 0x4000` here left out the kernel's own stores (it runs at 0xa00)
+		if (vd1::live(vd1::lf::SPUPARK) && spu.pc >= ls_kernel && line != spu.spurs_addr && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
 		{
 			park_clear();
 		}
@@ -4526,6 +4879,12 @@ namespace vd1_jq
 
 		t_s.load_line = 0;
 		t_q.takes++;
+		t_p.take_line = line;
+
+		if (vd1::live(vd1::lf::SP49))
+		{
+			census_take();
+		}
 
 		// SPUPARK: a job taken ends the idle cycle (the set starts again); after a park that ended at the bound it is late
 		if (vd1::live(vd1::lf::SPUPARK))
@@ -5585,7 +5944,7 @@ bool spu_thread::process_mfc_cmd()
 		const auto& data = vm::_ref<spu_rdata_t>(addr);
 
 		// vanillad1 (X527.16): the JobQueue kernel's count reads (DLYSPU) and its idle cycle's park (SPUPARK)
-		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) [[unlikely]]
+		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11) | vd1::live(vd1::lf::SP49)) [[unlikely]]
 		{
 			vd1_jq::on_getllar(*this, addr);
 		}
@@ -6116,7 +6475,7 @@ bool spu_thread::process_mfc_cmd()
 			}
 
 			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU, SPUPARK); the test_stopped below ends the wait state
-			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK)) [[unlikely]]
+			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP49)) [[unlikely]]
 			{
 				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128, ch_mfc_cmd.lsa);
 			}
@@ -6127,7 +6486,7 @@ bool spu_thread::process_mfc_cmd()
 		}
 
 		// vanillad1 (X527.16b): the JobQueue kernel mutex's tries and releases (SP10, SP11), either result
-		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11)) [[unlikely]]
+		if (vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11) | vd1::live(vd1::lf::SP49)) [[unlikely]]
 		{
 			vd1_jq::mutex_on_putllc(*this, ch_mfc_cmd.eal & -128, ch_atomic_stat.get_value() == MFC_PUTLLC_SUCCESS, ch_mfc_cmd.lsa);
 		}
