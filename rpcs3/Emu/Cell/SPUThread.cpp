@@ -4423,6 +4423,65 @@ namespace vd1_jq
 	static atomic_t<u64> s_cen_n[census_kinds]{}, s_cen_us[census_kinds]{}, s_cen_push[census_kinds]{};
 	static atomic_t<u64> s_cen_last_us{0};
 
+	// SP50 (X529 build 2): a wait in place of a no-op re-queue. Build 1's census: three job kinds are 77 % of all job takes
+	// and each run ends by pushing a copy of its own entry back onto its queue (edge_culling's function at LS 0x4900 reads
+	// the current queue and entry from the kernel context, LS 0x3e90 / 0x3e94; only these three images hold such a
+	// function): a job of these kinds runs about 50 times per original push. When SPU time is freed (the lock wait) they
+	// just cycle faster, so part of the runs is a polling loop built from whole job cycles: pop, image, run, find nothing,
+	// push, completion, 36 us of kernel a round. A run that only read shared memory and then re-queues itself is a no-op:
+	// until something it read changes, the next run reads the same and decides the same. So the SPU may wait right before
+	// its push (no lock is held there: the push starts with the mutex, and the job's first atomic on the mutex line is the
+	// trigger), until one of the ranges it read holds other bytes, or a queue's count is above 0 (someone else pushed), or
+	// a bound. The SPU only runs later: exact, as every wait here. What the wait is worth depends on how complete the
+	// inputs are, so the line counts what happened after each park.
+	//   SP50=1: count only (the runs of the three kinds, the no-op ones, those with every queue empty at the push);
+	//   SP50=2: park there with a pause spin; 3: the same, yielding the host thread after 20 us.
+	//   SP51: the bound in us (0 = 500, capped at 20000).
+	//   Inputs kept per run: the lines the job's code GETLLARs and the ranges it GETs (lists element by element), up to
+	//   48 ranges / 8 KiB; a run that read more, or stored anything before its push (a PUT, a list PUT, PUTLLUC, a
+	//   changing PUTLLC, a signal), is not a no-op. The park is taken only with every queue's count at 0 (else there is
+	//   other work and the entry must go round).
+	// 10-s line "vanillad1: reqpark 10s".
+	constexpr u32 rq_images[3] = {0x016edf00, 0x016acc80, 0x016a2f00}; // edge_culling, sdsm, deferred_lighting (01.00)
+	constexpr u32 rq_max_reads = 48;
+	constexpr u32 rq_arena_size = 8192;
+
+	struct requeue_state
+	{
+		u8 kind;       // 0 = this run not looked at yet, 1..3 = rq_images index + 1, 0xff = another kind
+		bool wrote;    // this run stored to shared memory before its push
+		bool overflow; // it read more than is kept: its inputs are not all known
+		bool pushed;   // its code has reached the mutex (the push)
+		u8 last_end;   // how this SPU's last park ended: 0 none, 1 an input changed, 2 a count, 3 the bound, 4 state
+		u32 n, used;
+		u32 after;     // bytes it PUT after its push started (the push itself: the 0x80-byte entry and an 8-byte link)
+		u32 ea[rq_max_reads];
+		u16 size[rq_max_reads];
+		u16 at[rq_max_reads];
+		u8 arena[rq_arena_size];
+		// 0-2 runs that re-queue by kind, 3-5 of them no-op, 6 no-op with every queue empty, 7 inputs not all kept,
+		// 8 ranges kept (no-op runs), 9 parks, 10 parked us, 11 ended by an input, 12 by a count, 13 at the bound,
+		// 14 by state, 15 after a bound-end the next run worked, 16 after an input-end the next run was a no-op again,
+		// 17 after an input-end the next run worked, 18 bytes kept (no-op runs), 19 runs that PUT more than a push
+		// does after their push started (the push was then not the run's last act: the trigger is wrong for them)
+		u64 c[20], n_flush;
+	};
+
+	static thread_local requeue_state t_r{};
+	static atomic_t<u64> s_rq[20]{};
+	static atomic_t<u64> s_rq_last_us{0};
+
+	static void rq_reset()
+	{
+		t_r.kind = 0;
+		t_r.wrote = false;
+		t_r.overflow = false;
+		t_r.pushed = false;
+		t_r.n = 0;
+		t_r.used = 0;
+		t_r.after = 0;
+	}
+
 	static void census_flush(bool force = false)
 	{
 		if (++t_c.n_flush % 512 && !force)
@@ -4543,6 +4602,7 @@ namespace vd1_jq
 		t_c.t_idle = 0;
 		t_c.zero_reads = 0;
 		t_c.pushes = 0;
+		rq_reset();
 	}
 
 	// The kernel's atomic on the mutex line with a job open: the job is over
@@ -4577,6 +4637,8 @@ namespace vd1_jq
 		t_c.t_close = now;
 		t_c.t_idle = 0;
 		t_c.zero_reads = 0;
+		t_r.c[19] += t_r.pushed && t_r.after > 0x88;
+		rq_reset();
 		census_flush();
 	}
 
@@ -4616,6 +4678,286 @@ namespace vd1_jq
 
 				census_flush(true);
 			}
+		}
+	}
+
+	// SP50: is the running job one of the re-queuing kinds? Looked up once a run, from the image the kernel holds
+	static bool rq_kind(const spu_thread& spu)
+	{
+		if (!t_r.kind)
+		{
+			const u32 ea = spu._ref<u32>(ls_image_ea);
+			t_r.kind = 0xff;
+
+			for (u32 i = 0; i < 3; i++)
+			{
+				if (rq_images[i] == ea)
+				{
+					t_r.kind = static_cast<u8>(i + 1);
+				}
+			}
+		}
+
+		return t_r.kind != 0xff;
+	}
+
+	// SP50: a range the run is about to read, kept as it is now (if it changes before the SPU reads it, the SPU sees the
+	// newer bytes and the park ends at once: the safe side)
+	static void rq_read(u32 ea, u32 size)
+	{
+		if (!size)
+		{
+			return;
+		}
+
+		for (u32 i = 0; i < t_r.n; i++)
+		{
+			if (t_r.ea[i] == ea && t_r.size[i] == size)
+			{
+				return;
+			}
+		}
+
+		if (t_r.n == rq_max_reads || size > rq_arena_size - t_r.used || !vm::check_addr(ea, vm::page_readable, size))
+		{
+			t_r.overflow = true;
+			return;
+		}
+
+		std::memcpy(t_r.arena + t_r.used, vm::base(ea), size);
+		t_r.ea[t_r.n] = ea;
+		t_r.size[t_r.n] = static_cast<u16>(size);
+		t_r.at[t_r.n] = static_cast<u16>(t_r.used);
+		t_r.n++;
+		t_r.used += size;
+	}
+
+	static void rq_flush()
+	{
+		if (++t_r.n_flush % 256)
+		{
+			return;
+		}
+
+		for (usz i = 0; i < 20; i++)
+		{
+			if (t_r.c[i]) s_rq[i] += std::exchange(t_r.c[i], 0);
+		}
+
+		const u64 now = get_system_time();
+		const u64 last = s_rq_last_us.load();
+
+		if (!last)
+		{
+			s_rq_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_rq_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		u64 r[20];
+
+		for (usz i = 0; i < 20; i++)
+		{
+			r[i] = s_rq[i].exchange(0);
+		}
+
+		const double secs = (now - last) / 1e6;
+		const u64 noop = r[3] + r[4] + r[5];
+
+		spu_log.warning("vanillad1: reqpark 10s: SP50=%u SP51=%u: runs that re-queue: edge_culling %llu, sdsm %llu, deferred_lighting %llu; of them no-op %llu / %llu / %llu; no-op with every queue empty %llu; inputs not all kept %llu; a no-op run read %.1f ranges, %.0f bytes; parks %llu (%.0f a second), parked %.1f ms (%.2f SPUs, %.1f us a park), ended by a changed input %llu, by a count %llu, at the bound %llu, by state %llu; after a bound-end the next run worked %llu; after an input-end the next run worked %llu, was a no-op again %llu; runs that PUT more than a push after their push started %llu (%.1f s)",
+			vd1::live(vd1::lf::SP50), vd1::live(vd1::lf::SP51), r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], noop ? 1. * r[8] / noop : 0., noop ? 1. * r[18] / noop : 0.,
+			r[9], r[9] / secs, r[10] / 1000., r[10] / 1e6 / secs, r[9] ? 1. * r[10] / r[9] : 0., r[11], r[12], r[13], r[14], r[15], r[17], r[16], r[19], secs);
+	}
+
+	// SP50=2 / 3: the wait before a no-op run's push
+	static void rq_park(spu_thread& spu)
+	{
+		const u32 mode = vd1::live(vd1::lf::SP50);
+		const u32 want = vd1::live(vd1::lf::SP51);
+		const u64 bound = std::min<u32>(want ? want : 500, 20000);
+
+		const bs_t<cpu_flag> s_break = cpu_flag::stop + cpu_flag::exit + cpu_flag::pause + cpu_flag::suspend + cpu_flag::again + cpu_flag::memory +
+			cpu_flag::yield + cpu_flag::preempt + cpu_flag::req_exit + cpu_flag::dbg_global_pause + cpu_flag::dbg_pause + cpu_flag::dbg_step;
+
+		const u64 t0 = get_system_time();
+		u64 now = t0;
+		usz why = 13; // c[] index: 11 an input, 12 a count, 13 the bound, 14 state
+
+		spu.state += cpu_flag::wait;
+
+		while (true)
+		{
+			if (!spu.state.none_of(s_break) || spu.ch_in_mbox.get_count() || spu.ch_snr1.get_count() || spu.ch_snr2.get_count())
+			{
+				why = 14;
+				break;
+			}
+
+			bool changed = false;
+
+			for (u32 i = 0; i < t_r.n && !changed; i++)
+			{
+				changed = std::memcmp(t_r.arena + t_r.at[i], vm::base(t_r.ea[i]), t_r.size[i]) != 0;
+			}
+
+			if (changed)
+			{
+				why = 11;
+				break;
+			}
+
+			if (!all_counts_zero())
+			{
+				why = 12;
+				break;
+			}
+
+			now = get_system_time();
+
+			if (now - t0 >= bound)
+			{
+				break;
+			}
+
+			if (mode >= 3 && now - t0 >= 20)
+			{
+				std::this_thread::yield();
+			}
+			else
+			{
+				utils::busy_wait(300);
+			}
+		}
+
+		now = get_system_time();
+
+		// Leaves the wait state (and pauses here if asked to); the push then runs as if started now
+		static_cast<void>(spu.test_stopped());
+
+		t_r.c[9]++;
+		t_r.c[10] += now - t0;
+		t_r.c[why]++;
+		t_r.last_end = static_cast<u8>(why - 10);
+	}
+
+	// SP50: the job's code reaches the mutex for the first time in this run = its push starts here
+	static void rq_trigger(spu_thread& spu)
+	{
+		t_r.pushed = true;
+
+		const u32 k = t_r.kind - 1;
+		const bool noop = !t_r.wrote && !t_r.overflow && t_r.n != 0;
+
+		t_r.c[k]++;
+		t_r.c[7] += t_r.overflow;
+
+		// What the last park's end was worth, seen at this SPU's next run that re-queues
+		if (t_r.last_end == 3 && t_r.wrote)
+		{
+			t_r.c[15]++;
+		}
+		else if (t_r.last_end == 1)
+		{
+			t_r.c[noop ? 16 : 17]++;
+		}
+
+		t_r.last_end = 0;
+
+		if (noop)
+		{
+			t_r.c[3 + k]++;
+			t_r.c[8] += t_r.n;
+			t_r.c[18] += t_r.used;
+
+			if (all_counts_zero())
+			{
+				t_r.c[6]++;
+
+				if (vd1::live(vd1::lf::SP50) >= 2 && !spu.mfc_size && !(spu.interrupts_enabled && spu.ch_events.load().mask))
+				{
+					rq_park(spu);
+				}
+			}
+		}
+
+		rq_flush();
+	}
+
+	// SP50: every MFC command of the running job's own code before its push (called before the command runs). GETLLAR
+	// comes through on_getllar and a PUTLLC counts by its result (on_putllc_ok)
+	static void on_mfc(spu_thread& spu)
+	{
+		if (spu.pc < ls_job || !t_c.t_take || !rq_kind(spu))
+		{
+			return;
+		}
+
+		if (t_r.pushed)
+		{
+			// After the push started: only how much the run still PUTs (a push alone: 0x88 bytes)
+			const u32 c = spu.ch_mfc_cmd.cmd & ~0x13; // without the barrier / fence and reverse bits
+
+			if (c == MFC_PUT_CMD)
+			{
+				t_r.after += spu.ch_mfc_cmd.size;
+			}
+			else if (c == (MFC_PUT_CMD | MFC_LIST_MASK))
+			{
+				t_r.after += 0x1000; // a list PUT is never part of a push
+			}
+
+			return;
+		}
+
+		struct list_element
+		{
+			u8 sb;
+			u8 pad;
+			be_t<u16> ts;
+			be_t<u32> ea;
+		};
+
+		const auto& cmd = spu.ch_mfc_cmd;
+
+		switch (cmd.cmd)
+		{
+		case MFC_GET_CMD:
+		case MFC_GETB_CMD:
+		case MFC_GETF_CMD:
+		{
+			rq_read(cmd.eal, cmd.size);
+			break;
+		}
+		case MFC_GETL_CMD:
+		case MFC_GETLB_CMD:
+		case MFC_GETLF_CMD:
+		{
+			const auto item = spu._ptr<const list_element>(cmd.eal & 0x3fff8);
+
+			for (u32 i = 0; i < cmd.size / 8 && !t_r.overflow; i++)
+			{
+				rq_read(item[i].ea, item[i].ts & 0x7fff);
+			}
+
+			break;
+		}
+		case MFC_GETLLAR_CMD:
+		case MFC_PUTLLC_CMD:
+		case MFC_SDCRT_CMD:
+		case MFC_SDCRTST_CMD:
+		{
+			break;
+		}
+		default:
+		{
+			// A PUT, a list PUT, PUTLLUC, PUTQLLUC, a signal, SDCRZ: the run changes shared memory
+			t_r.wrote = true;
+			break;
+		}
 		}
 	}
 
@@ -4803,7 +5145,24 @@ namespace vd1_jq
 			return;
 		}
 
-		const bool census = vd1::live(vd1::lf::SP49) != 0;
+		const bool requeue = vd1::live(vd1::lf::SP50) != 0;
+		const bool census = requeue || vd1::live(vd1::lf::SP49) != 0;
+
+		// X529 (SP50): a re-queuing job's own code, before its push: its first atomic on the mutex line is the push (the
+		// park, if the run was a no-op, is taken here, before the line is read); any other line is one of its inputs
+		if (requeue && pc >= ls_job && t_c.t_take && !t_r.pushed && rq_kind(spu))
+		{
+			u32 moff = 0;
+
+			if (line == mutex_line(spu, moff))
+			{
+				rq_trigger(spu);
+			}
+			else
+			{
+				rq_read(line, 128);
+			}
+		}
 
 		// X529 (SP49): the kernel's first atomic on the mutex line after a job = that job is over (the completion code)
 		if (census && pc < ls_job)
@@ -4866,6 +5225,12 @@ namespace vd1_jq
 
 		// X527.16f: SPUPARK's idle cycle ends at a changing store outside the SPURS kernel (a pop, the mutex, the bookkeeping,
 		// a job's atomics); unchanged write-backs (the count reads, failed compares) leave it
+		// X529 (SP50): a conditional store that changed the line, by the job's own code before its push: not a no-op run
+		if (vd1::live(vd1::lf::SP50) && spu.pc >= ls_job && t_c.t_take && !t_r.pushed && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
+		{
+			t_r.wrote = true;
+		}
+
 		// X529: `spu.pc >= 0x4000` here left out the kernel's own stores (it runs at 0xa00)
 		if (vd1::live(vd1::lf::SPUPARK) && spu.pc >= ls_kernel && line != spu.spurs_addr && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
 		{
@@ -4881,7 +5246,7 @@ namespace vd1_jq
 		t_q.takes++;
 		t_p.take_line = line;
 
-		if (vd1::live(vd1::lf::SP49))
+		if (vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50))
 		{
 			census_take();
 		}
@@ -5899,6 +6264,11 @@ bool spu_thread::process_mfc_cmd()
 		vd1_spuchk::tick(*this);
 	}
 
+	if (vd1::live(vd1::lf::SP50)) [[unlikely]] // vanillad1: X529 SP50: what a re-queuing job's run reads and stores
+	{
+		vd1_jq::on_mfc(*this);
+	}
+
 	// Stall infinitely if MFC queue is full
 	while (mfc_size >= 16) [[unlikely]]
 	{
@@ -5944,7 +6314,7 @@ bool spu_thread::process_mfc_cmd()
 		const auto& data = vm::_ref<spu_rdata_t>(addr);
 
 		// vanillad1 (X527.16): the JobQueue kernel's count reads (DLYSPU) and its idle cycle's park (SPUPARK)
-		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11) | vd1::live(vd1::lf::SP49)) [[unlikely]]
+		if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP10) | vd1::live(vd1::lf::SP11) | vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50)) [[unlikely]]
 		{
 			vd1_jq::on_getllar(*this, addr);
 		}
@@ -6475,7 +6845,7 @@ bool spu_thread::process_mfc_cmd()
 			}
 
 			// vanillad1 (X527.16): a job the JobQueue kernel takes (DLYSPU, SPUPARK); the test_stopped below ends the wait state
-			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP49)) [[unlikely]]
+			if (vd1::live(vd1::lf::DLYSPU) | vd1::live(vd1::lf::SPUPARK) | vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50)) [[unlikely]]
 			{
 				vd1_jq::on_putllc_ok(*this, ch_mfc_cmd.eal & -128, ch_mfc_cmd.lsa);
 			}
