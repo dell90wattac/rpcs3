@@ -4455,6 +4455,7 @@ namespace vd1_jq
 		u8 last_end;   // how this SPU's last park ended: 0 none, 1 an input changed, 2 a count, 3 the bound, 4 state
 		u32 n, used;
 		u32 after;     // bytes it PUT after its push started (the push itself: the 0x80-byte entry and an 8-byte link)
+		u32 rotate;    // SP50=4: no-op runs this SPU still goes through without a park (it looks for an entry whose input changed)
 		u32 ea[rq_max_reads];
 		u16 size[rq_max_reads];
 		u16 at[rq_max_reads];
@@ -4463,12 +4464,13 @@ namespace vd1_jq
 		// 8 ranges kept (no-op runs), 9 parks, 10 parked us, 11 ended by an input, 12 by a count, 13 at the bound,
 		// 14 by state, 15 after a bound-end the next run worked, 16 after an input-end the next run was a no-op again,
 		// 17 after an input-end the next run worked, 18 bytes kept (no-op runs), 19 runs that PUT more than a push
-		// does after their push started (the push was then not the run's last act: the trigger is wrong for them)
-		u64 c[20], n_flush;
+		// does after their push started (the push was then not the run's last act: the trigger is wrong for them),
+		// SP50=4: 20 parks ended by a queued entry's input, 21 runs going round, 22 pushes counted as no-ops, 23 not counted
+		u64 c[24], n_flush;
 	};
 
 	static thread_local requeue_state t_r{};
-	static atomic_t<u64> s_rq[20]{};
+	static atomic_t<u64> s_rq[24]{};
 	static atomic_t<u64> s_rq_last_us{0};
 
 	static void rq_reset()
@@ -4681,6 +4683,170 @@ namespace vd1_jq
 		}
 	}
 
+	// SP50=4 (X529 build 3): the same park without the herd. Build 2 (SP50=3, 4 cores): +7.9 %, but 84 % of the parks end
+	// "by a count" after 190 us: any push wakes every parked SPU, and most pushes are the other SPUs' own no-op re-queues;
+	// and only a third of the no-op runs find the queues empty, the rest goes round unparked. So:
+	//   an estimate of the no-op re-queues that sit in the queues (+ 1 when a no-op run starts its push with its inputs
+	//   still as it read them, - 1 at every run of a re-queuing kind; it can only be too low, which wakes too often);
+	//   the park is taken when counts - estimate is 0 (nothing but no-ops queued) and ends when it is above 0 (a push
+	//   that is not a no-op re-queue), when an own input changed, at the bound, or
+	//   when an input of an entry that SITS in a queue changed: every no-op run leaves its ranges (512 bytes each at
+	//   most, else its push is not counted as a no-op) in a shared table, the parked SPUs watch them all, and the one
+	//   that sees a change takes it (the slot is brought up to date) and goes round without parks until it has met as
+	//   many no-op runs as there were entries queued, so the entry that has work is reached.
+	// A delay only, as before: exact. Its line adds the v2 counters.
+	constexpr u32 rq_watch_slots = 64;
+	constexpr u32 rq_watch_bytes = 512;
+
+	struct rq_watch_slot
+	{
+		atomic_t<u32> lock{0};
+		u32 ea = 0;
+		u32 size = 0;
+		u64 stamp = 0;
+		u8 snap[rq_watch_bytes]{};
+	};
+
+	static rq_watch_slot s_rq_watch[rq_watch_slots];
+	static atomic_t<u32> s_rq_est{0};
+
+	static u32 rq_counts_sum()
+	{
+		u32 sum = 0;
+
+		for (u32 i = 0; i < t_q.n; i++)
+		{
+			be_t<u32> count_be;
+			std::memcpy(&count_be, vm::base(t_q.line[i] + t_q.off[i]), 4);
+			sum += std::min<u32>(count_be, 4096);
+		}
+
+		return sum;
+	}
+
+	// Entries in the queues that are not counted no-op re-queues (0 = nothing but no-ops, or nothing at all)
+	static u32 rq_real_queued()
+	{
+		const u32 sum = rq_counts_sum();
+		const u32 est = s_rq_est.load();
+
+		if (est > sum + 16)
+		{
+			// The estimate drifted up (it must not): back to what is queued
+			s_rq_est.compare_and_swap_test(est, sum);
+			return 0;
+		}
+
+		return sum > est ? sum - est : 0;
+	}
+
+	static bool rq_inputs_same()
+	{
+		for (u32 i = 0; i < t_r.n; i++)
+		{
+			if (std::memcmp(t_r.arena + t_r.at[i], vm::base(t_r.ea[i]), t_r.size[i]) != 0)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// The run's ranges into the shared watch table: all of them, or none (false) when one does not fit a slot
+	static bool rq_watch_register()
+	{
+		for (u32 i = 0; i < t_r.n; i++)
+		{
+			if (t_r.size[i] > rq_watch_bytes)
+			{
+				return false;
+			}
+		}
+
+		const u64 now = get_system_time();
+
+		for (u32 i = 0; i < t_r.n; i++)
+		{
+			// This range's slot, else the one not refreshed for the longest time
+			u32 pick = 0;
+			u64 oldest = umax;
+
+			for (u32 k = 0; k < rq_watch_slots; k++)
+			{
+				const auto& w = s_rq_watch[k];
+
+				if (w.ea == t_r.ea[i] && w.size == t_r.size[i])
+				{
+					pick = k;
+					break;
+				}
+
+				if (w.stamp < oldest)
+				{
+					oldest = w.stamp;
+					pick = k;
+				}
+			}
+
+			auto& w = s_rq_watch[pick];
+
+			if (!w.lock.compare_and_swap_test(0, 1))
+			{
+				continue; // another SPU is at this slot right now
+			}
+
+			w.ea = t_r.ea[i];
+			w.size = t_r.size[i];
+			w.stamp = now;
+			std::memcpy(w.snap, t_r.arena + t_r.at[i], t_r.size[i]);
+			w.lock.store(0);
+		}
+
+		return true;
+	}
+
+	// An input of a no-op entry that sits in a queue no longer holds what that entry read. The SPU that sees it takes
+	// the change: the slot is brought up to date, so the others sleep on
+	static bool rq_watch_changed(u64 now)
+	{
+		for (u32 k = 0; k < rq_watch_slots; k++)
+		{
+			auto& w = s_rq_watch[k];
+
+			if (!w.size || now - w.stamp > 200000)
+			{
+				continue; // not refreshed for 200 ms: nothing re-queues on it any more
+			}
+
+			if (!w.lock.compare_and_swap_test(0, 1))
+			{
+				continue;
+			}
+
+			bool changed = false;
+
+			if (w.size && w.size <= rq_watch_bytes && vm::check_addr(w.ea, vm::page_readable, w.size))
+			{
+				changed = std::memcmp(w.snap, vm::base(w.ea), w.size) != 0;
+
+				if (changed)
+				{
+					std::memcpy(w.snap, vm::base(w.ea), w.size);
+				}
+			}
+
+			w.lock.store(0);
+
+			if (changed)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	// SP50: is the running job one of the re-queuing kinds? Looked up once a run, from the image the kernel holds
 	static bool rq_kind(const spu_thread& spu)
 	{
@@ -4695,6 +4861,21 @@ namespace vd1_jq
 				{
 					t_r.kind = static_cast<u8>(i + 1);
 				}
+			}
+
+			if (t_r.kind != 0xff)
+			{
+				// SP50=4: a run of a re-queuing kind took one entry out of the queues: one counted no-op less (never below 0)
+				s_rq_est.fetch_op([](u32& v)
+				{
+					if (!v)
+					{
+						return false;
+					}
+
+					v--;
+					return true;
+				});
 			}
 		}
 
@@ -4739,7 +4920,7 @@ namespace vd1_jq
 			return;
 		}
 
-		for (usz i = 0; i < 20; i++)
+		for (usz i = 0; i < 24; i++)
 		{
 			if (t_r.c[i]) s_rq[i] += std::exchange(t_r.c[i], 0);
 		}
@@ -4758,9 +4939,9 @@ namespace vd1_jq
 			return;
 		}
 
-		u64 r[20];
+		u64 r[24];
 
-		for (usz i = 0; i < 20; i++)
+		for (usz i = 0; i < 24; i++)
 		{
 			r[i] = s_rq[i].exchange(0);
 		}
@@ -4768,13 +4949,14 @@ namespace vd1_jq
 		const double secs = (now - last) / 1e6;
 		const u64 noop = r[3] + r[4] + r[5];
 
-		spu_log.warning("vanillad1: reqpark 10s: SP50=%u SP51=%u: runs that re-queue: edge_culling %llu, sdsm %llu, deferred_lighting %llu; of them no-op %llu / %llu / %llu; no-op with every queue empty %llu; inputs not all kept %llu; a no-op run read %.1f ranges, %.0f bytes; parks %llu (%.0f a second), parked %.1f ms (%.2f SPUs, %.1f us a park), ended by a changed input %llu, by a count %llu, at the bound %llu, by state %llu; after a bound-end the next run worked %llu; after an input-end the next run worked %llu, was a no-op again %llu; runs that PUT more than a push after their push started %llu (%.1f s)",
+		spu_log.warning("vanillad1: reqpark 10s: SP50=%u SP51=%u: runs that re-queue: edge_culling %llu, sdsm %llu, deferred_lighting %llu; of them no-op %llu / %llu / %llu; no-op with every queue empty %llu; inputs not all kept %llu; a no-op run read %.1f ranges, %.0f bytes; parks %llu (%.0f a second), parked %.1f ms (%.2f SPUs, %.1f us a park), ended by a changed input %llu, by a count %llu, at the bound %llu, by state %llu; after a bound-end the next run worked %llu; after an input-end the next run worked %llu, was a no-op again %llu; runs that PUT more than a push after their push started %llu; v2: pushes counted as no-ops %llu, not counted %llu, parks ended by a queued entry's input %llu, runs going round %llu, the estimate now %u (%.1f s)",
 			vd1::live(vd1::lf::SP50), vd1::live(vd1::lf::SP51), r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], noop ? 1. * r[8] / noop : 0., noop ? 1. * r[18] / noop : 0.,
-			r[9], r[9] / secs, r[10] / 1000., r[10] / 1e6 / secs, r[9] ? 1. * r[10] / r[9] : 0., r[11], r[12], r[13], r[14], r[15], r[17], r[16], r[19], secs);
+			r[9], r[9] / secs, r[10] / 1000., r[10] / 1e6 / secs, r[9] ? 1. * r[10] / r[9] : 0., r[11], r[12], r[13], r[14], r[15], r[17], r[16], r[19], r[22], r[23], r[20], r[21], s_rq_est.load(), secs);
 	}
 
-	// SP50=2 / 3: the wait before a no-op run's push
-	static void rq_park(spu_thread& spu)
+	// SP50=2 / 3: the wait before a no-op run's push; SP50=4 (v2): ended by a push that is no counted no-op, and by an
+	// input of an entry that sits in a queue
+	static void rq_park(spu_thread& spu, bool v2 = false)
 	{
 		const u32 mode = vd1::live(vd1::lf::SP50);
 		const u32 want = vd1::live(vd1::lf::SP51);
@@ -4810,13 +4992,21 @@ namespace vd1_jq
 				break;
 			}
 
-			if (!all_counts_zero())
+			if (v2 ? rq_real_queued() != 0 : !all_counts_zero())
 			{
 				why = 12;
 				break;
 			}
 
 			now = get_system_time();
+
+			if (v2 && rq_watch_changed(now))
+			{
+				// Go round until the entry that has work is met: as many no-op runs as there are entries, and two more
+				t_r.rotate = rq_counts_sum() + 2;
+				why = 20;
+				break;
+			}
 
 			if (now - t0 >= bound)
 			{
@@ -4873,15 +5063,52 @@ namespace vd1_jq
 			t_r.c[8] += t_r.n;
 			t_r.c[18] += t_r.used;
 
-			if (all_counts_zero())
+			const bool can_park = !spu.mfc_size && !(spu.interrupts_enabled && spu.ch_events.load().mask);
+
+			if (vd1::live(vd1::lf::SP50) >= 4)
+			{
+				if (t_r.rotate)
+				{
+					// Going round after a queued entry's input changed: no park until that entry is met
+					t_r.rotate--;
+					t_r.c[21]++;
+				}
+				else if (rq_real_queued() == 0)
+				{
+					t_r.c[6]++;
+
+					if (can_park)
+					{
+						rq_park(spu, true);
+					}
+				}
+
+				// For the others this push is a no-op re-queue, unless its inputs are no longer what the run read (then it
+				// has work: not counted, so the count rises above the estimate and the parked SPUs wake)
+				if (rq_inputs_same() && rq_watch_register())
+				{
+					s_rq_est++;
+					t_r.c[22]++;
+				}
+				else
+				{
+					t_r.c[23]++;
+				}
+			}
+			else if (all_counts_zero())
 			{
 				t_r.c[6]++;
 
-				if (vd1::live(vd1::lf::SP50) >= 2 && !spu.mfc_size && !(spu.interrupts_enabled && spu.ch_events.load().mask))
+				if (vd1::live(vd1::lf::SP50) >= 2 && can_park)
 				{
 					rq_park(spu);
 				}
 			}
+		}
+		else
+		{
+			// A run that worked: it is what a going-round SPU was looking for
+			t_r.rotate = 0;
 		}
 
 		rq_flush();
