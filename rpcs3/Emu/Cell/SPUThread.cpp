@@ -1481,6 +1481,9 @@ void spu_thread::cpu_task()
 #endif
 	start_time = 0;
 
+	// vanillad1 (X529): VANILLAD1_SPU_PRIO, once a host thread
+	thread_ctrl::vd1_apply_spu_prio();
+
 	// Get next PC and SPU Interrupt status
 	pc = status_npc.load().npc;
 
