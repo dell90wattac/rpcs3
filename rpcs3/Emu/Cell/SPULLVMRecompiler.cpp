@@ -32,6 +32,9 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 bool vd1_ec_hook(spu_thread& spu, u32 pc);
 void vd1_ec_set_jit_fma(bool on);
 
+// vanillad1 (X531): three places in the JobQueue kernel's find (SP52); the host side lives in SPUThread.cpp
+void vd1_jq_site(spu_thread& spu, u32 which);
+
 #ifdef LLVM_AVAILABLE
 
 #include "Emu/CPU/CPUTranslator.h"
@@ -3367,6 +3370,18 @@ public:
 						call("spu_vd1_ec", &exec_vd1_ec, m_thread, m_ir->getInt32(m_pos));
 					}
 
+					// vanillad1 (X531): the JobQueue kernel's find, three places (SP52): a host call that only counts in this
+					// build (the places a hold will use: find's entry, its found exit, its not-found exit)
+					if (!m_interp_magn) [[likely]]
+					{
+						if (const u32 which = vd1_jq_site_at(func, start, end, m_pos)) [[unlikely]]
+						{
+							update_pc();
+							ensure_gpr_stores();
+							call("spu_vd1_jq", &exec_vd1_jq, m_thread, m_ir->getInt32(which));
+						}
+					}
+
 					switch (m_inst_attrs[(m_pos - start) / 4])
 					{
 					case inst_attr::putllc0:
@@ -4685,6 +4700,63 @@ public:
 		}
 
 		return false;
+	}
+
+	// vanillad1 (X531): SP52's three places in the JobQueue kernel's find. Registers and pc are in the context (as STOP).
+	static void exec_vd1_jq(spu_thread* _spu, u32 which)
+	{
+		vd1_jq_site(*_spu, which);
+	}
+
+	// vanillad1 (X531): 1 = find's entry, 2 = its found exit (the first instruction after the count's decrement returned),
+	// 3 = its not-found exit; 0 = none of them. The kernel image is linked at LS 0xA00; its precompiled copy sits at a
+	// guessed base of 0x4000 (the same position-independent code 0x3600 higher), so each place has two addresses, and
+	// the words decide (a job image at 0x4000 holds other code there).
+	u32 vd1_jq_site_at(const spu_program& func, u32 start, u32 end, u32 pos) const
+	{
+		struct place
+		{
+			u32 pc;
+			u32 words[4];
+		};
+
+		static constexpr place s_places[3]
+		{
+			{0x1ff8, {0x12002c92, 0x24ffc0d0, 0x040001d0, 0x24ff80d1}},
+			{0x212c, {0x34002923, 0x40800084, 0x340268a1, 0x3b9491a2}},
+			{0x216c, {0x40800004, 0x04000203, 0x3403c080, 0x1c380081}},
+		};
+
+		for (u32 p = 0; p < 3; p++)
+		{
+			if (pos != s_places[p].pc && pos != s_places[p].pc + 0x3600)
+			{
+				continue;
+			}
+
+			bool ok = true;
+
+			for (u32 i = 0; ok && i < 4; i++)
+			{
+				const u32 a = pos + 4 * i;
+
+				if (a < start || a >= end)
+				{
+					// The chunk ends here: the first word alone must be right
+					ok = i != 0;
+					break;
+				}
+
+				ok = static_cast<u32>(std::bit_cast<be_t<u32>>(func.data[(a - start) / 4])) == s_places[p].words[i];
+			}
+
+			if (ok)
+			{
+				return p + 1;
+			}
+		}
+
+		return 0;
 	}
 
 	static void exec_stop(spu_thread* _spu, u32 code)

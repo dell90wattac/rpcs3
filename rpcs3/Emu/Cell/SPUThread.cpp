@@ -4476,6 +4476,71 @@ namespace vd1_jq
 	static atomic_t<u64> s_rq[24]{};
 	static atomic_t<u64> s_rq_last_us{0};
 
+	// SP52 (X531): hold a polling job on the host until it has work. THIS BUILD: the check harness only (SP52=1, with
+	// SP49=1 and SP50=1: it reads the census's and the classifier's state). Nothing is held, nothing is changed.
+	// The three polling kinds re-queue themselves when a test on a few words of the game's memory says "no work yet"
+	// (read from the jobs' code; P, Q, S = the EA at entry+0x10, W(ea) = the word at ea):
+	//   edge_culling:      W(P + 4 x (W(P+0x400) & 0xff)) == 0 and W(P+0x408) == 0 and entry+0x18 == 0
+	//   sdsm:              Q[4] > W(Q[0]) or W(Q[0x24c]) != 0
+	//   deferred_lighting: W(S[0x48]) == 0 or W(S[0x74]) != 0
+	// The harness makes the host's version of that test for every run of these kinds, twice: from the bytes the run
+	// itself read (the classifier's kept ranges), and from memory at the run's first command (what a hold at the
+	// kernel's take would see), and compares both with what the run then did: a no-op re-queue, a re-queue after
+	// work, or an end without a push. "Hold, and the run stored or ended" by the run's own bytes is an error in the
+	// test; by the memory read it is the race a hold's wake has to catch (the word turned while the run started).
+	// It also counts, per parameter block: how many are live, how long one lives, how many runs and ends it has, how
+	// often its watched words change and turn the test to "work", and whether an SPU store was seen doing it (else
+	// the writer is a PPU or the RSX thread); and the hits of three hook sites in the kernel's find (the sites a hold
+	// will use: find's entry, its found exit, its not-found exit) with the registers they see.
+	// 10-s lines "vanillad1: jqhold 10s" (one a kind) and "vanillad1: jqhold sites 10s".
+	constexpr u32 hold_keys = 32;
+	constexpr u64 hold_stale_us = 4000; // a block not run for this long is over (its instances poll far more often)
+
+	struct hold_run
+	{
+		bool have;  // the entry was read at the run's first command
+		u8 direct;  // the test from memory then: 0 hold, 1 run, 2 not known
+		u32 param, mode;
+	};
+
+	struct hold_counters
+	{
+		u64 c[3][2][3][3]; // kind, source (0 the run's bytes, 1 memory at the start), test (hold, run, not known), outcome (no-op, worked, ended)
+		u64 site[6];       // find's entry, found exit, not-found exit; the found exit: after a data take, without one, registers sane
+		u64 n_flush;
+		bool take_pending; // a data take on this SPU not yet met by the found exit
+	};
+
+	struct hold_key
+	{
+		u32 kind, param; // kind 1..3, 0 = free
+		u64 t_first, t_last;
+		u32 runs, noops, ends;
+		u32 last_vals[3];
+		u8 last_test; // 2 = none yet
+		std::atomic<u32> w_ea[2], w_size[2];     // the watched ranges (read by the store probe without the lock)
+		std::atomic<u32> w_kind;                 // = kind, for the probe
+		std::atomic<u32> w_same, w_other;        // SPU stores into them since the block's last run: by its own kind, by others
+	};
+
+	static thread_local hold_run t_hr{};
+	static thread_local hold_counters t_hc{};
+	static hold_key s_hk[hold_keys]{};
+	static std::mutex s_hk_mutex;
+	static atomic_t<u32> s_hk_live{0};
+	// per kind, under the mutex: 0 blocks opened, 1 closed, 2 their life us, 3 their runs, 4 their ends, 5 most live at
+	// once, 6 their no-ops, 7 runs with no slot; 8 / 9 watched words changed with / without an SPU store by another
+	// kind seen, 10 / 11 the test turned from hold to run with / without one
+	static u64 s_hk_sum[3][12]{};
+	static atomic_t<u64> s_hk_store[3][4]{}; // SPU stores into a watched range by: the same kind, another polling kind, another job, the kernel
+	static atomic_t<u64> s_hc[3][2][3][3]{};
+	static atomic_t<u64> s_hsite[6]{};
+	static atomic_t<u64> s_hold_last_us{0};
+	static atomic_t<u32> s_hold_errors{0};
+
+	static void hold_direct(const spu_thread& spu);
+	static void hold_check(const spu_thread& spu, u32 outcome);
+
 	static void rq_reset()
 	{
 		t_r.kind = 0;
@@ -4485,6 +4550,7 @@ namespace vd1_jq
 		t_r.n = 0;
 		t_r.used = 0;
 		t_r.after = 0;
+		t_hr = {};
 	}
 
 	static void census_flush(bool force = false)
@@ -4643,6 +4709,13 @@ namespace vd1_jq
 		t_c.t_idle = 0;
 		t_c.zero_reads = 0;
 		t_r.c[19] += t_r.pushed && t_r.after > 0x88;
+
+		// X531 (SP52): a run of a polling kind that ended without a push
+		if (vd1::live(vd1::lf::SP52) && t_r.kind >= 1 && t_r.kind <= 3 && !t_r.pushed)
+		{
+			hold_check(spu, 2);
+		}
+
 		rq_reset();
 		census_flush();
 	}
@@ -4882,6 +4955,12 @@ namespace vd1_jq
 					v--;
 					return true;
 				});
+
+				// X531 (SP52): the host's test from memory, at the run's first command
+				if (vd1::live(vd1::lf::SP52))
+				{
+					hold_direct(spu);
+				}
 			}
 		}
 
@@ -5040,6 +5119,489 @@ namespace vd1_jq
 		t_r.last_end = static_cast<u8>(why - 10);
 	}
 
+	// SP52 (X531): a word the run itself read (from the classifier's kept ranges)
+	static bool hold_cap(u32 ea, u32& out)
+	{
+		for (u32 i = 0; i < t_r.n; i++)
+		{
+			if (ea >= t_r.ea[i] && ea - t_r.ea[i] + 4 <= t_r.size[i])
+			{
+				be_t<u32> v;
+				std::memcpy(&v, t_r.arena + t_r.at[i] + (ea - t_r.ea[i]), 4);
+				out = v;
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	// The same word from the game's memory now
+	static bool hold_mem(u32 ea, u32& out)
+	{
+		if (ea < 0x10000 || !vm::check_addr(ea, vm::page_readable, 4))
+		{
+			return false;
+		}
+
+		be_t<u32> v;
+		std::memcpy(&v, vm::base(ea), 4);
+		out = v;
+		return true;
+	}
+
+	// The host's no-work test for kind k (0 edge_culling, 1 sdsm, 2 deferred_lighting): 0 hold, 1 run, 2 not known.
+	// vals = the words it used, watch = the ranges {ea, size} whose change can turn it.
+	template <typename F>
+	static u32 hold_test(u32 k, u32 param, u32 mode, F&& word, u32* vals, u32 (*watch)[2])
+	{
+		if (k == 0)
+		{
+			// A ring of 256 item pointers at P, the claim index's byte in the word at P+0x400, "the producer is done" at P+0x408
+			u32 index = 0, item = 0, done = 0;
+
+			if (!word(param + 0x400, index))
+			{
+				return 2;
+			}
+
+			index &= 0xff;
+
+			if (!word(param + 4 * index, item))
+			{
+				return 2;
+			}
+
+			watch[0][0] = param;
+			watch[0][1] = 0x40c;
+			vals[0] = index;
+			vals[1] = item;
+
+			if (item)
+			{
+				return 1;
+			}
+
+			if (!word(param + 0x408, done))
+			{
+				return 2;
+			}
+
+			vals[2] = done;
+			return done == 0 && mode == 0 ? 0 : 1;
+		}
+
+		if (k == 1)
+		{
+			// Q[0] = the RSX label's EA, Q[4] = the sequence number it must reach, Q[0x24c] = the EA of a word that must be 0
+			u32 label_ea = 0, seq = 0, busy_ea = 0, label = 0, busy = 0;
+
+			if (!word(param, label_ea) || !word(param + 4, seq) || !word(param + 0x24c, busy_ea) || !word(label_ea, label) || !word(busy_ea, busy))
+			{
+				return 2;
+			}
+
+			watch[0][0] = label_ea;
+			watch[0][1] = 4;
+			watch[1][0] = busy_ea;
+			watch[1][1] = 4;
+			vals[0] = label;
+			vals[1] = busy;
+			vals[2] = seq;
+			return seq > label || busy != 0 ? 0 : 1;
+		}
+
+		// S[0x48] = the ready word's EA, S[0x74] = the EA of a word that must be 0
+		u32 ready_ea = 0, w74_ea = 0, ready = 0, w74 = 0;
+
+		if (!word(param + 0x48, ready_ea) || !word(param + 0x74, w74_ea) || !word(ready_ea, ready) || !word(w74_ea, w74))
+		{
+			return 2;
+		}
+
+		watch[0][0] = ready_ea;
+		watch[0][1] = 4;
+		watch[1][0] = w74_ea;
+		watch[1][1] = 4;
+		vals[0] = ready;
+		vals[1] = w74;
+		return ready == 0 || w74 != 0 ? 0 : 1;
+	}
+
+	// The run's first command: its entry (the kernel context's +0x94 is zeroed before the job's end is seen, so the
+	// entry's words are kept from here) and the test from memory
+	static void hold_direct(const spu_thread& spu)
+	{
+		const u32 e = spu._ref<u32>(0x3e94);
+
+		if (!e || e > 0x3ff70 || e % 16)
+		{
+			return;
+		}
+
+		t_hr.have = true;
+		t_hr.param = spu._ref<u32>(e + 0x10);
+		t_hr.mode = spu._ref<u32>(e + 0x18);
+
+		u32 vals[3]{}, watch[2][2]{};
+		t_hr.direct = static_cast<u8>(hold_test(t_r.kind - 1, t_hr.param, t_hr.mode, hold_mem, vals, watch));
+	}
+
+	static void hold_flush()
+	{
+		if (++t_hc.n_flush % 256)
+		{
+			return;
+		}
+
+		for (u32 k = 0; k < 3; k++)
+		{
+			for (u32 s = 0; s < 2; s++)
+			{
+				for (u32 p = 0; p < 3; p++)
+				{
+					for (u32 o = 0; o < 3; o++)
+					{
+						if (t_hc.c[k][s][p][o]) s_hc[k][s][p][o] += std::exchange(t_hc.c[k][s][p][o], 0);
+					}
+				}
+			}
+		}
+
+		for (u32 i = 0; i < 6; i++)
+		{
+			if (t_hc.site[i]) s_hsite[i] += std::exchange(t_hc.site[i], 0);
+		}
+
+		const u64 now = get_system_time();
+		const u64 last = s_hold_last_us.load();
+
+		if (!last)
+		{
+			s_hold_last_us.compare_and_swap(0, now);
+			return;
+		}
+
+		if (now - last < 10'000'000 || !s_hold_last_us.compare_and_swap_test(last, now))
+		{
+			return;
+		}
+
+		const double secs = (now - last) / 1e6;
+		static constexpr const char* names[3] = {"edge_culling", "sdsm", "deferred_lighting"};
+
+		for (u32 k = 0; k < 3; k++)
+		{
+			u64 c[2][3][3], sum[12], st[4];
+
+			for (u32 s = 0; s < 2; s++)
+			{
+				for (u32 p = 0; p < 3; p++)
+				{
+					for (u32 o = 0; o < 3; o++)
+					{
+						c[s][p][o] = s_hc[k][s][p][o].exchange(0);
+					}
+				}
+			}
+
+			{
+				std::lock_guard lock(s_hk_mutex);
+
+				for (u32 i = 0; i < 12; i++)
+				{
+					sum[i] = std::exchange(s_hk_sum[k][i], 0);
+				}
+			}
+
+			for (u32 i = 0; i < 4; i++)
+			{
+				st[i] = s_hk_store[k][i].exchange(0);
+			}
+
+			const double closed = sum[1] ? 1. * sum[1] : 1.;
+
+			spu_log.warning("vanillad1: jqhold 10s: SP52=%u %s: by the run's bytes: hold>no-op %llu, hold>worked %llu, hold>ended %llu, run>no-op %llu, run>worked %llu, run>ended %llu, not known %llu; by memory at the start: hold>no-op %llu, hold>worked %llu, hold>ended %llu, run>no-op %llu, run>worked %llu, run>ended %llu, not known %llu; blocks opened %llu, closed %llu (life %.0f us, runs %.1f, no-ops %.1f, ends %.1f a block), most live %llu, runs with no slot %llu; watched words changed %llu with another job's SPU store seen, %llu without; the test turned to work %llu with one, %llu without; SPU stores into the watched words: its own kind %llu, another polling kind %llu, another job %llu, the kernel %llu (%.1f s)",
+				vd1::live(vd1::lf::SP52), names[k],
+				c[0][0][0], c[0][0][1], c[0][0][2], c[0][1][0], c[0][1][1], c[0][1][2], c[0][2][0] + c[0][2][1] + c[0][2][2],
+				c[1][0][0], c[1][0][1], c[1][0][2], c[1][1][0], c[1][1][1], c[1][1][2], c[1][2][0] + c[1][2][1] + c[1][2][2],
+				sum[0], sum[1], sum[2] / closed, sum[3] / closed, sum[6] / closed, sum[4] / closed, sum[5], sum[7],
+				sum[8], sum[9], sum[10], sum[11], st[0], st[1], st[2], st[3], secs);
+		}
+
+		u64 site[6];
+
+		for (u32 i = 0; i < 6; i++)
+		{
+			site[i] = s_hsite[i].exchange(0);
+		}
+
+		spu_log.warning("vanillad1: jqhold sites 10s: find's entry %llu, found exit %llu (after a data take %llu, without one %llu, registers sane %llu), not-found exit %llu (%.1f s)",
+			site[0], site[1], site[3], site[4], site[5], site[2], secs);
+	}
+
+	// A run of a polling kind is over (outcome 0 a no-op re-queue, 1 a re-queue after it stored, 2 an end without a push)
+	static void hold_check(const spu_thread&, u32 outcome)
+	{
+		const u32 k = t_r.kind - 1;
+
+		if (k > 2 || outcome > 2)
+		{
+			return;
+		}
+
+		u32 vals[3]{}, watch[2][2]{};
+		const u32 by_bytes = t_hr.have && !t_r.overflow ? hold_test(k, t_hr.param, t_hr.mode, hold_cap, vals, watch) : 2;
+		const u32 by_mem = t_hr.have ? t_hr.direct : 2;
+
+		t_hc.c[k][0][by_bytes][outcome]++;
+		t_hc.c[k][1][by_mem][outcome]++;
+
+		if (by_bytes == 0 && outcome != 0 && s_hold_errors++ < 16)
+		{
+			spu_log.error("vanillad1: jqhold check: kind %u: the test said hold and the run %s: block 0x%x, mode %u, words 0x%x 0x%x 0x%x, ranges kept %u",
+				k, outcome == 1 ? "stored before its push" : "ended without a push", t_hr.param, t_hr.mode, vals[0], vals[1], vals[2], t_r.n);
+		}
+
+		if (t_hr.have)
+		{
+			std::lock_guard lock(s_hk_mutex);
+
+			const u64 now = get_system_time();
+			auto& sum = s_hk_sum[k];
+			hold_key* key = nullptr;
+			hold_key* spare = nullptr;
+			u32 live = 0, live_kind = 0;
+
+			for (auto& s : s_hk)
+			{
+				if (s.kind && now - s.t_last > hold_stale_us)
+				{
+					// Not run for a while: the block is over
+					auto& old = s_hk_sum[s.kind - 1];
+					old[1]++;
+					old[2] += s.t_last - s.t_first;
+					old[3] += s.runs;
+					old[4] += s.ends;
+					old[6] += s.noops;
+					s.w_kind = 0;
+					s.w_size[0] = 0;
+					s.w_size[1] = 0;
+					s.kind = 0;
+				}
+
+				if (!s.kind)
+				{
+					if (!spare) spare = &s;
+					continue;
+				}
+
+				live++;
+				live_kind += s.kind == k + 1;
+
+				if (s.kind == k + 1 && s.param == t_hr.param)
+				{
+					key = &s;
+				}
+			}
+
+			if (!key && spare)
+			{
+				key = spare;
+				key->kind = k + 1;
+				key->param = t_hr.param;
+				key->t_first = now;
+				key->runs = 0;
+				key->noops = 0;
+				key->ends = 0;
+				key->last_test = 2;
+				key->w_same = 0;
+				key->w_other = 0;
+				sum[0]++;
+				live++;
+				live_kind++;
+			}
+
+			s_hk_live = live;
+			sum[5] = std::max<u64>(sum[5], live_kind);
+
+			if (!key)
+			{
+				sum[7]++;
+			}
+			else
+			{
+				key->runs++;
+				key->noops += outcome == 0;
+				key->ends += outcome == 2;
+				key->t_last = now;
+
+				if (by_bytes != 2)
+				{
+					key->w_same = 0;
+					const bool other = key->w_other.exchange(0) != 0;
+
+					if (key->last_test != 2)
+					{
+						if (std::memcmp(key->last_vals, vals, sizeof(vals)) != 0) sum[other ? 8 : 9]++;
+						if (key->last_test == 0 && by_bytes == 1) sum[other ? 10 : 11]++;
+					}
+
+					std::memcpy(key->last_vals, vals, sizeof(vals));
+					key->last_test = static_cast<u8>(by_bytes);
+					key->w_ea[0] = watch[0][0];
+					key->w_size[0] = watch[0][1];
+					key->w_ea[1] = watch[1][0];
+					key->w_size[1] = watch[1][1];
+					key->w_kind = k + 1;
+				}
+			}
+		}
+
+		hold_flush();
+	}
+
+	// An SPU store that touches a live block's watched words (the table is read without the lock: a diagnostic)
+	static void hold_store_hit(const spu_thread& spu, hold_key& s, u32 kind)
+	{
+		const u32 img = spu.pc >= ls_job ? static_cast<u32>(spu._ref<u32>(ls_image_ea)) : 0;
+		u32 cls = 3;
+
+		if (img)
+		{
+			cls = img == rq_images[kind - 1] ? 0 : (img == rq_images[0] || img == rq_images[1] || img == rq_images[2]) ? 1 : 2;
+		}
+
+		s_hk_store[kind - 1][cls]++;
+		(cls == 0 ? s.w_same : s.w_other)++;
+	}
+
+	static void hold_store(const spu_thread& spu, u32 ea, u32 size)
+	{
+		if (!size)
+		{
+			return;
+		}
+
+		for (auto& s : s_hk)
+		{
+			const u32 kind = s.w_kind.load(std::memory_order_relaxed);
+
+			if (kind < 1 || kind > 3)
+			{
+				continue;
+			}
+
+			for (u32 i = 0; i < 2; i++)
+			{
+				const u32 wsz = s.w_size[i].load(std::memory_order_relaxed), wea = s.w_ea[i].load(std::memory_order_relaxed);
+
+				if (wsz && ea < wea + wsz && wea < ea + size)
+				{
+					hold_store_hit(spu, s, kind);
+					break;
+				}
+			}
+		}
+	}
+
+	// A conditional store that succeeded: only the watched bytes it really changed count
+	static void hold_store_line(const spu_thread& spu, u32 line, u32 lsa)
+	{
+		const u8* after = spu.ls + (lsa & 0x3ff80);
+		const u8* before = reinterpret_cast<const u8*>(spu.rdata);
+
+		for (auto& s : s_hk)
+		{
+			const u32 kind = s.w_kind.load(std::memory_order_relaxed);
+
+			if (kind < 1 || kind > 3)
+			{
+				continue;
+			}
+
+			for (u32 i = 0; i < 2; i++)
+			{
+				const u32 wsz = s.w_size[i].load(std::memory_order_relaxed), wea = s.w_ea[i].load(std::memory_order_relaxed);
+				const u32 lo = std::max(wea, line), hi = std::min(wea + wsz, line + 128);
+
+				if (wsz && lo < hi && std::memcmp(after + (lo - line), before + (lo - line), hi - lo) != 0)
+				{
+					hold_store_hit(spu, s, kind);
+					break;
+				}
+			}
+		}
+	}
+
+	// SP52: the store commands of any job's or the kernel's code (called before the command runs)
+	static void hold_probe(spu_thread& spu)
+	{
+		if (!s_hk_live)
+		{
+			return;
+		}
+
+		struct list_element
+		{
+			u8 sb;
+			u8 pad;
+			be_t<u16> ts;
+			be_t<u32> ea;
+		};
+
+		const auto& cmd = spu.ch_mfc_cmd;
+		const u32 c = cmd.cmd & ~0x1b; // without the barrier / fence, start and reverse bits
+
+		if (c == MFC_PUT_CMD)
+		{
+			hold_store(spu, cmd.eal, cmd.size);
+		}
+		else if (c == (MFC_PUT_CMD | MFC_LIST_MASK))
+		{
+			const auto item = spu._ptr<const list_element>(cmd.eal & 0x3fff8);
+
+			for (u32 i = 0; i < cmd.size / 8; i++)
+			{
+				hold_store(spu, item[i].ea, item[i].ts & 0x7fff);
+			}
+		}
+		else if (cmd.cmd == MFC_PUTLLUC_CMD || cmd.cmd == MFC_PUTQLLUC_CMD)
+		{
+			hold_store(spu, cmd.eal & -128, 128);
+		}
+	}
+
+	// SP52 (X531): the three sites in the kernel's find that a hold will use. This build only counts them and looks at
+	// the registers (SPULLVMRecompiler.cpp emits the call where the program's words are find's; pc and the registers are
+	// in the context then). 1 = find's entry, 2 = its found exit (after the count's decrement: r83 = the entry buffer,
+	// r82 -> the queue's EA in the kernel context), 3 = its not-found exit.
+	static void site(spu_thread& spu, u32 which)
+	{
+		if (!vd1::live(vd1::lf::SP52) || which < 1 || which > 3)
+		{
+			return;
+		}
+
+		t_hc.site[which - 1]++;
+
+		if (which == 2)
+		{
+			t_hc.site[std::exchange(t_hc.take_pending, false) ? 3 : 4]++;
+
+			const u32 l = spu.gpr[83]._u32[3], qp = spu.gpr[82]._u32[3];
+			bool sane = l >= 0x3000 && l <= 0x3ff70 && l % 16 == 0 && qp >= 0x3e50 && qp < 0x3e70 && qp % 4 == 0;
+
+			if (sane)
+			{
+				const u32 type = spu._ref<u32>(l + 8), q = spu._ref<u32>(qp);
+				sane = (type == 1 || type == 3) && q % 8 == 0 && q >= 0x10000 && vm::check_addr(q + 40);
+			}
+
+			t_hc.site[5] += sane;
+		}
+	}
+
 	// SP50: the job's code reaches the mutex for the first time in this run = its push starts here
 	static void rq_trigger(spu_thread& spu)
 	{
@@ -5047,6 +5609,12 @@ namespace vd1_jq
 
 		const u32 k = t_r.kind - 1;
 		const bool noop = !t_r.wrote && !t_r.overflow && t_r.n != 0;
+
+		// X531 (SP52): the host's test against what this run did
+		if (vd1::live(vd1::lf::SP52))
+		{
+			hold_check(spu, t_r.wrote ? 1 : 0);
+		}
 
 		t_r.c[k]++;
 		t_r.c[7] += t_r.overflow;
@@ -5124,6 +5692,12 @@ namespace vd1_jq
 	// comes through on_getllar and a PUTLLC counts by its result (on_putllc_ok)
 	static void on_mfc(spu_thread& spu)
 	{
+		// X531 (SP52): who stores into the polling blocks' watched words (any job, the kernel too)
+		if (vd1::live(vd1::lf::SP52))
+		{
+			hold_probe(spu);
+		}
+
 		if (spu.pc < ls_job || !t_c.t_take || !rq_kind(spu))
 		{
 			return;
@@ -5470,6 +6044,12 @@ namespace vd1_jq
 			park_clear();
 		}
 
+		// X531 (SP52): a conditional store that changed a polling block's watched words
+		if (vd1::live(vd1::lf::SP52) && s_hk_live)
+		{
+			hold_store_line(spu, line, lsa);
+		}
+
 		if (!data_take(spu, line, lsa))
 		{
 			return;
@@ -5478,6 +6058,7 @@ namespace vd1_jq
 		t_s.load_line = 0;
 		t_q.takes++;
 		t_p.take_line = line;
+		t_hc.take_pending = true; // X531: find's found exit comes next on this SPU
 
 		if (vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50))
 		{
@@ -5513,6 +6094,12 @@ namespace vd1_jq
 			flush_dly();
 		}
 	}
+}
+
+// vanillad1 (X531): called by the LLVM recompiler's code at three places in the JobQueue kernel's find (SP52)
+void vd1_jq_site(spu_thread& spu, u32 which)
+{
+	vd1_jq::site(spu, which);
 }
 
 bool spu_thread::do_putllc(const spu_mfc_cmd& args)
