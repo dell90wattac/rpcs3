@@ -339,6 +339,10 @@ public:
 	// vanillad1 (X466.5): called once by an in-play compile worker (SPUW.n, RSX.Wn) as it starts; does nothing at 0
 	static void vd1_apply_compile_prio();
 
+	// vanillad1 (X529): VANILLAD1_SPU_PRIO (0 stock, 1, 2): the calling SPU thread takes the lower priority, once
+	static u32 vd1_spu_prio();
+	static void vd1_apply_spu_prio();
+
 	// Sets the preferred affinity mask for this thread
 	static void set_thread_affinity_mask(u64 mask);
 

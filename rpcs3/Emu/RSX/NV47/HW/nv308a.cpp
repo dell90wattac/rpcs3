@@ -4,6 +4,10 @@
 
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
+#include "Emu/vd1_live.h" // vanillad1 (X531): SP55
+
+// vanillad1 (X531, SP55): an inline word has landed in main memory: SPUs asleep on a held job look again (SPUThread.cpp)
+void vd1_jq_wake();
 
 #include "context_accessors.define.h"
 
@@ -115,6 +119,13 @@ namespace rsx
 				{
 					// May overlap
 					std::memmove(dst, src, data_length);
+
+					// vanillad1 (X531, SP55): the lighting ready word and sdsm's label are such single words: the SPU jobs
+					// that wait for them are held on the host, and the SPUs asleep there look again now that it has landed
+					if (count == 1 && vd1::live(vd1::lf::SP55)) [[unlikely]]
+					{
+						vd1_jq_wake();
+					}
 				}
 				else
 				{

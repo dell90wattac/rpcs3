@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Emu/vd1_live.h" // vanillad1 (X531): SP55
 #include "Utilities/JIT.h"
 #include "Utilities/StrUtil.h"
 #include "util/serialization.hpp"
@@ -3841,9 +3842,21 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 	return false;
 }
 
+// vanillad1 (X531, SP55): a stwcx that succeeded on a word the held SPU jobs' sleepers watch (SPUThread.cpp)
+void vd1_jq_ppu_store(u32 addr);
+
 extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value)
 {
-	return ppu_store_reservation<u32>(ppu, addr, reg_value);
+	const bool ok = ppu_store_reservation<u32>(ppu, addr, reg_value);
+
+	// vanillad1 (X531, SP55): a push to a job queue, an item for the culling ring, the edge mask (the abort word was
+	// cleared just before): the SPUs asleep at the JobQueue kernel's find look again
+	if (ok && vd1::live(vd1::lf::SP55)) [[unlikely]]
+	{
+		vd1_jq_ppu_store(addr);
+	}
+
+	return ok;
 }
 
 extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value)

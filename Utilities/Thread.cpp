@@ -3899,6 +3899,69 @@ void thread_ctrl::vd1_apply_compile_prio()
 	sig_log.notice("vanillad1: compile prio: this worker at %s%s", mode == 1 ? "below normal" : "lowest", ok ? "" : " (the call failed)");
 }
 
+// vanillad1 (X529): the guest's SPU threads below the game's other threads. Measured 2026-12-01 with the priority set
+// from outside on a running game: three of the job system's job kinds poll by re-queuing themselves, so the six SPU
+// threads are always runnable; on a host short of cores the PPU threads and the RSX thread then queue behind them.
+// Windows held to 4 cores: below normal +21.9 %, lowest +25.0 % at an outdoor spot, +12.5 % in a fight, +0.8 % with all
+// cores free. Steam Deck (Linux): nice 10 +5.7 %, the idle class +9.0 % (the graphics thread's wait for a CPU 2.06 ->
+// 0.57 s of every 10 s). VANILLAD1_SPU_PRIO, read once: 0 / unset (or anything else) = stock.
+// 1 = Windows below normal, Linux nice 10. 2 = Windows lowest, Linux SCHED_IDLE (a waking normal thread preempts an
+// idle-class thread at once; nice only changes the shares). No guest state is touched: it is the host's scheduler only.
+u32 thread_ctrl::vd1_spu_prio()
+{
+	static const u32 s_mode = []() -> u32
+	{
+		const char* env = std::getenv("VANILLAD1_SPU_PRIO");
+		const u32 mode = env && *env >= '1' && *env <= '2' && !env[1] ? static_cast<u32>(*env - '0') : 0u;
+		sig_log.notice("vanillad1: spu prio: VANILLAD1_SPU_PRIO=%u (0 stock, 1 below normal / nice 10, 2 lowest / idle class)", mode);
+		return mode;
+	}();
+	return s_mode;
+}
+
+void thread_ctrl::vd1_apply_spu_prio()
+{
+	// spu_thread::cpu_task runs again on the same host thread at every start of the guest thread: once is enough
+	static thread_local bool s_done = false;
+
+	if (s_done)
+	{
+		return;
+	}
+
+	s_done = true;
+
+	const u32 mode = vd1_spu_prio();
+
+	if (!mode)
+	{
+		return;
+	}
+
+#ifdef _WIN32
+	const bool ok = !!SetThreadPriority(GetCurrentThread(), mode == 1 ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_LOWEST);
+#elif defined(__linux__)
+	const id_t tid = static_cast<id_t>(syscall(SYS_gettid));
+	bool ok = false;
+
+	if (mode == 2)
+	{
+		// 5 = SCHED_IDLE (the macro needs _GNU_SOURCE); it needs no privilege. On a refusal: the weakest nice instead
+		struct sched_param param{};
+		ok = sched_setscheduler(static_cast<pid_t>(tid), 5, &param) == 0 || setpriority(PRIO_PROCESS, tid, 19) == 0;
+	}
+	else
+	{
+		ok = setpriority(PRIO_PROCESS, tid, 10) == 0;
+	}
+#else
+	set_native_priority(-1);
+	const bool ok = true;
+#endif
+
+	sig_log.notice("vanillad1: spu prio: this SPU thread at mode %u%s", mode, ok ? "" : " (the call failed)");
+}
+
 u64 thread_ctrl::get_process_affinity_mask()
 {
 	static const u64 mask = []() -> u64
