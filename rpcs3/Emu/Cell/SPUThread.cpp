@@ -4459,6 +4459,7 @@ namespace vd1_jq
 		u32 n, used;
 		u32 after;     // bytes it PUT after its push started (the push itself: the 0x80-byte entry and an 8-byte link)
 		u32 rotate;    // SP50=4: no-op runs this SPU still goes through without a park (it looks for an entry whose input changed)
+		u32 w_pc, w_cmd, w_ea; // X531: the run's first store before its push (for the harness's error line)
 		u32 ea[rq_max_reads];
 		u16 size[rq_max_reads];
 		u16 at[rq_max_reads];
@@ -4551,7 +4552,8 @@ namespace vd1_jq
 	// there on it is the stock path. The host writes nothing to the game's shared memory: to the game a held entry is
 	// a job that is taking long (pending still counts it; these entries carry no counter).
 	//   SP53: which kinds are held, bits: 1 edge_culling, 2 sdsm, 4 deferred_lighting (0 = none: stock).
-	//   SP54: the safety net in us (0 = 5000): an entry held longer is handed over anyway and its run decides.
+	//   SP54: the safety net in us (0 = 20000): an entry held longer is handed over anyway and its run decides.
+	//         (Build A's count: a frame's sdsm and deferred_lighting entries wait 10-16 ms for their words.)
 	//   SP55: an SPU that finds no job (find's not-found exit, every queue's count 0) sleeps on the host for at most
 	//         this many us (0 = no sleep: stock). It is woken when a queue's count rises (a PPU push: its stwcx on the
 	//         count; an SPU push: its PUTLLC), when the RSX lands an inline word (the lighting ready word, sdsm's
@@ -4566,10 +4568,19 @@ namespace vd1_jq
 
 	struct held_entry
 	{
-		u32 kind; // 1..3 (rq_images index + 1), 0 = free
-		u32 queue, param, mode;
-		u64 t_held;
+		// Written under the mutex; kind, param, mode and t_held are also read without it (a first look at every find's
+		// entry: what it finds is looked at again under the mutex before anything is handed over)
+		std::atomic<u32> kind; // 1..3 (rq_images index + 1), 0 = free
+		std::atomic<u32> param, mode;
+		std::atomic<u64> t_held;
+		u32 queue;
 		u8 entry[0x80];
+	};
+
+	struct held_view
+	{
+		u32 kind, param, mode;
+		u64 t_held;
 	};
 
 	// Counter indices: a kind's twelve at 12 x (kind - 1), then the common ones
@@ -5434,8 +5445,15 @@ namespace vd1_jq
 
 		if (by_bytes == 0 && outcome != 0 && s_hold_errors++ < 16)
 		{
-			spu_log.error("vanillad1: jqhold check: kind %u: the test said hold and the run %s: block 0x%x, mode %u, words 0x%x 0x%x 0x%x, ranges kept %u",
-				k, outcome == 1 ? "stored before its push" : "ended without a push", t_hr.param, t_hr.mode, vals[0], vals[1], vals[2], t_r.n);
+			std::string ranges;
+
+			for (u32 i = 0; i < t_r.n && i < 8; i++)
+			{
+				fmt::append(ranges, " 0x%x:%u", t_r.ea[i], t_r.size[i]);
+			}
+
+			spu_log.error("vanillad1: jqhold check: kind %u: the test said hold and the run %s: block 0x%x, mode %u, words 0x%x 0x%x 0x%x, by memory at its start %u, ranges kept %u:%s; its first store: pc 0x%x cmd 0x%x ea 0x%x",
+				k, outcome == 1 ? "stored before its push" : "ended without a push", t_hr.param, t_hr.mode, vals[0], vals[1], vals[2], by_mem, t_r.n, ranges, t_r.w_pc, t_r.w_cmd, t_r.w_ea);
 		}
 
 		if (t_hr.have)
@@ -5729,8 +5747,13 @@ namespace vd1_jq
 
 	// Why a held entry may go now: 0 its test says work, 1 the safety net, 2 its kind is switched off, 3 its test
 	// could not be made; 4 = it stays
-	static u32 held_why(const held_entry& e, u32 mask, u64 net, u64 now)
+	static u32 held_why(const held_view& e, u32 mask, u64 net, u64 now)
 	{
+		if (e.kind < 1 || e.kind > 3)
+		{
+			return 4;
+		}
+
 		if (!(mask & (1u << (e.kind - 1))))
 		{
 			return 2;
@@ -5749,13 +5772,38 @@ namespace vd1_jq
 			return 3;
 		}
 
-		return now - e.t_held > net ? 1 : 4;
+		return now > e.t_held && now - e.t_held > net ? 1 : 4;
 	}
 
 	static u64 held_net()
 	{
 		const u32 set = vd1::live(vd1::lf::SP54);
-		return set ? std::min<u32>(set, 1'000'000) : 5000;
+		return set ? std::min<u32>(set, 1000000) : 20000;
+	}
+
+	static held_view held_look(const held_entry& e)
+	{
+		return {e.kind.load(std::memory_order_relaxed), e.param.load(std::memory_order_relaxed), e.mode.load(std::memory_order_relaxed), e.t_held.load(std::memory_order_relaxed)};
+	}
+
+	// Without the mutex: the oldest held entry that may go now (its index), or -1
+	static s32 held_first(u32 mask, u64 net, u64 now)
+	{
+		s32 best = -1;
+		u64 best_t = ~u64{0};
+
+		for (u32 i = 0; i < held_max; i++)
+		{
+			const held_view v = held_look(s_held[i]);
+
+			if (v.kind && v.t_held < best_t && held_why(v, mask, net, now) != 4)
+			{
+				best = static_cast<s32>(i);
+				best_t = v.t_held;
+			}
+		}
+
+		return best;
 	}
 
 	// Any wake source: the sleepers look again
@@ -5904,12 +5952,12 @@ namespace vd1_jq
 				return false;
 			}
 
-			slot->kind = kind;
 			slot->queue = spu._ref<u32>(qp);
 			slot->param = param;
 			slot->mode = mode;
 			slot->t_held = get_system_time();
 			std::memcpy(slot->entry, spu._ptr<u8>(l), 0x80);
+			slot->kind = kind; // last: the looks without the mutex go by it
 			s_held_n++;
 		}
 
@@ -5959,29 +6007,16 @@ namespace vd1_jq
 		u32 kind = 0, why = 0;
 		u64 held_us = 0;
 
+		// A first look without the mutex (this place is passed tens of thousands of times a second by SPUs that find
+		// nothing): only an entry that may go is then looked at again under it
+		if (const s32 first = held_first(mask, net, t0); first >= 0)
 		{
 			std::lock_guard lock(s_held_mutex);
 			held_session();
-			held_entry* best = nullptr;
-			u32 best_why = 0;
+			held_entry* best = &s_held[first];
+			const u32 best_why = held_why(held_look(*best), mask, net, t0);
 
-			for (auto& e : s_held)
-			{
-				if (!e.kind)
-				{
-					continue;
-				}
-
-				const u32 w = held_why(e, mask, net, t0);
-
-				if (w != 4 && (!best || e.t_held < best->t_held))
-				{
-					best = &e;
-					best_why = w;
-				}
-			}
-
-			if (best)
+			if (best_why != 4)
 			{
 				// Only an SPU whose kernel lists the entry's queue takes it
 				bool listed = false;
@@ -5997,11 +6032,12 @@ namespace vd1_jq
 				}
 				else
 				{
+					const u64 since = best->t_held;
 					std::memcpy(spu._ptr<u8>(l), best->entry, 0x80);
 					spu._ref<u32>(0x3e90) = best->queue;
 					kind = best->kind;
 					why = best_why;
-					held_us = t0 > best->t_held ? t0 - best->t_held : 0;
+					held_us = t0 > since ? t0 - since : 0;
 					best->kind = 0;
 					s_held_n--;
 				}
@@ -6115,19 +6151,7 @@ namespace vd1_jq
 				return false;
 			}
 
-			const u32 mask = vd1::live(vd1::lf::SP53);
-			const u64 net = held_net();
-			std::lock_guard lock(s_held_mutex);
-
-			for (auto& e : s_held)
-			{
-				if (e.kind && held_why(e, mask, net, now) != 4)
-				{
-					return true;
-				}
-			}
-
-			return false;
+			return held_first(vd1::live(vd1::lf::SP53), held_net(), now) >= 0;
 		};
 
 		const u64 bound = std::min<u32>(bound_set, 20000);
@@ -6402,6 +6426,13 @@ namespace vd1_jq
 		default:
 		{
 			// A PUT, a list PUT, PUTLLUC, PUTQLLUC, a signal, SDCRZ: the run changes shared memory
+			if (!t_r.wrote)
+			{
+				t_r.w_pc = spu.pc;
+				t_r.w_cmd = cmd.cmd;
+				t_r.w_ea = cmd.eal;
+			}
+
 			t_r.wrote = true;
 			break;
 		}
@@ -6675,6 +6706,13 @@ namespace vd1_jq
 		// X529 (SP50): a conditional store that changed the line, by the job's own code before its push: not a no-op run
 		if (vd1::live(vd1::lf::SP50) && spu.pc >= ls_job && t_c.t_take && !t_r.pushed && std::memcmp(spu.ls + (lsa & 0x3ff80), spu.rdata, 128) != 0)
 		{
+			if (!t_r.wrote)
+			{
+				t_r.w_pc = spu.pc;
+				t_r.w_cmd = MFC_PUTLLC_CMD;
+				t_r.w_ea = line;
+			}
+
 			t_r.wrote = true;
 		}
 
