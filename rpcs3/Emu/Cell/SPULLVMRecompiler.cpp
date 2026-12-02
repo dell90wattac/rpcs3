@@ -32,8 +32,8 @@ const extern spu_decoder<spu_iflag> g_spu_iflag;
 bool vd1_ec_hook(spu_thread& spu, u32 pc);
 void vd1_ec_set_jit_fma(bool on);
 
-// vanillad1 (X531): three places in the JobQueue kernel's find (SP52); the host side lives in SPUThread.cpp
-void vd1_jq_site(spu_thread& spu, u32 which);
+// vanillad1 (X531): three places in the JobQueue kernel's find (SP52 / SP53 / SP55); the host side lives in SPUThread.cpp
+bool vd1_jq_site(spu_thread& spu, u32 which);
 
 #ifdef LLVM_AVAILABLE
 
@@ -3370,8 +3370,9 @@ public:
 						call("spu_vd1_ec", &exec_vd1_ec, m_thread, m_ir->getInt32(m_pos));
 					}
 
-					// vanillad1 (X531): the JobQueue kernel's find, three places (SP52): a host call that only counts in this
-					// build (the places a hold will use: find's entry, its found exit, its not-found exit)
+					// vanillad1 (X531): the JobQueue kernel's find, three places: its entry (a held entry is handed over), its
+					// found exit (a polling entry with no work is held), its not-found exit (the SPU sleeps). SP52 counts,
+					// SP53 holds, SP55 sleeps; all 0 = one flag test each
 					if (!m_interp_magn) [[likely]]
 					{
 						if (const u32 which = vd1_jq_site_at(func, start, end, m_pos)) [[unlikely]]
@@ -4702,10 +4703,15 @@ public:
 		return false;
 	}
 
-	// vanillad1 (X531): SP52's three places in the JobQueue kernel's find. Registers and pc are in the context (as STOP).
+	// vanillad1 (X531): the three places in the JobQueue kernel's find. Registers and pc are in the context (as STOP).
+	// True = the host moved the pc (a held entry handed over at find's entry: pc at find's return address; an entry held
+	// at the found exit: pc at find's next try): leave through the dispatcher, as the edge cull hook does.
 	static void exec_vd1_jq(spu_thread* _spu, u32 which)
 	{
-		vd1_jq_site(*_spu, which);
+		if (vd1_jq_site(*_spu, which))
+		{
+			spu_runtime::g_escape(_spu);
+		}
 	}
 
 	// vanillad1 (X531): 1 = find's entry, 2 = its found exit (the first instruction after the count's decrement returned),
