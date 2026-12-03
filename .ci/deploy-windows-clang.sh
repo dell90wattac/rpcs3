@@ -19,6 +19,15 @@ MSYS2_USR_BIN=$(cygpath -w /usr/bin)
 echo "Installing dependencies of: ./bin/rpcs3.exe (MSYS2 dir is '$MSYS2_CLANG_BIN', usr dir is '$MSYS2_USR_BIN')"
 cmake -DMSYS2_CLANG_BIN="$MSYS2_CLANG_BIN" -DMSYS2_USR_BIN="$MSYS2_USR_BIN" -Dexe=./bin/rpcs3.exe -P ../buildfiles/cmake/CopyRuntimeDependencies.cmake
 
+# vanillad1 (X536): a clang PGO entry records what it is (VD1_PGO_INFO) beside the exe; the instrumented one also
+# renames the exe (VD1_EXE_NAME) so it can never pass for a play build. Both unset = upstream's package.
+if [ -n "$VD1_PGO_INFO" ] && [ -f "$VD1_PGO_INFO" ]; then
+    cp -- "$VD1_PGO_INFO" ./bin/clang_pgo_build.txt
+fi
+if [ -n "$VD1_EXE_NAME" ]; then
+    mv -- ./bin/rpcs3.exe "./bin/$VD1_EXE_NAME"
+fi
+
 # Prepare compatibility and SDL database for packaging
 mkdir ./bin/config
 mkdir ./bin/config/input_configs

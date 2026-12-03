@@ -54,7 +54,15 @@ cmake ..                                               \
     -DRUN_RPCS3_TESTS=OFF                              \
     -G Ninja
 
-ninja; build_status=$?;
+# vanillad1 (X536): the clang PGO entries keep ninja's output in a file (the workflow reads clang's profile warnings
+# from it); unset = upstream's plain ninja
+if [ -n "$VD1_NINJA_LOG" ]; then
+    ninja > "$VD1_NINJA_LOG" 2>&1 || { tail -n 300 "$VD1_NINJA_LOG"; exit 1; }
+    tail -n 5 "$VD1_NINJA_LOG"
+    build_status=0
+else
+    ninja; build_status=$?;
+fi
 
 cd ..
 
