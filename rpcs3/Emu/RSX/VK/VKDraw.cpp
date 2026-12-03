@@ -2418,6 +2418,102 @@ void VKGSRender::end()
 		}
 	}
 
+	// vanillad1: X535 LADDER (live SP57=N, 1-6; re/notes/X535/design.md, a test build's switch that breaks the picture on
+	// purpose): every draw runs end()'s steps up to rung N, then is dropped, so the RSX thread's own counters read the real
+	// cost of the steps past the rung. 1 = here, 2 = after the analysis, 3 = after the texture env, 4 = after the program,
+	// 5 = after the program env, 6 = after the barriers and the texture binds (before the geometry). Every draw, not only the
+	// expensive ones: a draw dropped half way leaves units marked loaded with no descriptor written, and only a draw that
+	// passes the rung would bind them; with every draw stopped at the same rung none does. A dropped draw leaves what
+	// OFFSCREEN's skip (SP48, above) leaves. A change of rung (on, off, another rung) marks everything dirty once, so the
+	// draw after it is a full stock draw.
+	const u32 vd1_rung = vd1::live(vd1::lf::SP57);
+	{
+		static u32 s_vd1_last_rung = 0; // RSX thread only
+		if (vd1_rung != s_vd1_last_rung) [[unlikely]]
+		{
+			s_vd1_last_rung = vd1_rung;
+			m_samplers_dirty.store(true);
+			m_graphics_state |= rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
+				rsx::pipeline_state::fragment_texture_state_dirty | rsx::pipeline_state::vertex_texture_state_dirty;
+			m_textures_dirty.fill(true);
+			m_vertex_textures_dirty.fill(true);
+			if (m_program)
+			{
+				// as begin() does when a pipeline bit is dirty
+				m_prev_program = m_program;
+				m_program = nullptr;
+			}
+		}
+	}
+
+	struct vd1_ladder_stats_t
+	{
+		u64 dropped[7] = {};
+		u64 last_us = 0;
+	};
+	static vd1_ladder_stats_t s_vd1_ladder; // RSX thread only
+
+	// The drop at rung N. barriers_done: the rung is past stock's write barriers, its texture binds and the release of the
+	// temporaries (rung 6); before it, they are done here as stock does them, so a draw that draws nothing leaves the same.
+	const auto vd1_ladder_drop = [&](u32 rung, bool barriers_done)
+	{
+		if (!m_program && (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits))
+		{
+			m_program = m_prev_program;
+		}
+
+		if (!barriers_done)
+		{
+			if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil))
+			{
+				ds->write_barrier(*m_current_command_buffer);
+
+				if (m_graphics_state.test(rsx::zeta_address_cyclic_barrier) &&
+					ds->current_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+				{
+					ds->change_layout(*m_current_command_buffer, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+					ds->reset_surface_counters();
+					invalidate_render_pass();
+				}
+			}
+
+			for (auto& rtt : m_rtts.m_bound_render_targets)
+			{
+				if (auto surface = std::get<1>(rtt))
+				{
+					surface->write_barrier(*m_current_command_buffer);
+				}
+			}
+
+			m_graphics_state.clear(rsx::zeta_address_cyclic_barrier);
+			m_texture_cache.release_uncached_temporary_subresources();
+		}
+
+		execute_nop_draw();
+		m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
+
+		auto& s = s_vd1_ladder;
+		s.dropped[rung]++;
+		if (const u64 now = get_system_time(); now - s.last_us >= 10'000'000)
+		{
+			if (s.last_us)
+			{
+				rsx_log.notice("vanillad1: LADDER 10s: SP57=%u draws dropped at rung 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu",
+					vd1_rung, s.dropped[1], s.dropped[2], s.dropped[3], s.dropped[4], s.dropped[5], s.dropped[6]);
+			}
+			s = {};
+			s.last_us = now;
+		}
+
+		rsx::thread::end();
+	};
+
+	if (vd1_rung == 1) [[unlikely]]
+	{
+		vd1_ladder_drop(1, false);
+		return;
+	}
+
 	// vanillad1: X527.17f PSTAGE (live SP20=1): the per-draw program stage's ceiling for a memo. Counted per draw: which
 	// dirty bits made the stage run (analyse_current_rsx_pipeline's prefetches, load_program's lookup), its cycles, and
 	// whether its result (the pipeline and both programs) came out the same as the last draw's: a stage that ran and
@@ -2432,6 +2528,12 @@ void VKGSRender::end()
 	analyse_current_rsx_pipeline();
 	if (vd1_ph.self) vd1_ph.st[1] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 
+	if (vd1_rung == 2) [[unlikely]] // vanillad1: X535 LADDER
+	{
+		vd1_ladder_drop(2, false);
+		return;
+	}
+
 	const u64 vd1_ps_t1 = vd1_ps ? utils::get_tsc() : 0;
 
 	m_frame_stats.setup_time += m_profiler.duration();
@@ -2439,6 +2541,12 @@ void VKGSRender::end()
 	load_texture_env();
 	if (vd1_ph.self) vd1_ph.st[2] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
+
+	if (vd1_rung == 3) [[unlikely]] // vanillad1: X535 LADDER
+	{
+		vd1_ladder_drop(3, false);
+		return;
+	}
 
 	const u64 vd1_ps_t2 = vd1_ps ? utils::get_tsc() : 0;
 	const bool vd1_ps_ok = load_program();
@@ -2459,10 +2567,22 @@ void VKGSRender::end()
 		return;
 	}
 
+	if (vd1_rung == 4) [[unlikely]] // vanillad1: X535 LADDER
+	{
+		vd1_ladder_drop(4, false);
+		return;
+	}
+
 	// Load program execution environment
 	load_program_env();
 	if (vd1_ph.self) vd1_ph.st[4] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.setup_time += m_profiler.duration();
+
+	if (vd1_rung == 5) [[unlikely]] // vanillad1: X535 LADDER
+	{
+		vd1_ladder_drop(5, false);
+		return;
+	}
 
 	// vanillad1: X527.14b HOVER (live SP2): could this draw's state overwrite the whole surface? (no blend, alpha test, KIL,
 	// depth or stencil test; every colour channel written; scissor and viewport covering the clip). The geometry is not known
@@ -2612,6 +2732,12 @@ void VKGSRender::end()
 	m_texture_cache.release_uncached_temporary_subresources();
 	if (vd1_ph.self) vd1_ph.st[6] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
+
+	if (vd1_rung >= 6) [[unlikely]] // vanillad1: X535 LADDER (6 and above: the last rung)
+	{
+		vd1_ladder_drop(6, true);
+		return;
+	}
 
 	u32 sub_index = 0;               // RSX subdraw ID
 	m_current_draw.subdraw_id = 0;   // Host subdraw ID. Invalid RSX subdraws do not increment this value
