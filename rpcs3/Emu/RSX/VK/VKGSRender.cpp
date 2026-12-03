@@ -3213,10 +3213,9 @@ void VKGSRender::vd1_prec_apply(const vd1_prec_ctx_t& ctx, const vd1_prec_val_t&
 		m_pipeline_properties = t.props[v.props_slot].props;
 		m_vd1_prec_props_id = v.props_id;
 	}
-	if (path & 8)
-	{
-		m_vd1_pg_decoded = true; // X527.14n PGSAME: the properties were built again
-	}
+	// vanillad1: X536 merge (review): stock's step always ends with m_vd1_pg_decoded false (the PGSAME block at its end);
+	// a hit leaves the same, so the next stock lookup sees what it would after a stock step
+	m_vd1_pg_decoded = false;
 	m_vd1_pg_valid = false; // PGSAME's previous lookup is not this one
 
 	m_program = v.pipe;
