@@ -20,7 +20,8 @@ namespace vd1
 	X(SP1) X(SP2) X(SP3) X(SP4) X(SP5) X(SP6) X(SP7) X(SP8) X(SP9) X(SP10) X(SP11) X(SP12) X(SP13) X(SP14) X(SP15) X(SP16) \
 	X(SP17) X(SP18) X(SP19) X(SP20) X(SP21) X(SP22) X(SP23) X(SP24) X(SP25) X(SP26) X(SP27) X(SP28) X(SP29) X(SP30) X(SP31) X(SP32) \
 	X(SP33) X(SP34) X(SP35) X(SP36) X(SP37) X(SP38) X(SP39) X(SP40) X(SP41) X(SP42) X(SP43) X(SP44) \
-	X(SP45) X(SP46) X(SP47) X(SP48) X(SP49) X(SP50) X(SP51) X(SP52) X(SP53) X(SP54) X(SP55) X(SP56)
+	X(SP45) X(SP46) X(SP47) X(SP48) X(SP49) X(SP50) X(SP51) X(SP52) X(SP53) X(SP54) X(SP55) X(SP56) \
+	X(SP57) X(SP58) X(SP59)
 
 	enum class lf : u32
 	{
@@ -32,7 +33,9 @@ namespace vd1
 
 	// vanillad1 (X527.19): 128 since p32 (64 before). The block grows from 2,048 to 3,072 bytes, inside the same 4 KiB page,
 	// so tools/live.py maps either build; flags end at +64 + 128 * 4 = 576, under the names at +1024.
-	inline constexpr u32 live_max_flags = 128;
+	// vanillad1 (X535): 160 since p34 (the 128 were all used): flags end at +64 + 160 * 4 = 704, under the names at +1024; the
+	// block is 1024 + 160 * 16 = 3,584 bytes, still inside its 4 KiB page (tools/live.py maps the whole section)
+	inline constexpr u32 live_max_flags = 160;
 	static_assert(static_cast<u32>(lf::count) <= live_max_flags);
 
 	// Never null: points at static storage until the block is mapped (before main)

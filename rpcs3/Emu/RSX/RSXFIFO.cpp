@@ -1637,6 +1637,47 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X535 METHODTIME (live SP59=1, with SP41): the handler times SPLIT samples (one word in 8, the draw's begin /
+	// end apart) added up by method; with SPLIT's line every 10 s, the 24 largest. Counting only.
+	struct vd1_mtime_t
+	{
+		u64 tsc[0x4000];
+		u32 words[0x4000];
+	};
+
+	static vd1_mtime_t& vd1_mtime()
+	{
+		static vd1_mtime_t s{}; // RSX thread only
+		return s;
+	}
+
+	static void vd1_mtime_log(f64 secs, f64 ms_per_tick)
+	{
+		auto& m = vd1_mtime();
+		std::vector<u32> regs;
+		for (u32 r = 0; r < 0x4000; ++r)
+		{
+			if (m.words[r]) regs.push_back(r);
+		}
+		if (regs.empty())
+		{
+			return;
+		}
+		std::sort(regs.begin(), regs.end(), [&](u32 a, u32 b) { return m.tsc[a] > m.tsc[b]; });
+		std::string top, name;
+		for (usz i = 0; i < regs.size() && i < 24; ++i)
+		{
+			const u32 r = regs[i];
+			const auto got = rsx::get_method_name(r, name);
+			// x8: one handled word in 8 is timed
+			fmt::append(top, " | %s %.2f ms/s (%u timed)", std::string(got.second.empty() ? std::string_view(name) : got.second),
+				static_cast<f64>(m.tsc[r]) * ms_per_tick / secs * 8., m.words[r]);
+		}
+		rsx_log.notice("vanillad1: METHODTIME 10s: SP59=%u, other handlers by method, ms a second (sampled x8), %u methods:%s",
+			vd1::live(vd1::lf::SP59), ::size32(regs), top);
+		std::memset(static_cast<void*>(&m), 0, sizeof(m));
+	}
+
 	// vanillad1: X527.18 SPLIT: a run_FIFO call that dispatched methods ends; the line every 10 s
 	static void vd1_split_run_done(u64 t0)
 	{
@@ -1668,6 +1709,8 @@ namespace rsx
 			static_cast<f64>(c.acquires) / secs, static_cast<f64>(c.releases) / secs, static_cast<f64>(c.references) / secs,
 			static_cast<f64>(c.reports) / secs, static_cast<f64>(c.transfers) / secs, static_cast<f64>(c.flips) / secs, c.queue_words, c.queue_differ);
 
+		vd1_mtime_log(secs, ms_per_tick); // vanillad1: X535 METHODTIME (SP59): empty unless SP59 was on in the window
+
 		c.fifo_tsc = c.end_tsc = c.other_tsc_sampled = c.words = c.sampled_words = c.index_tsc = c.vertex_tsc = 0;
 		c.acquires = c.releases = c.references = c.reports = c.transfers = c.flips = c.queue_words = c.queue_differ = 0;
 		c.last_log_us = now;
@@ -1678,6 +1721,8 @@ namespace rsx
 		// vanillad1: X527.18 SPLIT (live SP41): this call's start; recorded only when it reaches the end of a dispatch (idle returns are not)
 		const u32 vd1_split = vd1::live(vd1::lf::SP41);
 		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
+		const bool vd1_mtime_on = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X535 METHODTIME (with SP41)
+		const bool vd1_tcdrop = vd1::live(vd1::lf::SP58) != 0;    // vanillad1: X535 the constant uploads dropped
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -2305,6 +2350,14 @@ namespace rsx
 				}
 			}
 
+			// vanillad1: X535 (live SP58=1, a test build's switch that breaks the picture on purpose): a transform-constant word is
+			// stepped over before its decode and its handler (whose batch copy and constant patching then never run), so
+			// SPLIT's other handlers read the real cost of the per-object constant uploads. The GPU reads stale constants.
+			if (vd1_tcdrop && reg >= NV4097_SET_TRANSFORM_CONSTANT && reg < NV4097_SET_TRANSFORM_CONSTANT + 32) [[unlikely]]
+			{
+				continue;
+			}
+
 			m_ctx->register_state->decode(reg, value);
 
 			if (auto method = methods[reg])
@@ -2327,7 +2380,17 @@ namespace rsx
 					{
 						const u64 d = utils::get_tsc() - t0;
 						if (draw) c.end_tsc += d;
-						else { c.other_tsc_sampled += d; c.sampled_words++; }
+						else
+						{
+							c.other_tsc_sampled += d;
+							c.sampled_words++;
+							if (vd1_mtime_on) [[unlikely]] // vanillad1: X535 METHODTIME (SP59)
+							{
+								auto& mt = vd1_mtime();
+								mt.tsc[reg & 0x3fff] += d;
+								mt.words[reg & 0x3fff]++;
+							}
+						}
 					}
 				}
 				else
