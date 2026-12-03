@@ -2763,12 +2763,626 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 	}
 }
 
+// vanillad1: X536 PREC (live SP60: 1 use, 2 check; VKGSRender.h, re/notes/X536/builder1.md): the program record. A draw that
+// stock sends down load_program's whole step (pipeline bits or the config bit set, no compiled program bound, or another
+// topology / restart flag) builds a key from identities made where the content is first read (the fragment program's
+// candidate in prefetch_fragment_program, the vertex program's E20 entry, the decoded state interned here, each referenced
+// unit's inputs interned) and the words load_program's step reads; a hit writes everything the step would leave and runs
+// none of it. Exact by construction: every identity names fixed content (never reused while an entry lives), and where
+// stock reads something the step itself does not recompute (the state left by the previous lookup, the fragment program's
+// fields when get_current_fragment_program does not run, the units' old dimension bits) the key holds it. Never stored: no
+// pipeline, an interpreter, a pipeline still compiling (the program cache's miss flag). Nothing a record names is freed while
+// it lives: programs and pipelines are elements of the program cache's maps, never moved, replaced or erased until clear(),
+// which empties the record (m_vd1_clear_gen). SP60=2 runs stock after the lookup and compares every field it would write.
+namespace
+{
+	enum vd1_prec_stat : u32
+	{
+		vd1p_steps, vd1p_hits, vd1p_misses, vd1p_stores, vd1p_no_fp, vd1p_no_vp, vd1p_no_state, vd1p_vtex, vd1p_early, vd1p_gone,
+		vd1p_skip, vd1p_refused, vd1p_cmp, vd1p_diff,
+		vd1p_f0 // + 0 pipeline, 1 vertex program, 2 fragment program, 3 state, 4 fp ctrl, 5 fp texcoord / mrt / two-sided,
+		        // 6 fp texture state, 7 fp texture parameters, 8 vp state, 9 state bits, 10 binding tables
+	};
+	constexpr u32 vd1p_fields = 11;
+
+	// The pipeline state compared and hashed byte for byte, all but cs.pAttachments (a pointer into the object itself, rebased
+	// on every copy). Not stock's operator== (it skips the attachments past the count and the multisample state at one
+	// sample): an identity names the exact bytes stock would leave. Every copy is a memcpy of a memset start (graphics_pipeline_state).
+	usz vd1_props_ptr_offset()
+	{
+		static const usz s_off = []()
+		{
+			const vk::pipeline_props p{};
+			return static_cast<usz>(reinterpret_cast<const u8*>(&p.state.cs.pAttachments) - reinterpret_cast<const u8*>(&p));
+		}();
+		return s_off;
+	}
+
+	static_assert(sizeof(vk::pipeline_props) % 8 == 0);
+
+	u64 vd1_props_hash(const vk::pipeline_props& p)
+	{
+		const u8* b = reinterpret_cast<const u8*>(&p);
+		const usz skip = vd1_props_ptr_offset();
+		u64 h = 0xcbf29ce484222325ull;
+		for (usz off = 0; off < sizeof(vk::pipeline_props); off += 8)
+		{
+			if (off == skip) continue;
+			u64 v;
+			std::memcpy(&v, b + off, sizeof(v));
+			h = (h ^ v) * 0x100000001b3ull;
+		}
+		h ^= h >> 29;
+		return h ? h : 1;
+	}
+
+	bool vd1_props_same(const vk::pipeline_props& a, const vk::pipeline_props& b)
+	{
+		const u8* x = reinterpret_cast<const u8*>(&a);
+		const u8* y = reinterpret_cast<const u8*>(&b);
+		const usz skip = vd1_props_ptr_offset();
+		return std::memcmp(x, y, skip) == 0 &&
+			std::memcmp(x + skip + sizeof(void*), y + skip + sizeof(void*), sizeof(vk::pipeline_props) - skip - sizeof(void*)) == 0;
+	}
+
+	// 2 bits per unit (texture_dimensions' layout)
+	u32 vd1_ext2(u32 mask)
+	{
+		u32 r = 0;
+		for (u32 i = 0; i < 16; i++)
+		{
+			if (mask & (1u << i)) r |= 3u << (i * 2);
+		}
+		return r;
+	}
+
+	// The m_graphics_state bits load_program's step touches, and what it leaves in them (key word 0: bit 0 the fragment
+	// program pipeline bits, 3 the config bit, 5 the previous program an interpreter in async_with_interpreter mode)
+	constexpr u32 vd1_prec_bits_mask =
+		static_cast<u32>(rsx::pipeline_state::invalidate_pipeline_bits) | static_cast<u32>(rsx::pipeline_state::pipeline_config_dirty) |
+		static_cast<u32>(rsx::pipeline_state::fragment_texture_state_dirty) | static_cast<u32>(rsx::pipeline_state::zeta_address_is_cyclic) |
+		static_cast<u32>(rsx::pipeline_state::zeta_address_cyclic_barrier) | static_cast<u32>(rsx::pipeline_state::transform_constants_dirty) |
+		static_cast<u32>(rsx::pipeline_state::fragment_constants_dirty);
+
+	u32 vd1_prec_predict(u32 g0, u32 path, bool zeta_cyclic, bool any_written)
+	{
+		u32 g = g0 & ~static_cast<u32>(rsx::pipeline_state::invalidate_pipeline_bits);
+		if (path & 1)
+		{
+			// get_current_fragment_program
+			if (any_written) g |= static_cast<u32>(rsx::pipeline_state::fragment_texture_state_dirty);
+			const bool was = !!(g0 & static_cast<u32>(rsx::pipeline_state::zeta_address_is_cyclic));
+			g &= ~static_cast<u32>(rsx::pipeline_state::zeta_address_is_cyclic);
+			if (zeta_cyclic) g |= static_cast<u32>(rsx::pipeline_state::zeta_address_is_cyclic);
+			if (was && !zeta_cyclic) g |= static_cast<u32>(rsx::pipeline_state::zeta_address_cyclic_barrier);
+		}
+		if (path & 8)
+		{
+			g &= ~static_cast<u32>(rsx::pipeline_state::pipeline_config_dirty);
+		}
+		if (path & 32)
+		{
+			// async_with_interpreter: from the interpreter back to a compiled program
+			g |= static_cast<u32>(rsx::pipeline_state::transform_constants_dirty) | static_cast<u32>(rsx::pipeline_state::fragment_constants_dirty);
+		}
+		return g;
+	}
+
+	bool vd1_slot_same(const rsx::fragment_program_texture_config::TIU_slot& a, const rsx::fragment_program_texture_config::TIU_slot& b)
+	{
+		// the fields get_current_fragment_program writes: scale and bias, remap, control; the clamp range only with its bit
+		if (std::memcmp(a.scale, b.scale, sizeof(a.scale) + sizeof(a.bias)) != 0 || a.remap != b.remap || a.control != b.control)
+		{
+			return false;
+		}
+		return !(a.control & (1u << rsx::texture_control_bits::CLAMP_TEXCOORDS_BIT)) ||
+			std::memcmp(a.clamp_min, b.clamp_min, sizeof(a.clamp_min) + sizeof(a.clamp_max)) == 0;
+	}
+
+	void vd1_slot_copy(rsx::fragment_program_texture_config::TIU_slot& dst, const rsx::fragment_program_texture_config::TIU_slot& src)
+	{
+		std::memcpy(dst.scale, src.scale, sizeof(dst.scale) + sizeof(dst.bias)); // scale and bias together, as stock copies them
+		dst.remap = src.remap;
+		dst.control = src.control;
+		if (src.control & (1u << rsx::texture_control_bits::CLAMP_TEXCOORDS_BIT))
+		{
+			std::memcpy(dst.clamp_min, src.clamp_min, sizeof(dst.clamp_min) + sizeof(dst.clamp_max));
+		}
+	}
+}
+
+u32 VKGSRender::vd1_prec_intern(const vk::pipeline_props& props, u32* slot)
+{
+	auto& t = *m_vd1_prec;
+	const u64 h = vd1_props_hash(props);
+	const u32 set = static_cast<u32>((h >> 7) & 255);
+	u32 pick = 4;
+	for (u32 w = 0; w < 4; w++)
+	{
+		const auto& e = t.props[set * 4 + w];
+		if (e.id && e.hash == h && vd1_props_same(e.props, props))
+		{
+			*slot = set * 4 + w;
+			return e.id;
+		}
+		if (!e.id && pick == 4) pick = w;
+	}
+	if (pick == 4) pick = t.props_way[set]++ & 3;
+
+	if (t.next_props_id >= 0xffffff00u) [[unlikely]]
+	{
+		// The identities wrap: every record and every interned state is dropped and the numbering starts again
+		t.tag.fill(0);
+		for (auto& p : t.props) p.id = 0;
+		t.next_props_id = 1;
+		m_vd1_prec_props_id = 0;
+		m_vd1_prec_wraps++;
+	}
+
+	auto& e = t.props[set * 4 + pick];
+	e.id = t.next_props_id++;
+	e.hash = h;
+	e.props = props;
+	*slot = set * 4 + pick;
+	return e.id;
+}
+
+void VKGSRender::vd1_prec_tick(u32 mode)
+{
+	static u64 s_last_us = 0; // RSX thread only
+	const u64 now = get_system_time();
+	if (!s_last_us)
+	{
+		s_last_us = now;
+		return;
+	}
+	if (now - s_last_us < 10'000'000)
+	{
+		return;
+	}
+	s_last_us = now;
+
+	const auto& s = m_vd1_prec_stats;
+	rsx_log.notice("vanillad1: PREC 10s: SP60=%u record steps %llu: hits %llu, misses %llu, stores %llu, not stored (no pipeline yet, "
+		"interpreter) %llu; not keyed: fp identity %llu, vp identity %llu, state identity %llu, vertex textures %llu; stock's own "
+		"\"nothing changed\" %llu, a bound program with config and pipeline bits %llu; entries whose state slot was reused %llu; "
+		"fp candidates: hits %u, misses %u, analysis different %u; unit identities kept %u, interned %u",
+		mode, s[vd1p_steps], s[vd1p_hits], s[vd1p_misses], s[vd1p_stores], s[vd1p_refused], s[vd1p_no_fp], s[vd1p_no_vp],
+		s[vd1p_no_state], s[vd1p_vtex], s[vd1p_early], s[vd1p_skip], s[vd1p_gone],
+		m_vd1_prec_fp_stats[0], m_vd1_prec_fp_stats[1], m_vd1_prec_fp_stats[2], m_vd1_prec_unit_stats[0], m_vd1_prec_unit_stats[1]);
+	if (mode == 2)
+	{
+		const u64* f = &s[vd1p_f0];
+		rsx_log.notice("vanillad1: PREC 10s: SP60=2 check: compared %llu, different %llu (pipeline %llu, vertex program %llu, "
+			"fragment program %llu, state %llu, fp ctrl %llu, fp texcoord / mrt / two-sided %llu, fp texture state %llu, "
+			"fp texture parameters %llu, vp state %llu, state bits %llu, binding tables %llu)",
+			s[vd1p_cmp], s[vd1p_diff], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10]);
+	}
+
+	for (auto& v : m_vd1_prec_stats) v = 0;
+	for (auto& v : m_vd1_prec_fp_stats) v = 0;
+	for (auto& v : m_vd1_prec_unit_stats) v = 0;
+}
+
+// The record step, before stock's: true = a hit was written (load_program returns true); false = stock runs, with what this
+// step decoded and compared (ctx), and vd1_prec_end runs after it
+bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topology, VkBool32 restart, u32 mode, bool async_interpreter)
+{
+	ctx.active = true;
+	ctx.gstate0 = m_graphics_state.load();
+
+	if (!m_vd1_prec) [[unlikely]]
+	{
+		m_vd1_prec = std::make_unique<vd1_prec_table_t>();
+		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
+		m_vd1_prec_epoch = vd1_prec_epoch();
+		m_vd1_prec_props_id = 0;
+	}
+	else if (m_vd1_prec_clear_gen != m_prog_buffer->m_vd1_clear_gen || m_vd1_prec_epoch != vd1_prec_epoch()) [[unlikely]]
+	{
+		// The program cache was cleared (its elements and pipelines are gone) or the identities wrapped: all dropped
+		m_vd1_prec->tag.fill(0);
+		for (auto& p : m_vd1_prec->props) p.id = 0;
+		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
+		m_vd1_prec_epoch = vd1_prec_epoch();
+		m_vd1_prec_props_id = 0;
+	}
+	ctx.wraps = m_vd1_prec_wraps;
+
+	auto& st = m_vd1_prec_stats;
+	if ((++st[vd1p_steps] & 255) == 0)
+	{
+		vd1_prec_tick(mode); // the clock read once in 256 steps
+	}
+
+	const u32 g = ctx.gstate0;
+	const bool fdirty = !!(g & static_cast<u32>(rsx::pipeline_state::fragment_program_dirty));
+	const bool vdirty = !!(g & static_cast<u32>(rsx::pipeline_state::vertex_program_dirty));
+	const bool xdirty = !!(g & static_cast<u32>(rsx::pipeline_state::xform_instancing_state_dirty));
+	const bool cdirty = !!(g & static_cast<u32>(rsx::pipeline_state::pipeline_config_dirty));
+	const bool bound = m_program && !m_shader_interpreter.is_interpreter(m_program);
+
+	if (cdirty && bound && (fdirty || vdirty || xdirty))
+	{
+		// stock runs get_current_*_program before its "nothing changed" compare: left to stock (rare: begin() drops the
+		// program when a pipeline bit is set; these bits were set after it, by the analysis)
+		st[vd1p_skip]++;
+		return false;
+	}
+
+	// Stock's render pass check, moved in front of get_current_*_program (which neither read the render pass key nor change
+	// the programmable-blending bit it tests: an export bit they keep); stock's own check after a miss then finds it done
+	if (!!(current_fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) !=
+		vk::renderpass_has_input_attachments(m_current_renderpass_key))
+	{
+		invalidate_render_pass();
+	}
+
+	if (cdirty)
+	{
+		// Stock's decode, its inputs as stock passes them (none is written by get_current_*_program)
+		const vk::vertex_input_assembly_state vertex_state{ topology, restart };
+		m_vd1_prec_decoded = vk::decode_rsx_state(
+			m_ctx,
+			vertex_state,
+			m_rtts.m_bound_depth_stencil.second,
+			backend_config,
+			static_cast<u8>(m_draw_buffers.size()),
+			u8((m_current_renderpass_key >> 16) & 0xF),
+			m_device->get_depth_bounds_support(),
+			!!(current_fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING));
+		m_vd1_prec_decoded.renderpass_key = m_current_renderpass_key;
+		ctx.decoded = true;
+
+		if (bound)
+		{
+			// stock's own compare, made once (stock's step reads ctx.early)
+			ctx.early = (m_pipeline_properties == m_vd1_prec_decoded) ? 1 : 2;
+			if (ctx.early == 1)
+			{
+				st[vd1p_early]++;
+				return false;
+			}
+		}
+	}
+
+	// The key (VKGSRender.h vd1_prec_key_t, 40 words, unused words 0)
+	auto& k = ctx.key;
+	std::memset(k.w, 0, sizeof(k.w));
+	k.w[0] = (fdirty ? 1u : 0u) | (vdirty ? 2u : 0u) | (xdirty ? 4u : 0u) | (cdirty ? 8u : 0u) | (async_interpreter ? 16u : 0u) |
+		((async_interpreter && m_shader_interpreter.is_interpreter(m_prev_program)) ? 32u : 0u);
+	k.w[1] = m_vd1_prec_fp_ident;
+	k.w[2] = m_vd1_prec_vp_ident;
+	if (!k.w[1])
+	{
+		st[vd1p_no_fp]++;
+		return false;
+	}
+	if (!k.w[2])
+	{
+		st[vd1p_no_vp]++;
+		return false;
+	}
+
+	if (cdirty)
+	{
+		// the decoded state's identity (topology, restart flag and render pass key are inside it)
+		u32 slot = 0;
+		k.w[3] = vd1_prec_intern(m_vd1_prec_decoded, &slot);
+	}
+	else
+	{
+		// the state the previous step left, and the three fields stock writes into it
+		k.w[3] = m_vd1_prec_props_id;
+		k.w[4] = static_cast<u32>(topology);
+		k.w[5] = static_cast<u32>(restart);
+		k.w[6] = static_cast<u32>(m_current_renderpass_key);
+		k.w[7] = static_cast<u32>(m_current_renderpass_key >> 32);
+	}
+	if (!k.w[3])
+	{
+		st[vd1p_no_state]++;
+		return false;
+	}
+
+	// what get_current_vertex_program leaves (ctrl, output mask, texture state), from its inputs
+	if (!vd1_prec_vp_post(&k.w[8]))
+	{
+		st[vd1p_vtex]++;
+		return false;
+	}
+
+	if (fdirty)
+	{
+		// get_current_fragment_program's inputs: its registers and state (6 words), each referenced unit's identity (16), and
+		// the old dimension bits of the referenced units it does not write (it clears a unit's other bits, not these)
+		vd1_prec_fp_inputs(&k.w[12]);
+		vd1_prec_unit_ids(&k.w[18]);
+		const u32 ref = current_fp_metadata.referenced_textures_mask;
+		const u32 written = vd1_prec_fp_written_mask();
+		k.w[34] = current_fp_texture_state.texture_dimensions & vd1_ext2(ref & ~written);
+	}
+	else
+	{
+		// the fragment program's fields as they are (get_current_fragment_program does not run; the searches read them)
+		const auto& f = current_fragment_program;
+		k.w[12] = f.ctrl;
+		k.w[13] = f.texcoord_control_mask;
+		k.w[14] = (f.two_sided_lighting ? 1u : 0u) | (f.mrt_buffers_count << 8);
+		k.w[15] = f.texture_state.texture_dimensions;
+		k.w[16] = u32{f.texture_state.redirected_textures} | (u32{f.texture_state.shadow_textures} << 16);
+		k.w[17] = f.texture_state.multisampled_textures;
+	}
+
+	u64 h = 0xcbf29ce484222325ull;
+	for (const u32 v : k.w) h = (h ^ v) * 0x100000001b3ull;
+	h ^= h >> 31;
+	if (!h) h = 1;
+	ctx.hash = h;
+	ctx.keyed = true;
+
+	auto& t = *m_vd1_prec;
+	const u32 set = static_cast<u32>(h & 1023);
+	u32 found = umax, empty = umax;
+	for (u32 w = 0; w < 4; w++)
+	{
+		const u32 i = set * 4 + w;
+		if (t.tag[i] == h && std::memcmp(t.key[i].w, k.w, sizeof(k.w)) == 0)
+		{
+			found = i;
+			break;
+		}
+		if (!t.tag[i] && empty == umax) empty = i;
+	}
+
+	if (found != umax)
+	{
+		const auto& v = t.val[found];
+		ctx.slot = found;
+		if (t.props[v.props_slot].id != v.props_id)
+		{
+			// the state it left was evicted from the intern table: a miss, the store replaces this entry
+			st[vd1p_gone]++;
+			return false;
+		}
+
+		st[vd1p_hits]++;
+		if (mode == 1)
+		{
+			vd1_prec_apply(ctx, v);
+			return true;
+		}
+		ctx.hit = true; // check mode: stock runs, vd1_prec_end compares
+		return false;
+	}
+
+	st[vd1p_misses]++;
+	ctx.slot = empty != umax ? empty : set * 4 + (t.way[set]++ & 3);
+	return false;
+}
+
+// A hit: what stock's step would leave, written (get_current_*_program's fields and bits, the state, both programs and the
+// pipeline, the hint as the searches leave it, the miss flag, PGSAME's memory dropped, FPMRU / VPHINT's note, the binding
+// tables). Not repeated: the debug overlay's lookup counts, PHASE's timers, a depth texture's error line.
+void VKGSRender::vd1_prec_apply(const vd1_prec_ctx_t& ctx, const vd1_prec_val_t& v)
+{
+	const u32 path = ctx.key.w[0];
+	auto& t = *m_vd1_prec;
+
+	// get_current_vertex_program (the values the key holds; unchanged ones when it would not run)
+	current_vertex_program.ctrl = ctx.key.w[8];
+	current_vertex_program.output_mask = ctx.key.w[9];
+	current_vertex_program.texture_state.texture_dimensions = ctx.key.w[10];
+	current_vertex_program.texture_state.multisampled_textures = static_cast<u16>(ctx.key.w[11]);
+
+	if (path & 1)
+	{
+		// get_current_fragment_program
+		auto& f = current_fragment_program;
+		f.ctrl = v.fp_ctrl;
+		f.texcoord_control_mask = v.fp_texcoord;
+		f.mrt_buffers_count = v.fp_mrt;
+		f.two_sided_lighting = v.fp_two_sided;
+		f.texture_state = v.fp_tex_state;
+
+		const u32 ref = v.ref_mask;
+		const u32 ref2 = vd1_ext2(ref);
+		auto& s = current_fp_texture_state;
+		s.texture_dimensions = (s.texture_dimensions & ~ref2) | (v.fp_unit_state.texture_dimensions & ref2);
+		s.redirected_textures = static_cast<u16>((s.redirected_textures & ~ref) | (v.fp_unit_state.redirected_textures & ref));
+		s.shadow_textures = static_cast<u16>((s.shadow_textures & ~ref) | (v.fp_unit_state.shadow_textures & ref));
+		s.multisampled_textures = static_cast<u16>((s.multisampled_textures & ~ref) | (v.fp_unit_state.multisampled_textures & ref));
+
+		for (u32 i = 0; i < 16; i++)
+		{
+			if (v.written_mask & (1u << i)) vd1_slot_copy(f.texture_params.slots_[i], v.params[i]);
+		}
+	}
+
+	const u32 bits = vd1_prec_predict(ctx.gstate0, path, v.zeta_cyclic, v.written_mask != 0);
+	m_graphics_state.clear(vd1_prec_bits_mask);
+	m_graphics_state |= bits & vd1_prec_bits_mask;
+
+	// the state the lookup left (validated); copied only when it is not already the one in place
+	if (m_vd1_prec_props_id != v.props_id)
+	{
+		m_pipeline_properties = t.props[v.props_slot].props;
+		m_vd1_prec_props_id = v.props_id;
+	}
+	if (path & 8)
+	{
+		m_vd1_pg_decoded = true; // X527.14n PGSAME: the properties were built again
+	}
+	m_vd1_pg_valid = false; // PGSAME's previous lookup is not this one
+
+	m_program = v.pipe;
+	m_vertex_prog = v.vp;
+	m_fragment_prog = v.fp;
+	rsx::program_cache_hint_t::cache_vertex_program(&m_program_cache_hint, current_vertex_program, const_cast<VKVertexProgram*>(v.vp));
+	rsx::program_cache_hint_t::cache_fragment_program(&m_program_cache_hint, current_fragment_program, const_cast<VKFragmentProgram*>(v.fp));
+	m_prog_buffer->vd1_note_record_hit();
+	vd1_prog_note(v.vp, v.fp); // X527 FPMRU / VPHINT: what the lookup found
+
+	std::tie(m_vs_binding_table, m_fs_binding_table) = get_binding_table();
+}
+
+// After stock's step: the state it left interned (the next step's key reads its identity); a miss stored, a check compared
+void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in both; check mode's ctx.hit compares*/)
+{
+	auto& t = *m_vd1_prec;
+	auto& st = m_vd1_prec_stats;
+
+	// check mode: the record's state against stock's, before the intern below can evict the record's slot
+	const bool props_diff = ctx.keyed && ctx.hit && ctx.wraps == m_vd1_prec_wraps &&
+		(t.props[t.val[ctx.slot].props_slot].id != t.val[ctx.slot].props_id ||
+		!vd1_props_same(m_pipeline_properties, t.props[t.val[ctx.slot].props_slot].props));
+
+	u32 post_slot = 0;
+	m_vd1_prec_props_id = vd1_prec_intern(m_pipeline_properties, &post_slot);
+
+	if (!ctx.keyed || ctx.wraps != m_vd1_prec_wraps)
+	{
+		return;
+	}
+
+	const u32 path = ctx.key.w[0];
+	const bool fdirty = !!(path & 1);
+	const u32 written = fdirty ? vd1_prec_fp_written_mask() : 0u;
+
+	if (ctx.hit)
+	{
+		// SP60=2: every field the record would have written, against what stock wrote
+		const auto& v = t.val[ctx.slot];
+		bool d[vd1p_fields] = {};
+		d[0] = m_program != v.pipe;
+		d[1] = m_vertex_prog != v.vp;
+		d[2] = m_fragment_prog != v.fp;
+		d[3] = props_diff;
+		if (fdirty)
+		{
+			const auto& f = current_fragment_program;
+			const auto& s = current_fp_texture_state;
+			const u32 ref = v.ref_mask;
+			const u32 ref2 = vd1_ext2(ref);
+			d[4] = f.ctrl != v.fp_ctrl;
+			d[5] = f.texcoord_control_mask != v.fp_texcoord || f.mrt_buffers_count != v.fp_mrt || f.two_sided_lighting != v.fp_two_sided;
+			d[6] = !(f.texture_state == v.fp_tex_state) || ref != static_cast<u32>(current_fp_metadata.referenced_textures_mask) ||
+				((s.texture_dimensions ^ v.fp_unit_state.texture_dimensions) & ref2) ||
+				((s.redirected_textures ^ v.fp_unit_state.redirected_textures) & ref) ||
+				((s.shadow_textures ^ v.fp_unit_state.shadow_textures) & ref) ||
+				((s.multisampled_textures ^ v.fp_unit_state.multisampled_textures) & ref);
+			d[7] = written != static_cast<u32>(v.written_mask);
+			for (u32 i = 0; i < 16 && !d[7]; i++)
+			{
+				if (written & (1u << i)) d[7] = !vd1_slot_same(f.texture_params.slots_[i], v.params[i]);
+			}
+		}
+		d[8] = current_vertex_program.ctrl != ctx.key.w[8] || current_vertex_program.output_mask != ctx.key.w[9] ||
+			current_vertex_program.texture_state.texture_dimensions != ctx.key.w[10] ||
+			static_cast<u32>(current_vertex_program.texture_state.multisampled_textures) != ctx.key.w[11];
+		const u32 bits = vd1_prec_predict(ctx.gstate0, path, v.zeta_cyclic, v.written_mask != 0);
+		d[9] = ((bits ^ m_graphics_state.load()) & vd1_prec_bits_mask) != 0;
+		d[10] = !m_program || m_shader_interpreter.is_interpreter(m_program) || !v.vp || !v.fp ||
+			m_vs_binding_table != &v.vp->binding_table || m_fs_binding_table != &v.fp->binding_table;
+
+		st[vd1p_cmp]++;
+		bool any = false;
+		for (u32 i = 0; i < vd1p_fields; i++)
+		{
+			st[vd1p_f0 + i] += d[i];
+			any = any || d[i];
+		}
+		st[vd1p_diff] += any;
+		return; // the entry stays as stored: a field that keeps differing keeps being counted
+	}
+
+	// A miss: stored only for a compiled pipeline found whole (not null, not the interpreter, not still compiling)
+	if (!m_program || m_shader_interpreter.is_interpreter(m_program) || !m_vertex_prog || !m_fragment_prog ||
+		m_prog_buffer->check_cache_missed())
+	{
+		st[vd1p_refused]++;
+		return;
+	}
+
+	auto& v = t.val[ctx.slot];
+	v.pipe = m_program;
+	v.vp = m_vertex_prog;
+	v.fp = m_fragment_prog;
+	v.props_id = m_vd1_prec_props_id;
+	v.props_slot = post_slot;
+	if (fdirty)
+	{
+		const auto& f = current_fragment_program;
+		v.fp_ctrl = f.ctrl;
+		v.fp_texcoord = f.texcoord_control_mask;
+		v.fp_mrt = f.mrt_buffers_count;
+		v.fp_two_sided = f.two_sided_lighting;
+		v.zeta_cyclic = m_graphics_state.test(rsx::zeta_address_is_cyclic);
+		v.ref_mask = static_cast<u16>(current_fp_metadata.referenced_textures_mask);
+		v.written_mask = static_cast<u16>(written);
+		v.fp_tex_state = f.texture_state;
+		v.fp_unit_state = current_fp_texture_state;
+		for (u32 i = 0; i < 16; i++)
+		{
+			if (written & (1u << i)) v.params[i] = f.texture_params.slots_[i];
+		}
+	}
+	else
+	{
+		v.written_mask = 0;
+		v.ref_mask = 0;
+		v.zeta_cyclic = false;
+	}
+	t.key[ctx.slot] = ctx.key;
+	t.tag[ctx.slot] = ctx.hash;
+	st[vd1p_stores]++;
+}
+
 bool VKGSRender::load_program()
 {
 	const auto shadermode = g_cfg.video.shadermode.get();
 
 	// TODO: EXT_dynamic_state should get rid of this sillyness soon (kd)
 	const auto vertex_state = vk::decode_vertex_input_assembly_state();
+
+	// vanillad1: X536 rungs 41-43 (SP57; re/notes/X536/design.md): at the rung's point load_program sets m_vd1_rung_stop and
+	// returns true; end() (VKDraw.cpp) drops the draw. Every return of this function while the rung is 41-43 stops (a draw
+	// that needs none of the step passes the rung's point trivially). At a stop the pipeline bits this call found set
+	// (invalidate_pipeline_bits, pipeline_config_dirty) are set again, so the next full draw runs the step again (end() reads
+	// SP57 once and this function again: a stop it did not expect, or a rung it read and this did not, stay safe) and
+	// end()'s vd1_ladder_drop puts m_program back from m_prev_program as for rungs 1-4. m_program, m_vertex_prog and
+	// m_fragment_prog are left as they were at entry.
+	const u32 vd1_rung = vd1::live(vd1::lf::SP57);
+	const bool vd1_r4x = vd1_rung >= 41 && vd1_rung <= 43;
+	const u32 vd1_bits0 = m_graphics_state.load() & (rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty);
+	const auto vd1_rung_stop = [&]()
+	{
+		m_graphics_state |= vd1_bits0;
+		m_vd1_rung_stop = true;
+		return true;
+	};
+
+	// vanillad1: X536 PREC (live SP60; vd1_prec_begin below): not with the rungs 41-43, not in interpreter-only mode. Off, the
+	// identity of m_pipeline_properties is forgotten (stock may change the properties without interning them).
+	const u32 vd1_prec = (vd1_r4x || shadermode == shader_mode::interpreter_only) ? 0u : vd1::live(vd1::lf::SP60);
+	if (!vd1_prec)
+	{
+		m_vd1_prec_props_id = 0;
+	}
+	vd1_prec_ctx_t vd1_pctx;
+	if (vd1_prec &&
+		((m_graphics_state & (rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty)) ||
+		!m_program || m_shader_interpreter.is_interpreter(m_program) ||
+		m_pipeline_properties.state.ia.topology != vertex_state.primitive ||
+		m_pipeline_properties.state.ia.primitiveRestartEnable != vertex_state.restart_index_enabled))
+	{
+		// The draws stock sends down its whole step (below the early return): the record, then stock on a miss
+		if (vd1_prec_begin(vd1_pctx, vertex_state.primitive, vertex_state.restart_index_enabled, vd1_prec,
+			shadermode == shader_mode::async_with_interpreter))
+		{
+			return true;
+		}
+	}
 
 	if (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits)
 	{
@@ -2788,11 +3402,14 @@ bool VKGSRender::load_program()
 	{
 		if (!m_shader_interpreter.is_interpreter(m_program)) [[ likely ]]
 		{
+			if (vd1_r4x) [[unlikely]] return vd1_rung_stop(); // vanillad1: X536 rungs 41-43
 			return true;
 		}
 
 		if (shadermode == shader_mode::interpreter_only)
 		{
+			if (vd1_r4x) [[unlikely]] return vd1_rung_stop(); // vanillad1: X536 rungs 41-43
+
 			m_program = m_shader_interpreter.get(
 				m_pipeline_properties,
 				current_fp_metadata,
@@ -2803,6 +3420,12 @@ bool VKGSRender::load_program()
 			std::tie(m_vs_binding_table, m_fs_binding_table) = get_binding_table();
 			return true;
 		}
+	}
+
+	// vanillad1: X536 rung 41: after get_current_fragment_program / get_current_vertex_program
+	if (vd1_rung == 41) [[unlikely]]
+	{
+		return vd1_rung_stop();
 	}
 
 	if (!!(current_fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) !=
@@ -2816,7 +3439,9 @@ bool VKGSRender::load_program()
 
 	if (m_graphics_state & rsx::pipeline_state::pipeline_config_dirty)
 	{
-		vk::pipeline_props properties = vk::decode_rsx_state(
+		// vanillad1: X536 PREC: the record step decoded this draw's state already (the same call, same inputs: nothing it
+		// reads changes between there and here); stock's compare is not made twice
+		vk::pipeline_props properties = vd1_pctx.decoded ? m_vd1_prec_decoded : vk::decode_rsx_state(
 			m_ctx,
 			vertex_state,
 			m_rtts.m_bound_depth_stencil.second,
@@ -2830,9 +3455,10 @@ bool VKGSRender::load_program()
 		properties.renderpass_key = m_current_renderpass_key;
 		if (m_program &&
 			!m_shader_interpreter.is_interpreter(m_program) &&
-			m_pipeline_properties == properties)
+			(vd1_pctx.early ? vd1_pctx.early == 1 : m_pipeline_properties == properties))
 		{
 			// Nothing changed
+			if (vd1_r4x) [[unlikely]] return vd1_rung_stop(); // vanillad1: X536 rungs 41-43 (42's point: after the compare)
 			return true;
 		}
 
@@ -2849,6 +3475,14 @@ bool VKGSRender::load_program()
 		m_pipeline_properties.renderpass_key = m_current_renderpass_key;
 	}
 
+	// vanillad1: X536 rung 42: after the state decode and its compare
+	if (vd1_rung == 42) [[unlikely]]
+	{
+		return vd1_rung_stop();
+	}
+
+	const auto* vd1_vp0 = m_vertex_prog; // vanillad1: X536 rung 43: put back at its stop
+	const auto* vd1_fp0 = m_fragment_prog;
 	m_vertex_prog = nullptr;
 	m_fragment_prog = nullptr;
 
@@ -2886,12 +3520,28 @@ bool VKGSRender::load_program()
 		// Load current program from cache
 		const u64 vd1_ph_t = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 		m_prog_buffer->m_vd1_ph_on = m_vd1_ph_on;
-		std::tie(m_program, m_vertex_prog, m_fragment_prog) = m_prog_buffer->get_graphics_pipeline(
+		m_prog_buffer->m_vd1_stop_after_search = vd1_rung == 43; // vanillad1: X536 rung 43
+		const auto vd1_found = m_prog_buffer->get_graphics_pipeline(
 			&m_program_cache_hint,
 			vertex_program,
 			fragment_program,
 			m_pipeline_properties,
 			shadermode != shader_mode::recompiler, true);
+		if (m_prog_buffer->m_vd1_search_stopped) [[unlikely]]
+		{
+			// vanillad1: X536 rung 43: stopped after the two program searches (ProgramStateCache.h); their result is not used
+			m_prog_buffer->m_vd1_search_stopped = false;
+			m_prog_buffer->m_vd1_stop_after_search = false;
+			m_vertex_prog = vd1_vp0;
+			m_fragment_prog = vd1_fp0;
+			m_prog_buffer->m_vd1_pg_would = nullptr;
+			m_prog_buffer->m_vd1_pg_same = false; // PGSAME's flag is read by the lookup past the stop: not left set
+			m_vd1_pg_valid = false;
+			vk::leave_uninterruptible();
+			return vd1_rung_stop();
+		}
+		m_prog_buffer->m_vd1_stop_after_search = false;
+		std::tie(m_program, m_vertex_prog, m_fragment_prog) = vd1_found;
 		if (m_vd1_ph_on) // vanillad1: X527.14p PHASE: a lookup that missed the pipeline map built (or queued) one
 		{
 			m_vd1_ph_inner[m_prog_buffer->check_cache_missed() ? 3 : 2] += utils::get_tsc() - vd1_ph_t;
@@ -2990,6 +3640,12 @@ bool VKGSRender::load_program()
 	}
 	else
 	{
+		if (vd1_rung == 43) [[unlikely]] // vanillad1: X536 rung 43 (interpreter only: no search to stop after)
+		{
+			m_vertex_prog = vd1_vp0;
+			m_fragment_prog = vd1_fp0;
+			return vd1_rung_stop();
+		}
 		m_program = nullptr;
 	}
 
@@ -3034,6 +3690,12 @@ bool VKGSRender::load_program()
 	{
 		m_vs_binding_table = nullptr;
 		m_fs_binding_table = nullptr;
+	}
+
+	// vanillad1: X536 PREC: the properties stock left interned, then the record stored (a miss) or compared (check mode)
+	if (vd1_pctx.active)
+	{
+		vd1_prec_end(vd1_pctx, vd1_prec);
 	}
 
 	return m_program != nullptr;

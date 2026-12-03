@@ -327,6 +327,19 @@ namespace rsx
 		// Gets current fragment program and associated fragment state. Can invalidate the bound program.
 		void get_current_fragment_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::fragment_textures_count>& sampler_descriptors);
 
+		// vanillad1: X536 PREC (live SP60; VKGSRender::load_program, the program record): identities made where the content is
+		// first read (RSXThread.cpp: prefetch_fragment_program's candidate, prefetch_vertex_program's E20 entry), and the key's
+		// readers of what get_current_fragment_program / get_current_vertex_program read. 0 = unknown (the record is not used).
+		u32 m_vd1_prec_fp_ident = 0;       // 1 = the NOP substitute
+		u32 m_vd1_prec_vp_ident = 0;
+		u32 m_vd1_prec_fp_stats[3]{};      // candidate hits, misses, check-mode analysis different (read and cleared by the backend)
+		u32 m_vd1_prec_unit_stats[2]{};    // unit identities kept, interned
+		u32 vd1_prec_epoch() const;        // moves when the identities wrap: the record is emptied
+		void vd1_prec_fp_inputs(u32* out) const; // 6 words
+		void vd1_prec_unit_ids(u32* out);        // 16 words
+		u16 vd1_prec_fp_written_mask() const;
+		bool vd1_prec_vp_post(u32* out) const;   // 4 words; false = not recordable
+
 	public:
 		bool invalidate_fragment_program(u32 dst_dma, u32 dst_offset, u32 size);
 		void on_framebuffer_options_changed(u32 opt);

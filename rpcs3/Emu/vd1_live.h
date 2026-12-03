@@ -21,7 +21,9 @@ namespace vd1
 	X(SP17) X(SP18) X(SP19) X(SP20) X(SP21) X(SP22) X(SP23) X(SP24) X(SP25) X(SP26) X(SP27) X(SP28) X(SP29) X(SP30) X(SP31) X(SP32) \
 	X(SP33) X(SP34) X(SP35) X(SP36) X(SP37) X(SP38) X(SP39) X(SP40) X(SP41) X(SP42) X(SP43) X(SP44) \
 	X(SP45) X(SP46) X(SP47) X(SP48) X(SP49) X(SP50) X(SP51) X(SP52) X(SP53) X(SP54) X(SP55) X(SP56) \
-	X(SP57) X(SP58) X(SP59)
+	X(SP57) X(SP58) X(SP59) \
+	X(SP60)
+	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check); 132 of the 160 flags used
 
 	enum class lf : u32
 	{
