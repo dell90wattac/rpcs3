@@ -74,6 +74,84 @@ private:
 	const vs_binding_table_t* m_vs_binding_table = nullptr;
 	const fs_binding_table_t* m_fs_binding_table = nullptr;
 
+public:
+	// vanillad1: X536 rungs 41-43 (SP57; re/notes/X536/design.md): load_program sets it at the rung's point and returns true;
+	// end() (VKDraw.cpp) drops the draw and clears it. RSX thread only.
+	bool m_vd1_rung_stop = false;
+
+private:
+	// vanillad1: X536 PREC (live SP60: 1 use, 2 check; VKGSRender.cpp, load_program): the program record. On a repeat,
+	// load_program's work (get_current_*_program, the state compare, both program searches, the pipeline lookup, the binding
+	// tables) is not run: a key of the identities made where the content is first read and the words that work reads, and a
+	// value of everything it leaves. 4,096 entries (1,024 sets of 4 ways), the key's 64-bit hash compared first, then the
+	// whole key. Emptied with the program cache's clear() (its maps never replace an element or a pipeline until then).
+	static constexpr u32 vd1_prec_key_words = 40;
+	struct vd1_prec_key_t
+	{
+		u32 w[vd1_prec_key_words];
+	};
+	struct vd1_prec_val_t
+	{
+		vk::glsl::program* pipe;
+		const VKVertexProgram* vp;
+		const VKFragmentProgram* fp;
+		u32 props_id;   // the properties the lookup left (after its validation), interned
+		u32 props_slot; // ... in this slot of the intern table (a hit needs the slot to still hold that identity)
+		// the fragment side, kept when get_current_fragment_program ran (key word 0, bit 0)
+		u32 fp_ctrl;
+		u32 fp_texcoord;
+		u32 fp_mrt;
+		bool fp_two_sided;
+		bool zeta_cyclic;  // zeta_address_is_cyclic as it left it
+		u16 ref_mask;      // the units it cleared in current_fp_texture_state
+		u16 written_mask;  // the units it wrote texture parameters for
+		rsx::fragment_program_texture_state fp_tex_state;  // current_fragment_program.texture_state
+		rsx::fragment_program_texture_state fp_unit_state; // current_fp_texture_state (the referenced units' bits)
+		rsx::fragment_program_texture_config::TIU_slot params[16]; // texture_params (the written units)
+	};
+	struct vd1_prec_props_t
+	{
+		u32 id; // 0 = empty
+		u64 hash;
+		vk::pipeline_props props;
+	};
+	struct vd1_prec_table_t
+	{
+		std::array<u64, 4096> tag{};
+		std::array<vd1_prec_key_t, 4096> key{};
+		std::array<vd1_prec_val_t, 4096> val{};
+		std::array<u8, 1024> way{};
+		std::array<vd1_prec_props_t, 1024> props{}; // the pipeline state interned: 256 sets of 4 ways
+		std::array<u8, 256> props_way{};
+		u32 next_props_id = 1;
+	};
+	// One load_program's record step, from vd1_prec_begin to vd1_prec_end
+	struct vd1_prec_ctx_t
+	{
+		bool active = false;   // the record step ran (vd1_prec_end interns the properties stock leaves)
+		bool decoded = false;  // m_vd1_prec_decoded holds this draw's decoded state (stock's step uses it, no second decode)
+		int early = 0;         // with a program bound: the decoded state against m_pipeline_properties, 1 equal, 2 not (0 = not compared)
+		bool keyed = false;    // the key was built
+		bool hit = false;      // check mode: the record's entry for this key
+		u32 slot = 0;          // the entry's index (a hit), or the one a store replaces
+		u64 hash = 0;
+		u32 gstate0 = 0;       // m_graphics_state when the step began
+		u32 wraps = 0;         // m_vd1_prec_wraps when the step began
+		vd1_prec_key_t key;    // not zeroed here (every load_program makes a context): vd1_prec_begin clears it before use
+	};
+	std::unique_ptr<vd1_prec_table_t> m_vd1_prec;
+	u32 m_vd1_prec_props_id = 0;   // m_pipeline_properties' identity (0 = unknown: SP60 off, or not yet interned)
+	u32 m_vd1_prec_clear_gen = 0;  // the program cache's clear() count the table was filled under
+	u32 m_vd1_prec_epoch = 0;      // the identities' epoch the table was filled under
+	u64 m_vd1_prec_stats[32]{};
+	vk::pipeline_props m_vd1_prec_decoded; // the state decoded by the record step, used by stock's step after a miss
+	u32 vd1_prec_intern(const vk::pipeline_props& props, u32* slot);
+	u32 m_vd1_prec_wraps = 0;      // the intern table's identities wrapped (every entry dropped): a step across it stores nothing
+	bool vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topology, VkBool32 restart, u32 mode, bool async_interpreter);
+	void vd1_prec_apply(const vd1_prec_ctx_t& ctx, const vd1_prec_val_t& v);
+	void vd1_prec_end(vd1_prec_ctx_t& ctx, u32 mode);
+	void vd1_prec_tick(u32 mode);
+
 	vk::texture_cache m_texture_cache;
 	vk::surface_cache m_rtts;
 
