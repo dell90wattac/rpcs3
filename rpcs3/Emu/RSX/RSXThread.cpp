@@ -3319,16 +3319,29 @@ namespace rsx
 	// Each referenced fragment unit's identity (16 words, 0 for a unit the program does not reference): equal inputs, equal
 	// identity, by a one-entry memory per unit, then a 1,024-entry intern table (256 sets of 4 ways, the hash compared first,
 	// then the whole 96 bytes)
-	void thread::vd1_prec_unit_ids(u32* out)
+	// vanillad1: X536 merge: a unit whose resolve mark is clear (m_vd1_prec_unit_marks: no point in load_texture_env that can
+	// change its registers or descriptor fields was passed since this function last read it) keeps its identity without the
+	// 96-byte compare (SP60=1). SP60=2 compares every unit and counts a changed unit that had no mark (should read 0).
+	void thread::vd1_prec_unit_ids(u32* out, u32 mode)
 	{
 		auto& pc = vd1_pc();
 		auto& t = pc.units;
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
+		const u32 marks = m_vd1_prec_unit_marks;
+		m_vd1_prec_unit_marks = static_cast<u16>(marks & ~ref); // the units read here; unread units keep their marks
 		for (u32 i = 0; i < 16; i++)
 		{
 			if (!(ref & (1u << i)))
 			{
 				out[i] = 0;
+				continue;
+			}
+
+			const bool marked = (marks & (1u << i)) != 0;
+			if (!marked && t.last_id[i] && mode != 2)
+			{
+				out[i] = t.last_id[i];
+				m_vd1_prec_unit_stats[2]++;
 				continue;
 			}
 
@@ -3355,6 +3368,11 @@ namespace rsx
 				out[i] = t.last_id[i];
 				m_vd1_prec_unit_stats[0]++;
 				continue;
+			}
+
+			if (!marked && t.last_id[i])
+			{
+				m_vd1_prec_unit_stats[3]++; // check mode: inputs changed and no resolve mark said so (SP60=1 would have kept a stale identity)
 			}
 
 			const u64 h = vd1_hash_words(reinterpret_cast<const u32*>(&in), sizeof(in) / sizeof(u32));
@@ -3470,6 +3488,10 @@ namespace rsx
 	void thread::reset()
 	{
 		rsx::method_registers.reset();
+		// vanillad1: X536 merge: reset() rewrites every fragment unit's ADDRESS, CONTROL0, FILTER and BORDER_COLOR words directly
+		// (no handler, no m_textures_dirty; HLE flip_command calls it every frame): four of the record's nine unit registers.
+		// Every unit marked, so PREC's next record step compares them all (stock relies on the flip's m_samplers_dirty here).
+		m_vd1_prec_unit_marks = 0xffff;
 		check_zcull_status(false);
 		nv4097::set_render_mode(m_ctx, 0, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
 		m_graphics_state |= pipeline_state::all_dirty;

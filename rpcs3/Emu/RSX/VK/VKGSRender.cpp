@@ -2946,17 +2946,21 @@ void VKGSRender::vd1_prec_tick(u32 mode)
 	rsx_log.notice("vanillad1: PREC 10s: SP60=%u record steps %llu: hits %llu, misses %llu, stores %llu, not stored (no pipeline yet, "
 		"interpreter) %llu; not keyed: fp identity %llu, vp identity %llu, state identity %llu, vertex textures %llu; stock's own "
 		"\"nothing changed\" %llu, a bound program with config and pipeline bits %llu; entries whose state slot was reused %llu; "
-		"fp candidates: hits %u, misses %u, analysis different %u; unit identities kept %u, interned %u",
+		"fp candidates: hits %u, misses %u, analysis different %u; unit identities kept %u, interned %u, kept without a compare "
+		"(no resolve mark) %u",
 		mode, s[vd1p_steps], s[vd1p_hits], s[vd1p_misses], s[vd1p_stores], s[vd1p_refused], s[vd1p_no_fp], s[vd1p_no_vp],
 		s[vd1p_no_state], s[vd1p_vtex], s[vd1p_early], s[vd1p_skip], s[vd1p_gone],
-		m_vd1_prec_fp_stats[0], m_vd1_prec_fp_stats[1], m_vd1_prec_fp_stats[2], m_vd1_prec_unit_stats[0], m_vd1_prec_unit_stats[1]);
+		m_vd1_prec_fp_stats[0], m_vd1_prec_fp_stats[1], m_vd1_prec_fp_stats[2], m_vd1_prec_unit_stats[0], m_vd1_prec_unit_stats[1],
+		m_vd1_prec_unit_stats[2]);
 	if (mode == 2)
 	{
+		// vanillad1: X536 merge: "units changed without a resolve mark" is the mark's own check (every unit is compared in
+		// SP60=2): anything but 0 means a path changes a unit's inputs without passing a mark, and SP60=1 would be wrong there
 		const u64* f = &s[vd1p_f0];
 		rsx_log.notice("vanillad1: PREC 10s: SP60=2 check: compared %llu, different %llu (pipeline %llu, vertex program %llu, "
 			"fragment program %llu, state %llu, fp ctrl %llu, fp texcoord / mrt / two-sided %llu, fp texture state %llu, "
-			"fp texture parameters %llu, vp state %llu, state bits %llu, binding tables %llu)",
-			s[vd1p_cmp], s[vd1p_diff], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10]);
+			"fp texture parameters %llu, vp state %llu, state bits %llu, binding tables %llu); units changed without a resolve mark %u",
+			s[vd1p_cmp], s[vd1p_diff], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], m_vd1_prec_unit_stats[3]);
 	}
 
 	for (auto& v : m_vd1_prec_stats) v = 0;
@@ -3097,7 +3101,7 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		// get_current_fragment_program's inputs: its registers and state (6 words), each referenced unit's identity (16), and
 		// the old dimension bits of the referenced units it does not write (it clears a unit's other bits, not these)
 		vd1_prec_fp_inputs(&k.w[12]);
-		vd1_prec_unit_ids(&k.w[18]);
+		vd1_prec_unit_ids(&k.w[18], mode); // vanillad1: X536 merge: units without a resolve mark keep their identity (SP60=1)
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
 		const u32 written = vd1_prec_fp_written_mask();
 		k.w[34] = current_fp_texture_state.texture_dimensions & vd1_ext2(ref & ~written);

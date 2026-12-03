@@ -742,11 +742,13 @@ void VKGSRender::load_texture_env()
 		if (!fs_sampler_state[i])
 		{
 			fs_sampler_state[i] = std::make_unique<vk::texture_cache::sampled_image_descriptor>();
+			m_vd1_prec_unit_marks = static_cast<u16>(m_vd1_prec_unit_marks | (1u << i)); // vanillad1: X536 merge: no descriptor -> an empty one (the skip test may keep it)
 		}
 
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
 		const auto& tex = rsx::method_registers.fragment_textures[i];
 		const auto previous_format_class = fs_sampler_state[i]->format_class;
+		const bool vd1_cyc_before = sampler_state->is_cyclic_reference; // vanillad1: X536 merge (the skip test's own change, below)
 
 		// vanillad1: X527.14e TEXU (live SP31, counts only): why each referenced unit is resolved again, and whether the
 		// resolve ended where it started (the same image view, address, context and sampler object: work that changed nothing)
@@ -759,9 +761,23 @@ void VKGSRender::load_texture_env()
 			!m_textures_dirty[i] &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
+			// vanillad1: X536 merge: a kept descriptor is not resolved, but test_if_descriptor_expired -> is_expired rewrites a
+			// render target's is_cyclic_reference in place (texture_cache.h, "Image was written to since last bind"), a field the
+			// program record's unit identity reads: marked when it moved. Its other in-place writes (the surface tag, the
+			// deferred copy, image_handle on the strict-MSAA path, the RCB memo) are not read by the record.
+			if (sampler_state->is_cyclic_reference != vd1_cyc_before)
+			{
+				m_vd1_prec_unit_marks = static_cast<u16>(m_vd1_prec_unit_marks | (1u << i));
+			}
 			if (vd1_tu) vd1_texu::g[vd1_texu::skipped]++;
 			continue;
 		}
+
+		// vanillad1: X536 merge: the unit is resolved from here (PREC's unit mark, read by vd1_prec_unit_ids). Every way on
+		// rewrites the descriptor or none of what the record reads: the disabled unit's empty descriptor, rung 31's emptied
+		// render target and rung 32's format_ex, RMEMO's hit, the X302 memo's copy, upload_texture, the view swap and format_ex
+		// below. The mark is set before all of them, so none is missed (one mark too many costs one 96-byte compare).
+		m_vd1_prec_unit_marks = static_cast<u16>(m_vd1_prec_unit_marks | (1u << i));
 
 		struct vd1_tu_scope_t
 		{
