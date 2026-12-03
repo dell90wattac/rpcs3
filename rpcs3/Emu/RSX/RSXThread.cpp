@@ -2320,6 +2320,48 @@ namespace rsx
 			void* prog = nullptr;
 			u32 out_mask = 0, ctrl = 0;
 			decltype(RSXVertexProgram::texture_state) tex{};
+			u32 vd1_id = 0; // vanillad1: X536 PREC: this entry's content identity (never reused while records live), 0 = none
+		};
+
+		// vanillad1: X536 PREC (live SP60): a fragment program's content identity, made in prefetch_fragment_program. 256
+		// candidates chosen by the first 16 ucode bytes and the shader control word; a candidate holds the bytes its analysis
+		// read (the prefix before the start and every instruction slot through END) and that analysis. One slot-by-slot compare
+		// (the inline constant slots skipped, as the analysis, the X302 hash and fragment_program_compare skip them) takes the
+		// candidate's metadata and its identity, and the analysis pass is not run (SP60=1; SP60=2 runs it and compares).
+		struct vd1_fpcand_t
+		{
+			u32 id = 0; // 0 = empty
+			std::vector<u8> bytes;
+			program_hash_util::fragment_program_utils::fragment_program_metadata meta{};
+		};
+
+		// vanillad1: X536 PREC: a referenced fragment unit's inputs to get_current_fragment_program: its 9 register words and
+		// the descriptor fields that function reads (image type, format class, samples, cyclic, texcoord transform, format_ex).
+		// Interned to a small identity: equal inputs, one identity while its entry lives.
+		struct vd1_unit_in_t
+		{
+			u32 regs[9];
+			u32 cls;      // image_type | format_class << 8 | samples << 16 | is_cyclic_reference << 24; 0xffffffff = no descriptor
+			u32 xform[11]; // texcoord_xform (41 packed bytes), zero padded
+			u32 fex[2];   // format_ex.features, format_ex.texel_remap_control
+			u32 unit;
+
+			bool operator==(const vd1_unit_in_t& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+		};
+		static_assert(sizeof(vd1_unit_in_t) == 24 * sizeof(u32));
+
+		struct vd1_unit_intern_t
+		{
+			struct entry_t
+			{
+				u32 id = 0; // 0 = empty
+				u64 hash = 0;
+				vd1_unit_in_t in{};
+			};
+			std::array<entry_t, 1024> e{}; // 256 sets x 4 ways
+			std::array<u8, 256> way{};
+			std::array<vd1_unit_in_t, 16> last_in{}; // per unit: the inputs it had at its last identity
+			std::array<u32, 16> last_id{};
 		};
 
 		struct vd1_prog_cache_t
@@ -2336,6 +2378,12 @@ namespace rsx
 			u32 vp_would_out = 0, vp_would_ctrl = 0;
 			decltype(RSXVertexProgram::texture_state) vp_would_tex{};
 			u32 fp_hit = 0, fp_miss = 0, fp_seed = 0, fp_bad = 0, vp_seed = 0, vp_bad = 0;
+			// vanillad1: X536 PREC
+			std::array<vd1_fpcand_t, 256> fpc{};
+			vd1_unit_intern_t units{};
+			u32 next_id = 2;               // identities of every kind; 1 = the NOP substitute; never reused (a wrap moves the epoch)
+			u32 epoch = 0;                 // moved when next_id wraps: the backend's record is emptied
+			vd1_vp_entry* vp_lent = nullptr; // the E20 entry whose data and jump table current_vertex_program holds (swapped in)
 		};
 
 		vd1_prog_cache_t& vd1_pc()
@@ -2370,6 +2418,70 @@ namespace rsx
 				}
 			}
 			return true;
+		}
+
+		// vanillad1: X536 PREC: a new identity (never 0 or 1); a wrap moves the epoch, which empties the backend's record
+		u32 vd1_prec_new_id(vd1_prog_cache_t& pc)
+		{
+			const u32 id = pc.next_id++;
+			if (pc.next_id >= 0xffffff00u) [[unlikely]]
+			{
+				pc.next_id = 2;
+				pc.epoch++;
+			}
+			return id;
+		}
+
+		// vanillad1: X536 PREC: the candidate's bytes against the guest's, one 16-byte slot at a time from the start of the
+		// block: every slot the candidate's analysis read (the prefix, then each instruction through END), the slot after an
+		// instruction that reads an inline constant skipped. It stops at the first slot that differs, so it reads no guest slot
+		// the stock analysis of these guest bytes would not read (a differing prefix or instruction slot is one the analysis
+		// reads too, and equal instructions skip the same constant slots and end at the same END).
+		bool vd1_fpcand_match(const void* ptr, const vd1_fpcand_t& c)
+		{
+			const u32 start = c.meta.program_start_offset;
+			const u32 end = start + c.meta.program_ucode_length;
+			if (c.bytes.size() < end)
+			{
+				return false;
+			}
+			const u8* g = static_cast<const u8*>(ptr);
+			const u8* b = c.bytes.data();
+			for (u32 off = 0; off < start; off += 16)
+			{
+				if (std::memcmp(g + off, b + off, 16) != 0)
+				{
+					return false;
+				}
+			}
+			for (u32 off = start; off < end; off += 16)
+			{
+				if (std::memcmp(g + off, b + off, 16) != 0)
+				{
+					return false;
+				}
+				if (program_hash_util::fragment_program_utils::is_any_src_constant(v128::loadu(b, off / 16)))
+				{
+					off += 16; // the inline constant: free to differ
+				}
+			}
+			return true;
+		}
+
+		u32 vd1_fpcand_slot(const void* ptr, u32 shader_control)
+		{
+			u32 w[4];
+			std::memcpy(w, ptr, sizeof(w));
+			u64 h = u64{shader_control} * 0xC2B2AE3D27D4EB4Full;
+			for (u32 v : w) h = (h ^ v) * 0x100000001B3ull;
+			return static_cast<u32>((h ^ (h >> 29) ^ (h >> 47)) & 255);
+		}
+
+		u64 vd1_hash_words(const u32* w, usz count)
+		{
+			u64 h = 0xcbf29ce484222325ull;
+			for (usz i = 0; i < count; i++) h = (h ^ w[i]) * 0x100000001b3ull;
+			return h ^ (h >> 31);
 		}
 
 		bool vd1_meta_equal(const program_hash_util::fragment_program_utils::fragment_program_metadata& a,
@@ -2444,7 +2556,26 @@ namespace rsx
 			}
 		}
 		const bool vd1_mru_hit = vd1_p.fp_cur >= 0 && vd1_fpmru_match(data_ptr, vd1_p.fp[vd1_p.fp_cur]);
-		if (vd1_mru_hit && vd1_mru == 1)
+
+		// vanillad1: X536 PREC (live SP60, vd1_fpcand_t): the content identity's candidate, compared once
+		const u32 vd1_prec = vd1::live(vd1::lf::SP60);
+		m_vd1_prec_fp_ident = 0;
+		vd1_fpcand_t* vd1_cand = nullptr;
+		bool vd1_cand_hit = false;
+		if (vd1_prec)
+		{
+			vd1_cand = &vd1_p.fpc[vd1_fpcand_slot(data_ptr, method_registers.shader_control())];
+			vd1_cand_hit = vd1_cand->id && vd1_fpcand_match(data_ptr, *vd1_cand);
+			m_vd1_prec_fp_stats[vd1_cand_hit ? 0 : 1]++;
+		}
+
+		if (vd1_cand_hit && vd1_prec == 1)
+		{
+			// vanillad1: X536 PREC: the candidate's analysis; FPMRU keeps no entry for this prefetch (its slot is not these bytes)
+			current_fp_metadata = vd1_cand->meta;
+			vd1_p.fp_cur = -1;
+		}
+		else if (vd1_mru_hit && vd1_mru == 1)
 		{
 			current_fp_metadata = vd1_p.fp[vd1_p.fp_cur].meta;
 			vd1_p.fp_hit++;
@@ -2475,6 +2606,33 @@ namespace rsx
 				e.bytes.assign(p, p + current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length);
 			}
 		}
+
+		// vanillad1: X536 PREC: check mode compares the candidate's analysis with this one; a miss (or a differing candidate)
+		// stores these bytes and their analysis under a new identity. A long scan (FPSCAN's, X301.1) is never a candidate.
+		if (vd1_cand && !(vd1_cand_hit && vd1_prec == 1))
+		{
+			if (vd1_cand_hit && !vd1_meta_equal(current_fp_metadata, vd1_cand->meta))
+			{
+				m_vd1_prec_fp_stats[2]++;
+				vd1_cand_hit = false;
+			}
+
+			if (!vd1_cand_hit)
+			{
+				if (current_fp_metadata.vd1_long_scan)
+				{
+					vd1_cand = nullptr;
+				}
+				else
+				{
+					const auto* p = static_cast<const u8*>(data_ptr);
+					vd1_cand->id = vd1_prec_new_id(vd1_p);
+					vd1_cand->meta = current_fp_metadata;
+					vd1_cand->bytes.assign(p, p + current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length);
+				}
+			}
+		}
+
 		bool vd1_capped = vd1_fpscan != 0 && current_fp_metadata.vd1_long_scan;
 		auto& vd1_fs = m_vd1_fpscan;
 		vd1_fs.prefetch++;
@@ -2532,6 +2690,13 @@ namespace rsx
 		{
 			data_ptr = s_nop_fragment_program;
 			current_fp_metadata = program_hash_util::fragment_program_utils::analyse_fragment_program(data_ptr);
+		}
+
+		// vanillad1: X536 PREC: this prefetch's identity: the NOP substitute's fixed one, else the candidate's (0 = unknown: off,
+		// or a long scan; the record is then not used for this program)
+		if (vd1_prec)
+		{
+			m_vd1_prec_fp_ident = (m_fp_nop_substituted || vd1_capped) ? 1u : (vd1_cand ? vd1_cand->id : 0u);
 		}
 
 		current_fragment_program.data = (static_cast<u8*>(data_ptr) + current_fp_metadata.program_start_offset);
@@ -2602,13 +2767,27 @@ namespace rsx
 		m_graphics_state |= rsx::pipeline_state::transform_constants_dirty;
 
 		const u32 transform_program_start = rsx::method_registers.transform_program_start();
+
+		// vanillad1: X536 PREC: an E20 hit under SP60 swaps the entry's data and jump table in instead of copying them (the jump
+		// table is a std::set: a copy allocates every node). Before anything here touches current_vertex_program's buffers, the
+		// entry they belong to gets them back: the content is the entry's own (nothing but this function writes those two
+		// fields of current_vertex_program), so the entry is whole again and current_vertex_program holds its own buffers.
+		auto& vd1_p = vd1_pc();
+		if (vd1_p.vp_lent)
+		{
+			std::swap(vd1_p.vp_lent->data, current_vertex_program.data);
+			std::swap(vd1_p.vp_lent->jump_table, current_vertex_program.jump_table);
+			vd1_p.vp_lent = nullptr;
+		}
+		const u32 vd1_prec = vd1::live(vd1::lf::SP60);
+		m_vd1_prec_vp_ident = 0;
+
 		current_vertex_program.data.reserve(512 * 4);
 		current_vertex_program.jump_table.clear();
 
 		// vanillad1: vertex program cache (X302): the analysis depends only on the entry point and the words it walked, so an
 		// exact match of those words repeats its result. ~65 % of the game's program switches hit 16 entries.
 		// (vd1_vp_entry: with FPMRU above; X527 VPHINT adds the program its last lookup found)
-		auto& vd1_p = vd1_pc();
 		auto* s_vd1_vp_cache = &vd1_p.vp;
 		u32& s_vd1_vp_next = vd1_p.vp_next;
 		vd1_p.vp_cur = nullptr;
@@ -2625,8 +2804,24 @@ namespace rsx
 				{
 					current_vertex_program.base_address = e.base_address;
 					current_vertex_program.entry = e.entry;
-					current_vertex_program.data = e.data;
-					current_vertex_program.jump_table = e.jump_table;
+					if (vd1_prec)
+					{
+						// vanillad1: X536 PREC: the entry's identity (made here for an entry stored while SP60 was off)
+						if (!e.vd1_id) e.vd1_id = vd1_prec_new_id(vd1_p);
+						m_vd1_prec_vp_ident = e.vd1_id;
+					}
+					if (vd1_prec == 1)
+					{
+						// vanillad1: X536 PREC: swapped in, given back at the next prefetch (above)
+						std::swap(current_vertex_program.data, e.data);
+						std::swap(current_vertex_program.jump_table, e.jump_table);
+						vd1_p.vp_lent = &e;
+					}
+					else
+					{
+						current_vertex_program.data = e.data;
+						current_vertex_program.jump_table = e.jump_table;
+					}
 					current_vertex_program.instruction_mask = e.instruction_mask;
 					current_vp_metadata = e.metadata;
 					vd1_vp_hit = true;
@@ -2659,6 +2854,9 @@ namespace rsx
 				e.metadata = current_vp_metadata;
 				e.prog = nullptr; // vanillad1: X527 VPHINT: set by the next lookup (vd1_prog_note)
 				vd1_p.vp_cur = &e;
+				// vanillad1: X536 PREC: new content, a new identity (0 while SP60 is off: made at the entry's first hit with it on)
+				e.vd1_id = vd1_prec ? vd1_prec_new_id(vd1_p) : 0;
+				m_vd1_prec_vp_ident = e.vd1_id;
 			}
 		}
 
@@ -3081,6 +3279,184 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X536 PREC (live SP60; VKGSRender::load_program): the program record's key reads what get_current_fragment_program
+	// and get_current_vertex_program read, without running them. Kept next to them: a change there must change these.
+
+	u32 thread::vd1_prec_epoch() const
+	{
+		return vd1_pc().epoch;
+	}
+
+	// get_current_fragment_program's inputs outside the units, 6 words (the export bits it keeps, the registers it reads, the
+	// depth surface and cyclic state it reads, the two settings)
+	void thread::vd1_prec_fp_inputs(u32* out) const
+	{
+		const auto* r = REGS(m_ctx);
+		const bool polygon = r->current_draw_clause.classify_mode() == primitive_class::polygon;
+		const bool points = r->current_draw_clause.primitive == primitive_type::points;
+		out[0] = current_fragment_program.ctrl & fs_export_config_mask;
+		out[1] = r->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
+		out[2] = u32{r->texcoord_control_mask()} | (u32{r->point_sprite_control_mask()} << 16);
+		out[3] = (r->two_side_light_en() ? 1u : 0u) |
+			(r->shade_mode() == rsx::shading_mode::flat ? 2u : 0u) |
+			(polygon ? 4u : 0u) |
+			(points ? 8u : 0u) |
+			(r->polygon_stipple_enabled() ? 0x10u : 0u) |
+			(r->point_sprite_enabled() ? 0x20u : 0u) |
+			(r->alpha_test_enabled() ? 0x40u : 0u) |
+			(r->msaa_alpha_to_coverage_enabled() ? 0x80u : 0u) |
+			(r->framebuffer_srgb_enabled() ? 0x100u : 0u) |
+			(r->surface_is_swizzle_remapped() ? 0x200u : 0u) |
+			(m_framebuffer_layout.zeta_address != 0 ? 0x400u : 0u) |
+			(m_framebuffer_layout.zeta_write_enabled ? 0x800u : 0u) |
+			((m_graphics_state.load() & rsx::zeta_address_is_cyclic) ? 0x1000u : 0u) |
+			(g_cfg.video.strict_rendering_mode ? 0x2000u : 0u) |
+			(g_cfg.video.shader_precision == gpu_preset_level::low ? 0x4000u : 0u);
+		out[4] = static_cast<u32>(r->surface_antialias()) | (static_cast<u32>(r->surface_color()) << 8);
+		out[5] = static_cast<u32>(r->surface_color_target());
+	}
+
+	// Each referenced fragment unit's identity (16 words, 0 for a unit the program does not reference): equal inputs, equal
+	// identity, by a one-entry memory per unit, then a 1,024-entry intern table (256 sets of 4 ways, the hash compared first,
+	// then the whole 96 bytes)
+	// vanillad1: X536 merge: a unit whose resolve mark is clear (m_vd1_prec_unit_marks: no point in load_texture_env that can
+	// change its registers or descriptor fields was passed since this function last read it) keeps its identity without the
+	// 96-byte compare (SP60=1). SP60=2 compares every unit and counts a changed unit that had no mark (should read 0).
+	void thread::vd1_prec_unit_ids(u32* out, u32 mode)
+	{
+		auto& pc = vd1_pc();
+		auto& t = pc.units;
+		const u32 ref = current_fp_metadata.referenced_textures_mask;
+		const u32 marks = m_vd1_prec_unit_marks;
+		m_vd1_prec_unit_marks = static_cast<u16>(marks & ~ref); // the units read here; unread units keep their marks
+		for (u32 i = 0; i < 16; i++)
+		{
+			if (!(ref & (1u << i)))
+			{
+				out[i] = 0;
+				continue;
+			}
+
+			const bool marked = (marks & (1u << i)) != 0;
+			if (!marked && t.last_id[i] && mode != 2)
+			{
+				out[i] = t.last_id[i];
+				m_vd1_prec_unit_stats[2]++;
+				continue;
+			}
+
+			vd1_unit_in_t in{};
+			std::memcpy(in.regs, &REGS(m_ctx)->registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
+			in.regs[8] = REGS(m_ctx)->registers[NV4097_SET_TEXTURE_CONTROL3 + i];
+			in.unit = i;
+			if (const auto* d = fs_sampler_state[i].get())
+			{
+				in.cls = static_cast<u32>(d->image_type) | (static_cast<u32>(d->format_class) << 8) | (u32{d->samples} << 16) |
+					((d->is_cyclic_reference ? 1u : 0u) << 24);
+				static_assert(sizeof(d->texcoord_xform) <= sizeof(in.xform));
+				std::memcpy(in.xform, &d->texcoord_xform, sizeof(d->texcoord_xform));
+				in.fex[0] = d->format_ex.features;
+				in.fex[1] = d->format_ex.texel_remap_control;
+			}
+			else
+			{
+				in.cls = 0xffffffffu;
+			}
+
+			if (t.last_id[i] && t.last_in[i] == in)
+			{
+				out[i] = t.last_id[i];
+				m_vd1_prec_unit_stats[0]++;
+				continue;
+			}
+
+			if (!marked && t.last_id[i])
+			{
+				m_vd1_prec_unit_stats[3]++; // check mode: inputs changed and no resolve mark said so (SP60=1 would have kept a stale identity)
+			}
+
+			const u64 h = vd1_hash_words(reinterpret_cast<const u32*>(&in), sizeof(in) / sizeof(u32));
+			const u32 set = static_cast<u32>(h & 255);
+			u32 id = 0;
+			for (u32 w = 0; w < 4; w++)
+			{
+				auto& e = t.e[set * 4 + w];
+				if (e.id && e.hash == h && e.in == in)
+				{
+					id = e.id;
+					break;
+				}
+			}
+			if (!id)
+			{
+				u32 pick = 4;
+				for (u32 w = 0; w < 4 && pick == 4; w++)
+				{
+					if (!t.e[set * 4 + w].id) pick = w;
+				}
+				if (pick == 4) pick = t.way[set]++ & 3;
+				auto& e = t.e[set * 4 + pick];
+				e.id = id = vd1_prec_new_id(pc);
+				e.hash = h;
+				e.in = in;
+				m_vd1_prec_unit_stats[1]++;
+			}
+			t.last_in[i] = in;
+			t.last_id[i] = id;
+			out[i] = id;
+		}
+	}
+
+	// The units get_current_fragment_program writes texture parameters for: referenced, enabled, a defined format class
+	u16 thread::vd1_prec_fp_written_mask() const
+	{
+		u16 mask = 0;
+		for (u32 ref = current_fp_metadata.referenced_textures_mask, i = 0; ref; ref >>= 1, ++i)
+		{
+			if (!(ref & 1)) continue;
+			if (!REGS(m_ctx)->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
+			mask |= static_cast<u16>(1u << i);
+		}
+		return mask;
+	}
+
+	// What get_current_vertex_program leaves in current_vertex_program's ctrl, output mask and texture state (4 words), worked
+	// out from its inputs. False when the vertex program references a texture unit (stock then keeps a disabled unit's old
+	// state: not keyed, the record is not used).
+	bool thread::vd1_prec_vp_post(u32* out) const
+	{
+		u32 ctrl = current_vertex_program.ctrl;
+		u32 out_mask = current_vertex_program.output_mask;
+		auto ts = current_vertex_program.texture_state;
+		if (m_graphics_state.load() & rsx::pipeline_state::xform_instancing_state_dirty)
+		{
+			ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
+			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			{
+				ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
+			}
+		}
+		if (m_graphics_state.load() & rsx::pipeline_state::vertex_program_dirty)
+		{
+			if (current_vp_metadata.referenced_textures_mask)
+			{
+				return false;
+			}
+			out_mask = rsx::method_registers.vertex_attrib_output_mask();
+			ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
+			if (rsx::method_registers.shade_mode() == rsx::shading_mode::flat && backend_config.supports_last_provoking_vertex)
+			{
+				ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
+			}
+			ts = {}; // texture_state.import(current_vp_texture_state, 0)
+		}
+		out[0] = ctrl;
+		out[1] = out_mask;
+		out[2] = ts.texture_dimensions;
+		out[3] = ts.multisampled_textures;
+		return true;
+	}
+
 	bool thread::invalidate_fragment_program(u32 dst_dma, u32 dst_offset, u32 size)
 	{
 		if (!current_fragment_program.total_length)
@@ -3112,6 +3488,10 @@ namespace rsx
 	void thread::reset()
 	{
 		rsx::method_registers.reset();
+		// vanillad1: X536 merge: reset() rewrites every fragment unit's ADDRESS, CONTROL0, FILTER and BORDER_COLOR words directly
+		// (no handler, no m_textures_dirty; HLE flip_command calls it every frame): four of the record's nine unit registers.
+		// Every unit marked, so PREC's next record step compares them all (stock relies on the flip's m_samplers_dirty here).
+		m_vd1_prec_unit_marks = 0xffff;
 		check_zcull_status(false);
 		nv4097::set_render_mode(m_ctx, 0, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
 		m_graphics_state |= pipeline_state::all_dirty;

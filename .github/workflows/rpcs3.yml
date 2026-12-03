@@ -43,6 +43,19 @@ on:
         description: 'vanillad1 (X527.17): extra cl options (e.g. "/GS- /Ob3") for one more exe, artefact "RPCS3 for Windows (MSVC, exp)" (rpcs3, emucore, VKGSRender only); empty = no such job'
         required: false
         default: ''
+      clang_pgo:
+        description: 'vanillad1 (X536): off; instrument = also the clang exe that records a profile (artefact "RPCS3 for Windows (X64, clang, PGO instrumented)", never a play build); use = also the clang exe built with the profile in release clang_pgo_tag (artefact "(X64, clang, PGO)")'
+        type: choice
+        options:
+          - 'off'
+          - instrument
+          - use
+        required: false
+        default: 'off'
+      clang_pgo_tag:
+        description: 'vanillad1 (X536): the release holding clangpgo_x64.zip (the training run''s *.profraw, or a merged *.profdata / *.proftext) for clang_pgo=use'
+        required: false
+        default: 'vd1-clangpgo'
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -383,6 +396,8 @@ jobs:
   # artefact. Fields: id, label (job and artefact name suffix), suffix (7z name suffix), extra (msbuild arguments).
   Windows_Plan:
     name: RPCS3 Windows plan
+    # vanillad1 (Linux twin): a *-linux branch plans no Windows build (X536: its clang PGO entries included)
+    if: ${{ !endsWith(github.ref_name, '-linux') }}
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -394,16 +409,32 @@ jobs:
           VD1_AVX2: ${{ github.event_name == 'workflow_dispatch' && inputs.avx2 || false }}
           VD1_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.pgo || 'off' }}
           VD1_EXTRA_CL: ${{ github.event_name == 'workflow_dispatch' && inputs.extra_cl || '' }}
+          VD1_CLANG: ${{ github.event_name == 'workflow_dispatch' && inputs.clang || false }}
+          VD1_CLANG_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.clang_pgo || 'off' }}
         run: |
           # The clang job (Windows_Build_Clang): upstream's two entries on RPCS3/rpcs3; on the fork it runs only with
           # clang=true, X64 only (cflags empty = upstream's x86-64 baseline), plus x86-64-v3 (AVX2, FMA, BMI2) with avx2=true.
-          c='{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64","cflags":""}'
+          # X536: clang_pgo=instrument / use adds one X64 entry of its own (pgo, label, suffix); with clang_pgo alone
+          # (clang=false) the plain X64 entry is left out, so only the profile build runs.
+          # Fields: pgo ("" / instrument / use), label (job and artefact name suffix), suffix (7z name suffix).
+          c='{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64","cflags":"","pgo":"","label":"","suffix":""}'
+          if [ "${{ github.repository }}" != "RPCS3/rpcs3" ] && [ "$VD1_CLANG" != "true" ] && [ "$VD1_CLANG_PGO" != "off" ]; then
+            c=''
+          fi
           if [ "${{ github.repository }}" = "RPCS3/rpcs3" ]; then
-            c="$c"',{"msys2":"clangarm64","compiler":"clang","arch":"aarch64","os":"windows-11-arm","name":"ARM64","cflags":""}'
-          elif [ "$VD1_AVX2" = "true" ]; then
-            c="$c"',{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64 v3","cflags":"-march=x86-64-v3"}'
+            c="$c"',{"msys2":"clangarm64","compiler":"clang","arch":"aarch64","os":"windows-11-arm","name":"ARM64","cflags":"","pgo":"","label":"","suffix":""}'
+          elif [ "$VD1_AVX2" = "true" ] && [ -n "$c" ]; then
+            c="$c"',{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64 v3","cflags":"-march=x86-64-v3","pgo":"","label":"","suffix":""}'
+          fi
+          if [ "$VD1_CLANG_PGO" = "instrument" ]; then
+            c="${c:+$c,}"'{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64","cflags":"","pgo":"instrument","label":", PGO instrumented","suffix":"_pgoi"}'
+          elif [ "$VD1_CLANG_PGO" = "use" ]; then
+            c="${c:+$c,}"'{"msys2":"clang64","compiler":"clang","arch":"x86_64","os":"windows-2025","name":"X64","cflags":"","pgo":"use","label":", PGO","suffix":"_pgo"}'
           fi
           echo "clang_matrix={\"include\":[$c]}" >> "$GITHUB_OUTPUT"
+          if [ "$VD1_CLANG_PGO" != "off" ]; then
+            echo "Windows clang builds: [$c]" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
           # pgo: "" (none), instrument or use; prof: the profile asset's name (pgo_<prof>.7z)
           m='{"id":"sse2","label":"","suffix":"","extra":"","pgo":"","prof":""}'
@@ -703,7 +734,8 @@ jobs:
     needs: [Clean_Code_Caches, Windows_Plan]
     # vanillad1: on the fork only the Windows MSVC build runs (GitHub disabled the fork's Actions over the full matrix's usage);
     # X527.17 D3: a dispatch with clang=true adds this job (X64 only; see Windows_Plan)
-    if: (github.repository == 'RPCS3/rpcs3' && (github.event_name != 'push' || github.ref_name == 'master')) || (github.event_name == 'workflow_dispatch' && inputs.clang && !endsWith(github.ref_name, '-linux'))
+    # X536: a dispatch with clang_pgo=instrument / use adds it too (the profile entry; see Windows_Plan); never on a *-linux branch
+    if: (github.repository == 'RPCS3/rpcs3' && (github.event_name != 'push' || github.ref_name == 'master')) || (github.event_name == 'workflow_dispatch' && (inputs.clang || (inputs.clang_pgo != '' && inputs.clang_pgo != 'off')) && !endsWith(github.ref_name, '-linux'))
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.Windows_Plan.outputs.clang_matrix) }}
@@ -711,7 +743,7 @@ jobs:
       CCACHE_DIR: 'C:\ccache'
       RELEASE_MESSAGE: ../GitHubReleaseMessage.txt
       CFLAGS: ${{ matrix.cflags }}
-    name: RPCS3 Windows Clang ${{ matrix.arch }}
+    name: RPCS3 Windows Clang ${{ matrix.arch }}${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -752,6 +784,8 @@ jobs:
             p7zip
 
       - name: Restore build Ccache
+        # vanillad1 (X536): the profile entries build without ccache (CCACHE_DISABLE below), so they skip the restore
+        if: matrix.pgo == ''
         uses: actions/cache/restore@main
         id: restore-build-ccache
         with:
@@ -759,13 +793,160 @@ jobs:
           key: ${{ runner.os }}-ccache-${{ matrix.compiler }}-${{ matrix.arch }}-${{ github.run_id }}
           restore-keys: ${{ runner.os }}-ccache-${{ matrix.compiler }}-${{ matrix.arch }}-
 
+      # vanillad1 (X536): clang_pgo=use takes the training profile from the release asset clangpgo_x64.zip (or .7z) of
+      # inputs.clang_pgo_tag: the training run's *.profraw files (any number, all merged), or *.profdata / *.proftext
+      # already merged, plus (optional) the instrumented package's clang_pgo_build.txt. Missing asset = this entry fails
+      # (never a silent build without the profile). Git bash here (gh, 7z); the merge runs in msys2 below.
+      - name: Fetch the clang PGO profile (vanillad1)
+        if: matrix.pgo == 'use'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VD1_TAG: ${{ inputs.clang_pgo_tag }}
+        run: |
+          set -e
+          mkdir -p pgo_in/x
+          gh release download "$VD1_TAG" -R "${{ github.repository }}" -p "clangpgo_x64.*" -D pgo_in
+          ls -l pgo_in
+          for a in pgo_in/clangpgo_x64.*; do 7z x -y "$a" -opgo_in/x > /dev/null; done
+          n=$(find pgo_in/x -type f \( -iname '*.profraw' -o -iname '*.profdata' -o -iname '*.proftext' \) | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::no *.profraw / *.profdata / *.proftext in clangpgo_x64 of release $VD1_TAG"; exit 1; }
+          echo "profile files: $n"
+
+      # vanillad1 (X536): the profile entries' flags. Front-end (source-level) instrumentation, -fprofile-instr-*: its
+      # records are keyed by the mangled name (a static function by its file's base name) and a hash of the function's
+      # source structure, so a profile from this Windows exe can be read by the Linux twin's clang too (functions whose
+      # signature names std:: types differ: libc++ here, libstdc++ there). -Wno-unused-command-line-argument keeps the
+      # flags quiet on link-only lines, where a warning would fail CMake's check_cxx_compiler_flag tests (-mcx16 lost).
+      # The flags go to CFLAGS (C and C++, compile and link; build-windows-clang.sh), the build without ccache, ninja's
+      # output to ninja_pgo.log (the report below reads clang's profile warnings from it).
+      - name: Set up the clang PGO build (vanillad1)
+        if: matrix.pgo != ''
+        shell: msys2 {0}
+        run: |
+          set -e
+          ws=$(cygpath -u "$GITHUB_WORKSPACE")
+          genv=$(cygpath -u "$GITHUB_ENV")
+          sum=$(cygpath -u "$GITHUB_STEP_SUMMARY")
+          info="$ws/clang_pgo_build.txt"
+          {
+            echo "vanillad1 clang PGO ${{ matrix.pgo }} build"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "clang=$(clang --version | head -1)"
+            echo "msys2=${{ matrix.msys2 }}"
+            echo "run=${{ github.run_id }}"
+          } > "$info"
+          if [ "${{ matrix.pgo }}" = "instrument" ]; then
+            flags="-fprofile-instr-generate -Wno-unused-command-line-argument"
+            echo "VD1_EXE_NAME=rpcs3_pgo_instrumented.exe" >> "$genv"
+            {
+              echo "NOT A PLAY BUILD: the exe counts every branch of the emulator's own code (slow) and writes a"
+              echo "profile (*.profraw) when RPCS3 quits normally. Name the files before starting it:"
+              echo "  LLVM_PROFILE_FILE=<folder>\\rpcs3-%p.profraw   (default: default.profraw in the working folder)"
+              echo "A killed process writes nothing."
+            } >> "$info"
+          else
+            if ! command -v llvm-profdata > /dev/null; then
+              pacman -S --needed --noconfirm mingw-w64-clang-${{ matrix.arch }}-llvm-tools
+            fi
+            llvm-profdata --version
+            prof="$ws/pgo_in/rpcs3.profdata"
+            find "$ws/pgo_in/x" -type f \( -iname '*.profraw' -o -iname '*.profdata' -o -iname '*.proftext' \) > "$ws/pgo_in/inputs.txt"
+            llvm-profdata merge -o "$prof" $(cat "$ws/pgo_in/inputs.txt")
+            # the text form: any LLVM version reads it (the Linux twin's clang is older than MSYS2's)
+            llvm-profdata merge --text -o "$ws/pgo_in/rpcs3.proftext" "$prof"
+            trained=$(find "$ws/pgo_in/x" -iname 'clang_pgo_build.txt' -print -quit)
+            head_c=$(git rev-parse HEAD)
+            clang_v=$(sed -n 's/^clang=//p' "$info")
+            nfiles=$(wc -l < "$ws/pgo_in/inputs.txt")
+            rep="$ws/pgo_in/report.txt"
+            {
+              echo "### clang PGO use: the profile"
+              echo '```'
+              echo "release ${{ inputs.clang_pgo_tag }}: $nfiles file(s) merged"
+              sed "s|^$ws/pgo_in/x/||" "$ws/pgo_in/inputs.txt"
+              if [ -n "$trained" ]; then
+                echo "trained on:"
+                sed -n -e 's/^\(commit\|clang\|run\)=/    &/p' "$trained"
+                tc=$(sed -n 's/^commit=//p' "$trained")
+                if [ "$tc" != "$head_c" ]; then echo "WARNING: trained on another commit: functions changed since lose their profile"; fi
+                tv=$(sed -n 's/^clang=.*version \([0-9]*\).*/\1/p' "$trained")
+                nv=$(echo "$clang_v" | sed -n 's/.*version \([0-9]*\).*/\1/p')
+                if [ "$tv" != "$nv" ]; then echo "WARNING: trained with clang $tv, this build has clang $nv"; fi
+              else
+                echo "(no clang_pgo_build.txt in the archive: commit and clang of the training build unknown)"
+              fi
+              echo "this build: commit $head_c, $clang_v"
+              llvm-profdata show --summary "$prof" > "$ws/pgo_in/summary.txt" 2>&1 || true
+              grep -aE 'Total functions|Maximum function count|Maximum internal block count|Total count' "$ws/pgo_in/summary.txt" || true
+              echo "hottest functions:"
+              llvm-profdata show --topn=25 "$prof" > "$ws/pgo_in/topn.txt" 2>&1 || true
+              tail -n 26 "$ws/pgo_in/topn.txt"
+              echo '```'
+            } > "$rep"
+            cat "$rep" >> "$sum"
+            cat "$rep"
+            echo "profile=release ${{ inputs.clang_pgo_tag }}, $nfiles file(s)" >> "$info"
+            if [ -n "$trained" ]; then
+              sed -n -e 's/^\(commit\|clang\|run\)=/trained: &/p' "$trained" >> "$info"
+            fi
+            flags="-fprofile-instr-use=$(cygpath -m "$prof") -Wprofile-instr-missing -Wno-unused-command-line-argument"
+          fi
+          {
+            echo "VD1_PGO_FLAGS=$flags"
+            echo "VD1_PGO_INFO=$info"
+            echo "VD1_NINJA_LOG=$ws/ninja_pgo.log"
+            echo "CCACHE_DISABLE=1"
+          } >> "$genv"
+          echo "flags: $flags"
+
       - name: Build RPCS3
         shell: msys2 {0}
         run: |
           export CCACHE_DIR=$(cygpath -u "$CCACHE_DIR")
           echo "CCACHE_DIR=$CCACHE_DIR"
-          .ci/setup-windows-ci-vars.sh ${{ matrix.arch }} ${{ matrix.compiler }}
+          export CFLAGS="$CFLAGS${VD1_PGO_FLAGS:+ $VD1_PGO_FLAGS}" # vanillad1 (X536): unset = unchanged
+          .ci/setup-windows-ci-vars.sh ${{ matrix.arch }} ${{ matrix.compiler }}${{ matrix.suffix }}
           .ci/build-windows-clang.sh ${{ matrix.arch }} ${{ matrix.msys2 }}
+
+      # vanillad1 (X536): how many functions took the profile. clang prints, per source file, "profile data may be out of
+      # date: of N functions, M have mismatched data" and (with -Wprofile-instr-missing) "... of N functions, M have no
+      # data", each only when M > 0, and "no profile data available for file" for a file the profile never saw.
+      - name: clang PGO report (vanillad1)
+        if: always() && matrix.pgo != ''
+        run: |
+          log=ninja_pgo.log
+          {
+            echo "### clang PGO ${{ matrix.pgo }}"
+            echo '```'
+            [ -f clang_pgo_build.txt ] && cat clang_pgo_build.txt
+            if [ "${{ matrix.pgo }}" = "use" ] && [ -f "$log" ]; then
+              awk '
+                /profile data may be out of date: of [0-9]+ function/ { for (i = 1; i < NF; i++) if ($i == "of" && $(i+1) ~ /^[0-9]+$/) { on += $(i+1); om += $(i+3); of++; break } }
+                /profile data may be incomplete: of [0-9]+ function/  { for (i = 1; i < NF; i++) if ($i == "of" && $(i+1) ~ /^[0-9]+$/) { mn += $(i+1); mm += $(i+3); mf++; break } }
+                /no profile data available for file/ { nf++ }
+                END {
+                  printf "files with mismatched functions: %d (of %d functions there, %d mismatched: their profile is ignored)\n", of, on, om
+                  printf "files with functions lacking data: %d (of %d functions there, %d without data)\n", mf, mn, mm
+                  printf "files with no profile data at all: %d\n", nf
+                  printf "every other compiled file matched its profile in full\n"
+                }' "$log"
+              echo "sample lines:"
+              grep -a -m 12 -E 'profile data may be|no profile data available' "$log" || true
+            fi
+            [ -f "$log" ] || echo "(no ninja_pgo.log: the build did not get to compile)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the merged clang PGO profile (vanillad1)
+        if: matrix.pgo == 'use'
+        uses: actions/upload-artifact@main
+        with:
+          name: RPCS3 clang PGO profile (merged)
+          path: |
+            pgo_in/rpcs3.profdata
+            pgo_in/rpcs3.proftext
+            clang_pgo_build.txt
+          if-no-files-found: error
 
       - name: Deploy master build to GitHub Releases (only aarch64)
         if: |
@@ -795,7 +976,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@main
         with:
-          name: RPCS3 for Windows (${{ matrix.name }}, clang)
+          name: RPCS3 for Windows (${{ matrix.name }}, clang${{ matrix.label }})
           path: ${{ env.BUILD_ARTIFACTSTAGINGDIRECTORY }}
           compression-level: 0
           if-no-files-found: error

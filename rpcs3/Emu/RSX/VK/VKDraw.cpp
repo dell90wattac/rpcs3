@@ -649,8 +649,20 @@ namespace vd1_texu
 	}
 }
 
+// vanillad1: X536 LADDER's finer rungs (re/notes/X536/design.md, builder2.md): end() reads SP57 once a draw and hands the
+// rung to the step it stops inside, so the step and end() always agree (a second read of the live flag could see another
+// value: a step stopped half way and an end() that goes on to bind would bind what was never written). Set by end() right
+// before the call and reset right after; 0 = stock. No header member (the headers are another lane's). RSX thread only.
+namespace vd1_rung_in
+{
+	static u32 s_tex = 0; // 31 or 32: load_texture_env stops every referenced unit there
+	static u32 s_geo = 0; // 61-64: emit_geometry stops every pass there
+}
+
 void VKGSRender::load_texture_env()
 {
+	const u32 vd1_rung_tex = vd1_rung_in::s_tex; // vanillad1: X536 LADDER (0, 31 or 32)
+
 	if (vd1::live(vd1::lf::SP31)) // vanillad1: X527.14e TEXU
 	{
 		vd1_texu::g[vd1_texu::draws]++;
@@ -730,11 +742,13 @@ void VKGSRender::load_texture_env()
 		if (!fs_sampler_state[i])
 		{
 			fs_sampler_state[i] = std::make_unique<vk::texture_cache::sampled_image_descriptor>();
+			m_vd1_prec_unit_marks = static_cast<u16>(m_vd1_prec_unit_marks | (1u << i)); // vanillad1: X536 merge: no descriptor -> an empty one (the skip test may keep it)
 		}
 
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
 		const auto& tex = rsx::method_registers.fragment_textures[i];
 		const auto previous_format_class = fs_sampler_state[i]->format_class;
+		const bool vd1_cyc_before = sampler_state->is_cyclic_reference; // vanillad1: X536 merge (the skip test's own change, below)
 
 		// vanillad1: X527.14e TEXU (live SP31, counts only): why each referenced unit is resolved again, and whether the
 		// resolve ended where it started (the same image view, address, context and sampler object: work that changed nothing)
@@ -747,9 +761,23 @@ void VKGSRender::load_texture_env()
 			!m_textures_dirty[i] &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
+			// vanillad1: X536 merge: a kept descriptor is not resolved, but test_if_descriptor_expired -> is_expired rewrites a
+			// render target's is_cyclic_reference in place (texture_cache.h, "Image was written to since last bind"), a field the
+			// program record's unit identity reads: marked when it moved. Its other in-place writes (the surface tag, the
+			// deferred copy, image_handle on the strict-MSAA path, the RCB memo) are not read by the record.
+			if (sampler_state->is_cyclic_reference != vd1_cyc_before)
+			{
+				m_vd1_prec_unit_marks = static_cast<u16>(m_vd1_prec_unit_marks | (1u << i));
+			}
 			if (vd1_tu) vd1_texu::g[vd1_texu::skipped]++;
 			continue;
 		}
+
+		// vanillad1: X536 merge: the unit is resolved from here (PREC's unit mark, read by vd1_prec_unit_ids). Every way on
+		// rewrites the descriptor or none of what the record reads: the disabled unit's empty descriptor, rung 31's emptied
+		// render target and rung 32's format_ex, RMEMO's hit, the X302 memo's copy, upload_texture, the view swap and format_ex
+		// below. The mark is set before all of them, so none is missed (one mark too many costs one 96-byte compare).
+		m_vd1_prec_unit_marks = static_cast<u16>(m_vd1_prec_unit_marks | (1u << i));
 
 		struct vd1_tu_scope_t
 		{
@@ -785,6 +813,22 @@ void VKGSRender::load_texture_env()
 		{
 			*sampler_state = {};
 			vk::vd1_shadow::clear(i); // vanillad1: X515.2
+			continue;
+		}
+
+		// vanillad1: X536 LADDER rung 31: the unit's tests are done (the skip test, the dirty mark cleared, the enabled test);
+		// the search (RMEMO, the X302 bind memo, upload_texture) and the sampler build are not run. The unit keeps the
+		// descriptor it had, except one that names a render target: test_if_descriptor_expired dereferences such a
+		// descriptor's image (is_expired), and with the samplers marked clean at the end of this step a freed surface would be
+		// read at the next draw's skip test. It becomes the empty descriptor a disabled unit gets (shader_read, no address,
+		// no image), which no test dereferences. A kept shader_read descriptor is only compared by its address. Nothing binds
+		// either: every draw stops at this rung, and a change of rung marks every unit dirty.
+		if (vd1_rung_tex == 31) [[unlikely]]
+		{
+			if (sampler_state->upload_context == rsx::texture_upload_context::framebuffer_storage)
+			{
+				*sampler_state = {};
+			}
 			continue;
 		}
 
@@ -1062,6 +1106,19 @@ void VKGSRender::load_texture_env()
 				slot.next = (slot.next + 1) % ::size32(slot.entries);
 				slot.used = std::max(slot.used, slot.next == 0 ? ::size32(slot.entries) : slot.next);
 			}
+		}
+
+		// vanillad1: X536 LADDER rung 32: the search is done (RMEMO's lookup, the X302 memo, upload_texture: the descriptor is
+		// this draw's own); the rest of the unit (the shadow note, the view swap, the LOD and filter work, the sampler) is not
+		// run. format_ex is set as below, one assignment: test_if_descriptor_expired's strict-MSAA cyclic path ensures its
+		// format bits. RMEMO (SP31 >= 2) still stores at the scope's exit, so its hits at this rung are what they are in stock
+		// (else the rung would read every unit as a miss); the entry holds the unit's unrebuilt sampler beside this image,
+		// harmless: a change of rung marks the samplers dirty and that empties the table before any drawn draw's lookup (its
+		// check mode's sampler count is meaningless at this rung).
+		if (vd1_rung_tex == 32) [[unlikely]]
+		{
+			sampler_state->format_ex = tex.format_ex();
+			continue;
 		}
 
 		// vanillad1: X515.2: a resolution-scaled shadow depth read with UN coordinates is noted here; its texel constant and
@@ -1408,7 +1465,25 @@ void VKGSRender::load_texture_env()
 			continue;
 		}
 
+		// vanillad1: X536 LADDER rung 31 (as in the fragment loop above): a render target's descriptor is emptied, the rest kept
+		if (vd1_rung_tex == 31) [[unlikely]]
+		{
+			if (sampler_state->upload_context == rsx::texture_upload_context::framebuffer_storage)
+			{
+				*sampler_state = {};
+			}
+			continue;
+		}
+
 		*sampler_state = m_texture_cache.upload_texture(*m_current_command_buffer, tex, m_rtts);
+
+		// vanillad1: X536 LADDER rung 32: the descriptor is this draw's own; the sampler is not built (stock sets no format_ex
+		// on a vertex unit)
+		if (vd1_rung_tex == 32) [[unlikely]]
+		{
+			continue;
+		}
+
 		if (!sampler_state->validate())
 		{
 			continue;
@@ -1462,6 +1537,15 @@ void VKGSRender::load_texture_env()
 	}
 
 	m_samplers_dirty.store(false);
+
+	// vanillad1: X536 LADDER rungs 31 / 32: the samplers are marked clean as stock does (else every later draw would resolve
+	// every unit and the rung would read more than stock's per-unit work); what follows is rung 3's side and is not run:
+	// the replacement's stale take (it stays pending to the first full draw), the depth-compare texture barrier, the render
+	// pass key, the async-compute wait. end() drops the draw before the write barriers (barriers_done false), as at rung 3.
+	if (vd1_rung_tex) [[unlikely]]
+	{
+		return;
+	}
 
 	// vanillad1: X515.1 (C): a bigger replacement whose guest bytes changed before the protect: this draw shows it once, then
 	// its section goes as after a CPU write and every unit re-resolves at the next draw
@@ -1926,6 +2010,19 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		return;
 	}
 
+	// vanillad1: X536 LADDER rungs 61-64 (end() sets vd1_rung_in::s_geo before its pass loop): each pass of the clause stops
+	// at the rung's point and returns as stock's own early exits above do; end()'s loop goes on to the next pass (whose
+	// pipeline dependencies the top of this function runs, as stock), then end() drops the draw with the clause already
+	// walked (no execute_nop_draw, which would apply the dependencies a second time). What each rung has taken, and why
+	// leaving it is safe, is in re/notes/X536/builder2.md.
+	// 61: after the layout analysis (or the rebase) and its validation. Nothing is taken: m_vertex_layout and the X302
+	// layout key are this pass's, as stock leaves them for the next pass or draw.
+	const u32 vd1_rung_geo = vd1_rung_in::s_geo;
+	if (vd1_rung_geo == 61) [[unlikely]]
+	{
+		return;
+	}
+
 	// Programs data is dependent on vertex state
 	const u64 vd1_ph_t0 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 	auto upload_info = upload_vertex_data();
@@ -1937,6 +2034,16 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	m_frame_stats.vertex_upload_time += m_profiler.duration();
+
+	// vanillad1: X536 LADDER rung 62: after upload_vertex_data. Taken: ring space in the attribute and index heaps (written,
+	// and freed by the frame's fence like any draw's), maybe a new attribute view (the old one goes to dispose, as stock),
+	// the vertex caches' entries (they name bytes this pass did write). m_vd1_vx_bind / m_vd1_ix_buffer are reset by the
+	// next upload_vertex_data before anything reads them. The occlusion query below is not begun: the command buffer's
+	// cb_load_occluson_task stays set for the next drawn draw, as for a nop draw.
+	if (vd1_rung_geo == 62) [[unlikely]]
+	{
+		return;
+	}
 
 	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
 	// Queries are spawned and closed outside render pass scope for consistency reasons.
@@ -2016,6 +2123,18 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	bool reload_state = (!m_current_draw.subdraw_id++);
+
+	// vanillad1: X536 LADDER rung 63: after update_vertex_env and the two view binds (and stock's subdraw count, so a clause's
+	// later passes allocate and bind as stock). Taken: the clause's 168-byte records in the layout ring (written, freed by the
+	// fence), a vertex push constant recorded, the occlusion query begun if one was pending (it then counts no sample, as in
+	// a frame that draws nothing). The two view binds wait in the program's slots (one per binding, overwritten, never a
+	// list); nothing commits them while every draw stops here, and the first full draw rebinds both (its first pass always
+	// binds) before its own commit.
+	if (vd1_rung_geo == 63) [[unlikely]]
+	{
+		return;
+	}
+
 	vk::renderpass_op(*m_current_command_buffer, [&](const vk::command_buffer& cmd, VkRenderPass pass, VkFramebuffer fbo)
 	{
 		if (get_render_pass() == pass && m_draw_fbo->value == fbo)
@@ -2062,6 +2181,15 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	const u64 vd1_ph_t2 = m_vd1_ph_on ? utils::get_tsc() : 0; // vanillad1: X527.14p PHASE
 	m_program->bind(*m_current_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
 	if (m_vd1_ph_on) m_vd1_ph_inner[5] += utils::get_tsc() - vd1_ph_t2;
+
+	// vanillad1: X536 LADDER rung 64: after the pipeline and descriptor commit (m_program->bind: the set written from this
+	// draw's own binds, bound with the pipeline; legal outside a render pass). Not run: the dynamic state, the render pass
+	// begin, conditional rendering's begin (so end() has none to end), the draw. A render pass the op above ended stays
+	// ended; cb_reload_dynamic_state stays set for the next drawn draw.
+	if (vd1_rung_geo == 64) [[unlikely]]
+	{
+		return;
+	}
 
 	if (reload_state)
 	{
@@ -2426,6 +2554,10 @@ void VKGSRender::end()
 	// passes the rung would bind them; with every draw stopped at the same rung none does. A dropped draw leaves what
 	// OFFSCREEN's skip (SP48, above) leaves. A change of rung (on, off, another rung) marks everything dirty once, so the
 	// draw after it is a full stock draw.
+	// vanillad1: X536 the finer rungs (re/notes/X536/design.md; builder2.md): 31 / 32 inside the texture step (before / after
+	// the search), 41-43 inside the program step (load_program, VKGSRender.cpp: it sets m_vd1_rung_stop), 61-64 inside the
+	// geometry step (after the layout, the upload, the vertex env and view binds, the pipeline and descriptor commit). 6-30
+	// stay rung 6; any other value (33-40, 44-60, 65 and up) is no rung: the draw is drawn.
 	const u32 vd1_rung = vd1::live(vd1::lf::SP57);
 	{
 		static u32 s_vd1_last_rung = 0; // RSX thread only
@@ -2446,16 +2578,21 @@ void VKGSRender::end()
 		}
 	}
 
+	// vanillad1: X536: dropped[] by slot: 1-6 the X535 rungs (their slots unchanged), 7-15 the rungs below, 0 any other value
+	// (a stop load_program made while end() had read another value of the live flag)
+	static constexpr u32 vd1_rung_slots[] = { 1, 2, 3, 4, 5, 6, 31, 32, 41, 42, 43, 61, 62, 63, 64 };
 	struct vd1_ladder_stats_t
 	{
-		u64 dropped[7] = {};
+		u64 dropped[16] = {}; // vanillad1: X536 (was 7)
 		u64 last_us = 0;
 	};
 	static vd1_ladder_stats_t s_vd1_ladder; // RSX thread only
 
 	// The drop at rung N. barriers_done: the rung is past stock's write barriers, its texture binds and the release of the
 	// temporaries (rung 6); before it, they are done here as stock does them, so a draw that draws nothing leaves the same.
-	const auto vd1_ladder_drop = [&](u32 rung, bool barriers_done)
+	// vanillad1: X536 clause_walked: rungs 61-64, whose passes end()'s own loop has walked (each pass's pipeline
+	// dependencies applied, the clause's index back at 0): execute_nop_draw, which walks it again from the start, is not run.
+	const auto vd1_ladder_drop = [&](u32 rung, bool barriers_done, bool clause_walked = false)
 	{
 		if (!m_program && (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits))
 		{
@@ -2489,17 +2626,33 @@ void VKGSRender::end()
 			m_texture_cache.release_uncached_temporary_subresources();
 		}
 
-		execute_nop_draw();
+		if (!clause_walked) // vanillad1: X536
+		{
+			execute_nop_draw();
+		}
 		m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
 
 		auto& s = s_vd1_ladder;
-		s.dropped[rung]++;
+		u32 slot = 0; // vanillad1: X536: the rung's slot (0 = no rung)
+		for (u32 k = 0; k < std::size(vd1_rung_slots); k++)
+		{
+			if (vd1_rung_slots[k] == rung)
+			{
+				slot = k + 1;
+				break;
+			}
+		}
+		s.dropped[slot]++;
 		if (const u64 now = get_system_time(); now - s.last_us >= 10'000'000)
 		{
 			if (s.last_us)
 			{
-				rsx_log.notice("vanillad1: LADDER 10s: SP57=%u draws dropped at rung 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu",
-					vd1_rung, s.dropped[1], s.dropped[2], s.dropped[3], s.dropped[4], s.dropped[5], s.dropped[6]);
+				// vanillad1: X536: the X535 line's start kept as it was (re/notes/X535/ladder_parse.py), the new rungs after it
+				rsx_log.notice("vanillad1: LADDER 10s: SP57=%u draws dropped at rung 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu, "
+					"31 %llu, 32 %llu, 41 %llu, 42 %llu, 43 %llu, 61 %llu, 62 %llu, 63 %llu, 64 %llu, other %llu",
+					vd1_rung, s.dropped[1], s.dropped[2], s.dropped[3], s.dropped[4], s.dropped[5], s.dropped[6],
+					s.dropped[7], s.dropped[8], s.dropped[9], s.dropped[10], s.dropped[11], s.dropped[12], s.dropped[13],
+					s.dropped[14], s.dropped[15], s.dropped[0]);
 			}
 			s = {};
 			s.last_us = now;
@@ -2538,13 +2691,18 @@ void VKGSRender::end()
 
 	m_frame_stats.setup_time += m_profiler.duration();
 
+	// vanillad1: X536 LADDER rungs 31 / 32: load_texture_env stops every unit at the rung (this one call only: the OOM retry
+	// below runs it as stock)
+	const bool vd1_tex_stop = vd1_rung == 31 || vd1_rung == 32;
+	vd1_rung_in::s_tex = vd1_tex_stop ? vd1_rung : 0;
 	load_texture_env();
+	vd1_rung_in::s_tex = 0;
 	if (vd1_ph.self) vd1_ph.st[2] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
-	if (vd1_rung == 3) [[unlikely]] // vanillad1: X535 LADDER
+	if (vd1_rung == 3 || vd1_tex_stop) [[unlikely]] // vanillad1: X535 LADDER; X536: 31 and 32 drop here, as rung 3 does
 	{
-		vd1_ladder_drop(3, false);
+		vd1_ladder_drop(vd1_rung, false);
 		return;
 	}
 
@@ -2564,6 +2722,16 @@ void VKGSRender::end()
 		execute_nop_draw();
 		// m_rtts.on_write(); - breaks games for obvious reasons
 		rsx::thread::end();
+		return;
+	}
+
+	// vanillad1: X536 LADDER rungs 41-43 (the contract in re/notes/X536/design.md): load_program stopped at its rung's point,
+	// set the flag and returned true; m_program is left untouched or null with m_prev_program valid, and the drop puts it
+	// back as for rungs 1-4. The flag is tested whatever end() read for SP57: a stop is always dropped.
+	if (m_vd1_rung_stop) [[unlikely]]
+	{
+		m_vd1_rung_stop = false;
+		vd1_ladder_drop(vd1_rung, false);
 		return;
 	}
 
@@ -2733,7 +2901,7 @@ void VKGSRender::end()
 	if (vd1_ph.self) vd1_ph.st[6] = utils::get_tsc(); // vanillad1: X527.14p PHASE
 	m_frame_stats.textures_upload_time += m_profiler.duration();
 
-	if (vd1_rung >= 6) [[unlikely]] // vanillad1: X535 LADDER (6 and above: the last rung)
+	if (vd1_rung >= 6 && vd1_rung <= 30) [[unlikely]] // vanillad1: X535 LADDER (6-30: the last rung; X536: was 6 and above)
 	{
 		vd1_ladder_drop(6, true);
 		return;
@@ -2746,6 +2914,10 @@ void VKGSRender::end()
 	{
 		m_current_command_buffer->flags |= vk::command_buffer::cb_reload_dynamic_state;
 	}
+
+	// vanillad1: X536 LADDER rungs 61-64: every pass of the clause stops at the rung inside emit_geometry (the loop itself is
+	// stock's, so each pass's pipeline dependencies are applied once, in order)
+	vd1_rung_in::s_geo = (vd1_rung >= 61 && vd1_rung <= 64) ? vd1_rung : 0;
 
 	auto& draw_call = rsx::method_registers.current_draw_clause;
 	draw_call.begin();
@@ -2766,6 +2938,15 @@ void VKGSRender::end()
 	{
 		_vkCmdEndConditionalRenderingEXT(*m_current_command_buffer);
 		m_current_command_buffer->flags &= ~(vk::command_buffer::cb_has_conditional_render);
+	}
+
+	// vanillad1: X536 LADDER rungs 61-64: the drop, past the barriers and texture binds (barriers_done) with the clause walked
+	// by the loop above (no execute_nop_draw). Not counted in m_vd1_draws_in_cb: no draw was recorded (as at every rung).
+	if (vd1_rung_in::s_geo) [[unlikely]]
+	{
+		vd1_rung_in::s_geo = 0;
+		vd1_ladder_drop(vd1_rung, true, true);
+		return;
 	}
 
 	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);

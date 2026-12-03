@@ -318,6 +318,18 @@ public:
 	u32 m_vd1_pmemo_stats[3]{}; // hits, misses, check-mode mismatches (read and cleared by the backend's 10-s line)
 	u32 m_vd1_pw_stats[5]{};    // vanillad1: X527.14d PWIDE: calls, hits, misses, check-mode mismatches, same key as the previous call
 
+	// vanillad1: X536 rung 43 (SP57=43): the backend asks for a stop after the two program searches (RSX thread lookups only,
+	// those with a cache hint); the lookup clears the request and says it stopped
+	bool m_vd1_stop_after_search = false;
+	bool m_vd1_search_stopped = false;
+
+	// vanillad1: X536 PREC (SP60): clear() moves this, so the backend's program record (VKGSRender) is emptied with the maps
+	// whose elements and pipelines its entries point at
+	u32 m_vd1_clear_gen = 0;
+
+	// vanillad1: X536 PREC: a record hit leaves the miss flag as the found lookup it replaces would (stock: false on a hit)
+	void vd1_note_record_hit() { m_cache_miss_flag = false; }
+
 protected:
 
 	/// bool here to inform that the program was preexisting.
@@ -544,6 +556,17 @@ public:
 		const vertex_program_type& vertex_program = std::get<0>(vp_search);
 		const fragment_program_type& fragment_program = std::get<0>(fp_search);
 
+		// vanillad1: X536 rung 43 (SP57=43, set by VKGSRender::load_program for the RSX thread's lookup only): stop after the two
+		// program searches; the backend sees m_vd1_search_stopped and drops the draw without using this result
+		if (cache_hint && m_vd1_stop_after_search) [[unlikely]]
+		{
+			m_vd1_stop_after_search = false;
+			m_vd1_search_stopped = true;
+			m_vd1_pg_same = false; // PGSAME's flag, read and cleared below in a lookup that runs on
+			m_vd1_pg_would = nullptr;
+			return { nullptr, &vertex_program, &fragment_program };
+		}
+
 		// vanillad1: X527.14n PGSAME (SP45, above): the previous lookup's pipeline when the properties and both programs repeat
 		{
 			// X527.14o: the flags are the RSX thread's (the only caller with a cache hint): read and cleared only there, so a
@@ -581,7 +604,14 @@ public:
 		if (vd1_pw && already_existing_vertex_program && already_existing_fragment_program)
 		{
 			m_vd1_pw_stats[0]++;
-			if (m_vd1_pw_last_vp == vertex_program.id && m_vd1_pw_last_fp == fragment_program.id && m_vd1_pw_last_props == pipeline_properties)
+			// vanillad1: X536 piece C: the repeat counter (a 450-byte compare and copy on every lookup) runs only in PWIDE's check
+			// modes (SP4 = 2 / 4); in its use modes the line's last count stays 0
+			const bool vd1_pw_check = vd1_pw == 2 || vd1_pw == 4;
+			if (!vd1_pw_check)
+			{
+				// nothing: no compare, no copy
+			}
+			else if (m_vd1_pw_last_vp == vertex_program.id && m_vd1_pw_last_fp == fragment_program.id && m_vd1_pw_last_props == pipeline_properties)
 			{
 				m_vd1_pw_stats[4]++;
 			}
@@ -797,5 +827,6 @@ public:
 		m_vd1_pg_pipe = nullptr; // vanillad1: X527.14n PGSAME
 		m_vd1_pg_vp = m_vd1_pg_fp = umax;
 		m_vd1_pw_last_vp = m_vd1_pw_last_fp = umax;
+		m_vd1_clear_gen++; // vanillad1: X536 PREC: the program record is emptied at its next lookup
 	}
 };
