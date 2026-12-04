@@ -97,6 +97,7 @@ private:
 		const VKFragmentProgram* fp;
 		u32 props_id;   // the properties the lookup left (after its validation), interned
 		u32 props_slot; // ... in this slot of the intern table (a hit needs the slot to still hold that identity)
+		u32 props_key;  // vanillad1: X536 record: the same state with topology, restart flag and render pass key zeroed, interned (the next key's word 3)
 		// the fragment side, kept when get_current_fragment_program ran (key word 0, bit 0)
 		u32 fp_ctrl;
 		u32 fp_texcoord;
@@ -121,8 +122,8 @@ private:
 		std::array<vd1_prec_key_t, 4096> key{};
 		std::array<vd1_prec_val_t, 4096> val{};
 		std::array<u8, 1024> way{};
-		std::array<vd1_prec_props_t, 1024> props{}; // the pipeline state interned: 256 sets of 4 ways
-		std::array<u8, 256> props_way{};
+		std::array<vd1_prec_props_t, 2048> props{}; // the pipeline state interned: 512 sets of 4 ways (X536 record: was 256 sets; it now also holds the normalised states)
+		std::array<u8, 512> props_way{};
 		u32 next_props_id = 1;
 	};
 	// One load_program's record step, from vd1_prec_begin to vd1_prec_end
@@ -141,6 +142,11 @@ private:
 	};
 	std::unique_ptr<vd1_prec_table_t> m_vd1_prec;
 	u32 m_vd1_prec_props_id = 0;   // m_pipeline_properties' identity (0 = unknown: SP60 off, or not yet interned)
+	// vanillad1: X536 record: m_pipeline_properties with topology, restart flag and render pass key zeroed, interned: the key's
+	// word 3 for a draw without the config bit (stock overwrites exactly those three fields before its lookup); 0 = unknown
+	u32 m_vd1_prec_props_key = 0;
+	bool m_vd1_prec_state_born = false; // X536 record: a normalised state identity was made since the last record step
+	bool m_vd1_prec_intern_new = false; // X536 record: the last vd1_prec_intern made a new identity
 	u32 m_vd1_prec_clear_gen = 0;  // the program cache's clear() count the table was filled under
 	u32 m_vd1_prec_epoch = 0;      // the identities' epoch the table was filled under
 	u64 m_vd1_prec_stats[32]{};

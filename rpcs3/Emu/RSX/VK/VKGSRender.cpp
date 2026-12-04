@@ -2780,10 +2780,15 @@ namespace
 	{
 		vd1p_steps, vd1p_hits, vd1p_misses, vd1p_stores, vd1p_no_fp, vd1p_no_vp, vd1p_no_state, vd1p_vtex, vd1p_early, vd1p_gone,
 		vd1p_skip, vd1p_refused, vd1p_cmp, vd1p_diff,
-		vd1p_f0 // + 0 pipeline, 1 vertex program, 2 fragment program, 3 state, 4 fp ctrl, 5 fp texcoord / mrt / two-sided,
-		        // 6 fp texture state, 7 fp texture parameters, 8 vp state, 9 state bits, 10 binding tables
+		vd1p_f0, // + 0 pipeline, 1 vertex program, 2 fragment program, 3 state, 4 fp ctrl, 5 fp texcoord / mrt / two-sided,
+		         // 6 fp texture state, 7 fp texture parameters, 8 vp state, 9 state bits, 10 binding tables
+		// vanillad1: X536 record: a miss by its first cause (an identity in its key made since the previous record step: the
+		// fragment program's, the vertex program's, a unit's, the state's; else every identity old), and stores over a live entry
+		vd1p_mc_fp = vd1p_f0 + 11, vd1p_mc_vp, vd1p_mc_unit, vd1p_mc_state, vd1p_mc_old, vd1p_evict,
+		vd1p_count
 	};
 	constexpr u32 vd1p_fields = 11;
+	static_assert(vd1p_count <= 32); // m_vd1_prec_stats
 
 	// The pipeline state compared and hashed byte for byte, all but cs.pAttachments (a pointer into the object itself, rebased
 	// on every copy). Not stock's operator== (it skips the attachments past the count and the multisample state at one
@@ -2895,8 +2900,9 @@ u32 VKGSRender::vd1_prec_intern(const vk::pipeline_props& props, u32* slot)
 {
 	auto& t = *m_vd1_prec;
 	const u64 h = vd1_props_hash(props);
-	const u32 set = static_cast<u32>((h >> 7) & 255);
+	const u32 set = static_cast<u32>((h >> 7) & 511); // vanillad1: X536 record: 512 sets
 	u32 pick = 4;
+	m_vd1_prec_intern_new = false;
 	for (u32 w = 0; w < 4; w++)
 	{
 		const auto& e = t.props[set * 4 + w];
@@ -2916,6 +2922,7 @@ u32 VKGSRender::vd1_prec_intern(const vk::pipeline_props& props, u32* slot)
 		for (auto& p : t.props) p.id = 0;
 		t.next_props_id = 1;
 		m_vd1_prec_props_id = 0;
+		m_vd1_prec_props_key = 0; // vanillad1: X536 record
 		m_vd1_prec_wraps++;
 	}
 
@@ -2924,6 +2931,7 @@ u32 VKGSRender::vd1_prec_intern(const vk::pipeline_props& props, u32* slot)
 	e.hash = h;
 	e.props = props;
 	*slot = set * 4 + pick;
+	m_vd1_prec_intern_new = true; // vanillad1: X536 record
 	return e.id;
 }
 
@@ -2947,11 +2955,16 @@ void VKGSRender::vd1_prec_tick(u32 mode)
 		"interpreter) %llu; not keyed: fp identity %llu, vp identity %llu, state identity %llu, vertex textures %llu; stock's own "
 		"\"nothing changed\" %llu, a bound program with config and pipeline bits %llu; entries whose state slot was reused %llu; "
 		"fp candidates: hits %u, misses %u, analysis different %u; unit identities kept %u, interned %u, kept without a compare "
-		"(no resolve mark) %u",
+		"(no resolve mark) %u; unit intern finds %u; misses by first cause: new fp %llu, new vp %llu, new unit %llu, new state %llu, "
+		"all old %llu; stores over a live entry %llu; fp candidate misses into an occupied slot %u, into an empty slot %u; "
+		"fp identities found by content %u, new %u",
 		mode, s[vd1p_steps], s[vd1p_hits], s[vd1p_misses], s[vd1p_stores], s[vd1p_refused], s[vd1p_no_fp], s[vd1p_no_vp],
 		s[vd1p_no_state], s[vd1p_vtex], s[vd1p_early], s[vd1p_skip], s[vd1p_gone],
 		m_vd1_prec_fp_stats[0], m_vd1_prec_fp_stats[1], m_vd1_prec_fp_stats[2], m_vd1_prec_unit_stats[0], m_vd1_prec_unit_stats[1],
-		m_vd1_prec_unit_stats[2]);
+		m_vd1_prec_unit_stats[2],
+		// vanillad1: X536 record: the diagnostic's fields, after the old ones (build1_parse.py reads the line's start)
+		m_vd1_prec_unit_stats[4], s[vd1p_mc_fp], s[vd1p_mc_vp], s[vd1p_mc_unit], s[vd1p_mc_state], s[vd1p_mc_old], s[vd1p_evict],
+		m_vd1_prec_fp_stats[3], m_vd1_prec_fp_stats[4], m_vd1_prec_fp_stats[5], m_vd1_prec_fp_stats[6]);
 	if (mode == 2)
 	{
 		// vanillad1: X536 merge: "units changed without a resolve mark" is the mark's own check (every unit is compared in
@@ -2981,6 +2994,7 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
 		m_vd1_prec_epoch = vd1_prec_epoch();
 		m_vd1_prec_props_id = 0;
+		m_vd1_prec_props_key = 0; // vanillad1: X536 record
 	}
 	else if (m_vd1_prec_clear_gen != m_prog_buffer->m_vd1_clear_gen || m_vd1_prec_epoch != vd1_prec_epoch()) [[unlikely]]
 	{
@@ -2990,6 +3004,7 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
 		m_vd1_prec_epoch = vd1_prec_epoch();
 		m_vd1_prec_props_id = 0;
+		m_vd1_prec_props_key = 0; // vanillad1: X536 record
 	}
 	ctx.wraps = m_vd1_prec_wraps;
 
@@ -2998,6 +3013,13 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 	{
 		vd1_prec_tick(mode); // the clock read once in 256 steps
 	}
+
+	// vanillad1: X536 record: the miss diagnostic's flags: identities made since the previous record step (read and cleared
+	// here, so a flag never outlives the step that first carries the new identity)
+	const bool born_fp = std::exchange(m_vd1_prec_fp_born, false);
+	const bool born_vp = std::exchange(m_vd1_prec_vp_born, false);
+	bool born_state = std::exchange(m_vd1_prec_state_born, false);
+	m_vd1_prec_unit_born = false;
 
 	const u32 g = ctx.gstate0;
 	const bool fdirty = !!(g & static_cast<u32>(rsx::pipeline_state::fragment_program_dirty));
@@ -3073,11 +3095,15 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		// the decoded state's identity (topology, restart flag and render pass key are inside it)
 		u32 slot = 0;
 		k.w[3] = vd1_prec_intern(m_vd1_prec_decoded, &slot);
+		born_state = m_vd1_prec_intern_new; // vanillad1: X536 record: the miss diagnostic (the previous step's state is not in this key)
 	}
 	else
 	{
-		// the state the previous step left, and the three fields stock writes into it
-		k.w[3] = m_vd1_prec_props_id;
+		// the state the previous step left, and the three fields stock writes into it. vanillad1: X536 record: that state's
+		// identity with those three fields zeroed (m_vd1_prec_props_key): stock replaces exactly them before its lookup
+		// (set_primitive_type, enable_primitive_restart, renderpass_key), so two old states equal but for them give the same
+		// lookup input, the same validation and the same result; the key holds the three current values (words 4-7)
+		k.w[3] = m_vd1_prec_props_key;
 		k.w[4] = static_cast<u32>(topology);
 		k.w[5] = static_cast<u32>(restart);
 		k.w[6] = static_cast<u32>(m_current_renderpass_key);
@@ -3161,6 +3187,8 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 	}
 
 	st[vd1p_misses]++;
+	// vanillad1: X536 record: the miss by its first cause
+	st[born_fp ? vd1p_mc_fp : born_vp ? vd1p_mc_vp : m_vd1_prec_unit_born ? vd1p_mc_unit : born_state ? vd1p_mc_state : vd1p_mc_old]++;
 	ctx.slot = empty != umax ? empty : set * 4 + (t.way[set]++ & 3);
 	return false;
 }
@@ -3213,6 +3241,7 @@ void VKGSRender::vd1_prec_apply(const vd1_prec_ctx_t& ctx, const vd1_prec_val_t&
 		m_pipeline_properties = t.props[v.props_slot].props;
 		m_vd1_prec_props_id = v.props_id;
 	}
+	m_vd1_prec_props_key = v.props_key; // vanillad1: X536 record: the same state's normalised identity, for the next key
 	// vanillad1: X536 merge (review): stock's step always ends with m_vd1_pg_decoded false (the PGSAME block at its end);
 	// a hit leaves the same, so the next stock lookup sees what it would after a stock step
 	m_vd1_pg_decoded = false;
@@ -3240,6 +3269,17 @@ void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in 
 		(t.props[t.val[ctx.slot].props_slot].id != t.val[ctx.slot].props_id ||
 		!vd1_props_same(m_pipeline_properties, t.props[t.val[ctx.slot].props_slot].props));
 
+	// vanillad1: X536 record: first the state with topology, restart flag and render pass key zeroed (the next key's word 3,
+	// see vd1_prec_begin), then the state itself (a hit's copy; interned last so its slot is the likelier to survive)
+	{
+		vk::pipeline_props norm = m_pipeline_properties;
+		norm.state.set_primitive_type(VkPrimitiveTopology{});
+		norm.state.enable_primitive_restart(VK_FALSE);
+		norm.renderpass_key = 0;
+		u32 norm_slot = 0;
+		m_vd1_prec_props_key = vd1_prec_intern(norm, &norm_slot);
+		m_vd1_prec_state_born = m_vd1_prec_intern_new;
+	}
 	u32 post_slot = 0;
 	m_vd1_prec_props_id = vd1_prec_intern(m_pipeline_properties, &post_slot);
 
@@ -3313,6 +3353,7 @@ void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in 
 	v.fp = m_fragment_prog;
 	v.props_id = m_vd1_prec_props_id;
 	v.props_slot = post_slot;
+	v.props_key = m_vd1_prec_props_key; // vanillad1: X536 record
 	if (fdirty)
 	{
 		const auto& f = current_fragment_program;
@@ -3335,6 +3376,11 @@ void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in 
 		v.written_mask = 0;
 		v.ref_mask = 0;
 		v.zeta_cyclic = false;
+	}
+	// vanillad1: X536 record: a store over a live entry with another key (an eviction; a reused-slot miss rewrites its own key)
+	if (t.tag[ctx.slot] && std::memcmp(t.key[ctx.slot].w, ctx.key.w, sizeof(ctx.key.w)) != 0)
+	{
+		st[vd1p_evict]++;
 	}
 	t.key[ctx.slot] = ctx.key;
 	t.tag[ctx.slot] = ctx.hash;
@@ -3371,6 +3417,7 @@ bool VKGSRender::load_program()
 	if (!vd1_prec)
 	{
 		m_vd1_prec_props_id = 0;
+		m_vd1_prec_props_key = 0; // vanillad1: X536 record
 	}
 	vd1_prec_ctx_t vd1_pctx;
 	if (vd1_prec &&

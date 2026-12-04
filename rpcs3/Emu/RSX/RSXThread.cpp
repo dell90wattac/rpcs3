@@ -2380,6 +2380,11 @@ namespace rsx
 			u32 fp_hit = 0, fp_miss = 0, fp_seed = 0, fp_bad = 0, vp_seed = 0, vp_bad = 0;
 			// vanillad1: X536 PREC
 			std::array<vd1_fpcand_t, 256> fpc{};
+			// vanillad1: X536 record: the fragment identities by content (2,048 entries, 512 sets of 4 ways, chosen by the
+			// analysis' X302 hash, start and length): a candidate miss whose bytes were seen before takes their identity back
+			// instead of a new one (build 1 made a new identity at every candidate miss: 138k a 10 s at the plaza)
+			std::array<vd1_fpcand_t, 2048> fpi{};
+			std::array<u8, 512> fpi_way{};
 			vd1_unit_intern_t units{};
 			u32 next_id = 2;               // identities of every kind; 1 = the NOP substitute; never reused (a wrap moves the epoch)
 			u32 epoch = 0;                 // moved when next_id wraps: the backend's record is emptied
@@ -2468,13 +2473,24 @@ namespace rsx
 			return true;
 		}
 
-		u32 vd1_fpcand_slot(const void* ptr, u32 shader_control)
+		// vanillad1: X536 record: the first 16 ucode bytes only (the shader control word is no input of the analysis; with it in
+		// the index one program under two control words took two slots)
+		u32 vd1_fpcand_slot(const void* ptr)
 		{
 			u32 w[4];
 			std::memcpy(w, ptr, sizeof(w));
-			u64 h = u64{shader_control} * 0xC2B2AE3D27D4EB4Full;
+			u64 h = 0xC2B2AE3D27D4EB4Full;
 			for (u32 v : w) h = (h ^ v) * 0x100000001B3ull;
 			return static_cast<u32>((h ^ (h >> 29) ^ (h >> 47)) & 255);
+		}
+
+		// vanillad1: X536 record: the by-content table's set for an analysis (its X302 hash, start and length)
+		u32 vd1_fpi_set(const program_hash_util::fragment_program_utils::fragment_program_metadata& m)
+		{
+			u64 h = static_cast<u64>(m.ucode_hash) ^ (u64{m.program_start_offset} * 0x9E3779B97F4A7C15ull) ^
+				(u64{m.program_ucode_length} * 0xC2B2AE3D27D4EB4Full);
+			h ^= h >> 31;
+			return static_cast<u32>((h ^ (h >> 17)) & 511);
 		}
 
 		u64 vd1_hash_words(const u32* w, usz count)
@@ -2564,9 +2580,13 @@ namespace rsx
 		bool vd1_cand_hit = false;
 		if (vd1_prec)
 		{
-			vd1_cand = &vd1_p.fpc[vd1_fpcand_slot(data_ptr, method_registers.shader_control())];
+			vd1_cand = &vd1_p.fpc[vd1_fpcand_slot(data_ptr)];
 			vd1_cand_hit = vd1_cand->id && vd1_fpcand_match(data_ptr, *vd1_cand);
 			m_vd1_prec_fp_stats[vd1_cand_hit ? 0 : 1]++;
+			if (!vd1_cand_hit)
+			{
+				m_vd1_prec_fp_stats[vd1_cand->id ? 3 : 4]++; // vanillad1: X536 record: a miss into an occupied / an empty slot
+			}
 		}
 
 		if (vd1_cand_hit && vd1_prec == 1)
@@ -2625,8 +2645,36 @@ namespace rsx
 				}
 				else
 				{
+					// vanillad1: X536 record: the identity by content. These bytes' own analysis has just run, so a by-content
+					// entry with an equal analysis (start, length, X302 hash and the rest) covers exactly the slots that
+					// analysis read; the slot-by-slot compare then proves the bytes equal (constants skipped) and the old
+					// identity names this content. Not found: a new identity, filed by content (round-robin in its set).
 					const auto* p = static_cast<const u8*>(data_ptr);
-					vd1_cand->id = vd1_prec_new_id(vd1_p);
+					const u32 fpi_set = vd1_fpi_set(current_fp_metadata);
+					u32 id = 0;
+					for (u32 w = 0; w < 4 && !id; w++)
+					{
+						const auto& e = vd1_p.fpi[fpi_set * 4 + w];
+						if (e.id && vd1_meta_equal(e.meta, current_fp_metadata) && vd1_fpcand_match(data_ptr, e))
+						{
+							id = e.id;
+						}
+					}
+					if (id)
+					{
+						m_vd1_prec_fp_stats[5]++;
+					}
+					else
+					{
+						id = vd1_prec_new_id(vd1_p);
+						m_vd1_prec_fp_stats[6]++;
+						m_vd1_prec_fp_born = true;
+						auto& e = vd1_p.fpi[fpi_set * 4 + (vd1_p.fpi_way[fpi_set]++ & 3)];
+						e.id = id;
+						e.meta = current_fp_metadata;
+						e.bytes.assign(p, p + current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length);
+					}
+					vd1_cand->id = id;
 					vd1_cand->meta = current_fp_metadata;
 					vd1_cand->bytes.assign(p, p + current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length);
 				}
@@ -2807,7 +2855,11 @@ namespace rsx
 					if (vd1_prec)
 					{
 						// vanillad1: X536 PREC: the entry's identity (made here for an entry stored while SP60 was off)
-						if (!e.vd1_id) e.vd1_id = vd1_prec_new_id(vd1_p);
+						if (!e.vd1_id)
+						{
+							e.vd1_id = vd1_prec_new_id(vd1_p);
+							m_vd1_prec_vp_born = true; // vanillad1: X536 record: the miss diagnostic
+						}
 						m_vd1_prec_vp_ident = e.vd1_id;
 					}
 					if (vd1_prec == 1)
@@ -2856,6 +2908,7 @@ namespace rsx
 				vd1_p.vp_cur = &e;
 				// vanillad1: X536 PREC: new content, a new identity (0 while SP60 is off: made at the entry's first hit with it on)
 				e.vd1_id = vd1_prec ? vd1_prec_new_id(vd1_p) : 0;
+				m_vd1_prec_vp_born = m_vd1_prec_vp_born || vd1_prec; // vanillad1: X536 record: the miss diagnostic
 				m_vd1_prec_vp_ident = e.vd1_id;
 			}
 		}
@@ -3346,8 +3399,12 @@ namespace rsx
 			}
 
 			vd1_unit_in_t in{};
-			std::memcpy(in.regs, &REGS(m_ctx)->registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
-			in.regs[8] = REGS(m_ctx)->registers[NV4097_SET_TEXTURE_CONTROL3 + i];
+			// vanillad1: X536 record: only the five words get_current_fragment_program reads through rsx::fragment_texture (FORMAT:
+			// format, location, UN; ADDRESS: wraps, zfunc; CONTROL0: enable, alpha kill; CONTROL1: remap, decoded_remap's override;
+			// FILTER: min / mag filter). OFFSET, IMAGE_RECT, BORDER_COLOR and CONTROL3 stay 0: nothing the record keys or stores reads
+			// them (what the texture's address and size change reaches the function through the descriptor, below). An identity
+			// per sampling set-up, not per texture.
+			std::memcpy(&in.regs[1], &REGS(m_ctx)->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
 			in.unit = i;
 			if (const auto* d = fs_sampler_state[i].get())
 			{
@@ -3355,6 +3412,15 @@ namespace rsx
 					((d->is_cyclic_reference ? 1u : 0u) << 24);
 				static_assert(sizeof(d->texcoord_xform) <= sizeof(in.xform));
 				std::memcpy(in.xform, &d->texcoord_xform, sizeof(d->texcoord_xform));
+				if (!d->texcoord_xform.clamp)
+				{
+					// vanillad1: X536 record: clamp_min / clamp_max are never set by a resolve that clears clamp (both
+					// sampled_image_descriptor constructors, texture_cache.h): stack bytes, other ones at every resolve, which made a
+					// new identity per resolve. get_current_fragment_program reads them only when clamp is set: zeroed here.
+					const auto* x0 = reinterpret_cast<const u8*>(&d->texcoord_xform);
+					const usz off = static_cast<usz>(reinterpret_cast<const u8*>(&d->texcoord_xform.clamp_min) - x0);
+					std::memset(reinterpret_cast<u8*>(in.xform) + off, 0, sizeof(d->texcoord_xform.clamp_min) + sizeof(d->texcoord_xform.clamp_max));
+				}
 				in.fex[0] = d->format_ex.features;
 				in.fex[1] = d->format_ex.texel_remap_control;
 			}
@@ -3384,6 +3450,7 @@ namespace rsx
 				if (e.id && e.hash == h && e.in == in)
 				{
 					id = e.id;
+					m_vd1_prec_unit_stats[4]++; // vanillad1: X536 record: found in the intern table
 					break;
 				}
 			}
@@ -3400,6 +3467,7 @@ namespace rsx
 				e.hash = h;
 				e.in = in;
 				m_vd1_prec_unit_stats[1]++;
+				m_vd1_prec_unit_born = true; // vanillad1: X536 record: the miss diagnostic
 			}
 			t.last_in[i] = in;
 			t.last_id[i] = id;

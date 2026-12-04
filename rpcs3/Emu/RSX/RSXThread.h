@@ -332,8 +332,14 @@ namespace rsx
 		// readers of what get_current_fragment_program / get_current_vertex_program read. 0 = unknown (the record is not used).
 		u32 m_vd1_prec_fp_ident = 0;       // 1 = the NOP substitute
 		u32 m_vd1_prec_vp_ident = 0;
-		u32 m_vd1_prec_fp_stats[3]{};      // candidate hits, misses, check-mode analysis different (read and cleared by the backend)
-		u32 m_vd1_prec_unit_stats[4]{};    // unit identities kept, interned; compares skipped (no resolve mark); check: changed without a mark
+		u32 m_vd1_prec_fp_stats[7]{};      // candidate hits, misses, check-mode analysis different (read and cleared by the backend);
+		                                   // vanillad1: X536 record: misses into an occupied slot, an empty one; identities found by content, new
+		u32 m_vd1_prec_unit_stats[5]{};    // unit identities kept, interned (new); compares skipped (no resolve mark); check: changed without a mark;
+		                                   // vanillad1: X536 record: found in the intern table
+		// vanillad1: X536 record: an identity was made since the backend's last record step (its miss diagnostic reads and clears them)
+		bool m_vd1_prec_fp_born = false;
+		bool m_vd1_prec_vp_born = false;
+		bool m_vd1_prec_unit_born = false;
 		// vanillad1: X536 merge: the fragment units whose record inputs (9 registers, the descriptor fields) may have changed
 		// since vd1_prec_unit_ids last read them: set by VKGSRender::load_texture_env at every point that can change them,
 		// read and cleared (for the units it reads) by vd1_prec_unit_ids. All set at start. RSX thread only.
