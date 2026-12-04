@@ -23,9 +23,12 @@ namespace vd1
 	X(SP45) X(SP46) X(SP47) X(SP48) X(SP49) X(SP50) X(SP51) X(SP52) X(SP53) X(SP54) X(SP55) X(SP56) \
 	X(SP57) X(SP58) X(SP59) \
 	X(SP60) \
-	X(SP61)
-	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check); 132 of the 160 flags used
+	X(SP61) \
+	X(SP63)
+	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
+	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
+	// (SP62 is not used: build 2's texture part 2 was not built; 134 of the 160 flags used)
 
 	enum class lf : u32
 	{
