@@ -212,6 +212,8 @@ private:
 		vk::sampler* smp = nullptr;
 		u8 lod_shift = 0;
 		u32 bgen = 0; // vanillad1: X536 build 2 texture (SP61): m_vd1_rm_blit_gen at the store
+		bool x302 = false; // vanillad1: X536 build 2 texture (SP61=3 shadow): the unit ended on an X302 bind memo hit (refused by the narrower rule)
+		u32 ioaddr = 0;    // vanillad1: X536 build 2 texture (SP61=3 shadow): rsx::get_address(offset, location) at the store (0 = not taken)
 	};
 	std::array<vd1_rmemo_t, 512> m_vd1_rmemo{}; // X527.14l: 128 sets x 4 ways
 	std::array<u8, 128> m_vd1_rmemo_way{}; // X527.14l: each set's next way to replace

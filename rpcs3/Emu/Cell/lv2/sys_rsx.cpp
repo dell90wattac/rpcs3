@@ -534,6 +534,8 @@ error_code sys_rsx_context_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea
 		table.io[ea + i].release(static_cast<u32>(io + i) << 20);
 	}
 
+	rsx::g_vd1_io_maps.fetch_add(1, std::memory_order_relaxed); // vanillad1: X536 build 2 texture (SP61=3 shadow): counted
+
 	return CELL_OK;
 }
 
@@ -578,6 +580,8 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
 		table.ea[io++].release(-1);
 		if (ea_entry + 1) table.io[ea_entry >> 20].release(-1);
 	}
+
+	rsx::g_vd1_io_unmaps.fetch_add(1, std::memory_order_relaxed); // vanillad1: X536 build 2 texture (SP61=3 shadow): counted
 
 	return CELL_OK;
 }

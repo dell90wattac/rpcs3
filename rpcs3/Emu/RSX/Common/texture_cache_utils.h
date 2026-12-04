@@ -5,6 +5,7 @@
 #include "TextureUtils.h"
 
 #include "Emu/Memory/vm.h"
+#include "Emu/vd1_live.h" // vanillad1: X536 build 2 texture (SP61=3 shadow)
 #include "Emu/RSX/Host/MM.h"
 #include "util/vm.hpp"
 
@@ -1311,6 +1312,16 @@ namespace rsx
 				return;
 
 			if (dirty && !new_dirty && m_block) m_block->vd1_epoch++; // vanillad1: X527.15 SP21: made clean
+			// vanillad1: X536 build 2 texture (SP61 >= 3, re/notes/X536/deep_re_rmemo.md "The smallest set of changes" 1): the block's
+			// epoch also moves when a texture section turns dirty (unprotect, discard, destroy and eviction all pass here), so RMEMO's
+			// btag covers "the section stopped being clean", which only the global cache tag covered. Texture contexts only: vertex
+			// watches and render-target sections stay out. Only while SP61 >= 3 (sections turned dirty before then moved nothing)
+			if (!dirty && new_dirty && m_block &&
+				(static_cast<u32>(context) & (texture_upload_context::shader_read | texture_upload_context::blit_engine_src | texture_upload_context::blit_engine_dst)) &&
+				vd1::live(vd1::lf::SP61) >= 3) [[unlikely]]
+			{
+				m_block->vd1_epoch++;
+			}
 			if (!dirty && new_dirty && context == texture_upload_context::vd1_vertex) [[unlikely]] // X527.15 SP24
 			{
 				g_vd1_vx_dirty_by[g_vd1_vx_cause < 6 ? g_vd1_vx_cause : 5]++;
