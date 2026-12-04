@@ -7,7 +7,8 @@
 //   1  use: the record is built in cached memory and written into the ring with one contiguous copy; a single-pass draw
 //      whose record is byte for byte the last one written in this frame (same heap) takes that record's index instead
 //      (no ring allocation, no write)
-//   2  check: stock writes the ring; the use mode's record and its repeat decision are made alongside and compared, over
+//   2  check: stock writes the ring; the use mode's record and its repeat decision are made alongside; a would-be repeat reads
+//      the kept slot back from the ring and compares it with stock's record now (review G1); records compared, over
 //      every byte stock writes, with the record stock builds; counters of what changes from draw to draw
 //   3  write: as 1 without the repeat (every record built in cached memory, one contiguous copy) to tell the two apart
 //   4  measure: stock, with the counters and tsc ticks for each piece between ladder rungs 62 and 63
@@ -34,7 +35,7 @@ namespace vd1_vxenv
 	};
 
 	// The tsc pieces timed in mode 4, in the order they run
-	enum tick : u32
+	enum tick_piece : u32
 	{
 		tk_occlusion,  // the occlusion query begin block (rarely taken)
 		tk_alloc,      // the two view copies and the clause's ring allocation
@@ -60,7 +61,7 @@ namespace vd1_vxenv
 		u64 written = 0, reused = 0;
 		u64 miss_none = 0, miss_frame = 0, miss_heap = 0, miss_bytes = 0; // mode 1, deferred draws that wrote: why not reused
 		// mode 2
-		u64 compared = 0, different = 0, repeats = 0, repeats_different = 0;
+		u64 compared = 0, different = 0, repeats = 0, repeats_ring_different = 0; // ring: the kept slot read back (X536 review G1)
 		// modes 2 and 4: what changed from the draw before (both records built the use mode's way)
 		u64 counted = 0;
 		u64 chg_base = 0, chg_draw_id = 0, chg_xform = 0, chg_vsctx = 0, chg_fsconst = 0, chg_fsctx = 0, chg_texbase = 0,
