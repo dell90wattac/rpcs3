@@ -873,6 +873,7 @@ VKGSRender::~VKGSRender()
 
 	// Heaps
 	vk::data_heap_manager::reset();
+	vd1_vxenv::g_state.last_valid = false; // vanillad1: X536 build 2 geometry (SP63): the kept record went with its ring (the frame id restarts too)
 
 	// Fallback bindables
 	null_buffer.reset();
@@ -4387,9 +4388,9 @@ namespace
 
 		rsx_log.notice("vanillad1: VXREC 10s: SP63=%u records %llu (immediate or inline %llu, in clauses of several passes %llu); "
 			"written %llu, repeats taken %llu (not taken: none kept %llu, new frame %llu, heap moved %llu, bytes differ %llu); "
-			"check: compared %llu, different %llu, repeats %llu, repeats different %llu",
+			"check: compared %llu, different %llu, repeats %llu, repeats whose ring slot differs from stock %llu",
 			s.mode, s.records, s.immediate, s.multi_pass, s.written, s.reused, s.miss_none, s.miss_frame, s.miss_heap, s.miss_bytes,
-			s.compared, s.different, s.repeats, s.repeats_different);
+			s.compared, s.different, s.repeats, s.repeats_ring_different);
 
 		if (s.counted)
 		{
@@ -4578,7 +4579,9 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 			// Exact: the bytes are the same, so the shader reads the same parameters at the old index. Safe: the old record was
 			// written in this frame (the frame id advances right after tag_frame_end takes the heap snapshot that later frees
 			// it, VKPresent.cpp), into this heap's buffer (a grown heap is a new buffer), and the ring never hands out a range
-			// of the frame being recorded; the record buffer this draw binds is that same buffer.
+			// of the frame being recorded; the layout stream info names that same buffer. (Review N3: load_program_env bound the
+			// stream before this draw's upload_vertex_data renews the info after a grow, so for a draw or two after a mid-draw
+			// grow the bound buffer can be the old one: stock reads the old buffer there too, an upstream quirk, not a new one.)
 			if (!vd1_g.last_valid) s.miss_none++;
 			else if (vd1_g.last_frame != frame) s.miss_frame++;
 			else if (vd1_g.last_heap != heap || vd1_g.last_buffer != buffer || m_vertex_layout_stream_info.buffer != m_vertex_layout_ring_info.heap->value) s.miss_heap++;
@@ -4673,8 +4676,17 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 			m_vertex_layout_stream_info.buffer == m_vertex_layout_ring_info.heap->value &&
 			std::memcmp(b.b, vd1_g.last.b, vd1_vxenv::c_record_bytes) == 0)
 		{
+			// vanillad1: X536 build 2 geometry (review G1): the slot the repeat would bind, read back from the ring (stock wrote
+			// it there; one read of write-combined memory per would-be repeat, check mode only), against stock's record now,
+			// over the bytes stock writes for this program. Tests what the repeat rests on: the kept index is the right slot,
+			// and nothing rewrote it in this frame. (A shadow heap's map() also notes a dirty range: a redundant copy of the
+			// same bytes.)
 			s.repeats++;
-			if (!vd1_vx_masked_equal(a.b, vd1_g.last.b, mask)) s.repeats_different++;
+			vd1_vxenv::record_t ring;
+			const auto* src = m_vertex_layout_ring_info.map(u64{vd1_g.last_index} * 168u, 168u);
+			std::memcpy(ring.b, src, vd1_vxenv::c_record_bytes);
+			m_vertex_layout_ring_info.unmap();
+			if (!vd1_vx_masked_equal(a.b, ring.b, mask)) s.repeats_ring_different++;
 		}
 		else
 		{
