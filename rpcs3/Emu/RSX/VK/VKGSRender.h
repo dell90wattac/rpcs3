@@ -40,6 +40,14 @@ void vd1_vx_shutdown();         // vanillad1: X527.15 SP24: VKVertexBuffers.cpp
 // vanillad1: X527.21 OFFSCREEN (SP48): VKVertexBuffers.cpp; true = this draw is proven wholly outside its view
 bool vd1_off_draw(u32 mode, u32 gate, bool depth_only, vk::texture_cache& tc, const vk::render_device& dev, u64 max_view);
 
+// vanillad1: X536 build 2 texture (SP61): who marked the samplers dirty (VKGSRender::m_vd1_sdm_src's bits; the RMEMO 10-s line).
+// flip and unattributed have no setter bit: a draw that saw the mark with the flip index moved, or with no bit at all
+enum vd1_sdm_t : u32
+{
+	vd1_sdm_fault, vd1_sdm_unmap, vd1_sdm_pressure, vd1_sdm_tile, vd1_sdm_fault_wb, vd1_sdm_rb32, vd1_sdm_blit, vd1_sdm_gpu_light,
+	vd1_sdm_sdsm, vd1_sdm_stale, vd1_sdm_rung, vd1_sdm_flip, vd1_sdm_unattributed, vd1_sdm_count
+};
+
 class VKGSRender : public GSRender, public ::rsx::reports::ZCULL_control
 {
 private:
@@ -97,6 +105,7 @@ private:
 		const VKFragmentProgram* fp;
 		u32 props_id;   // the properties the lookup left (after its validation), interned
 		u32 props_slot; // ... in this slot of the intern table (a hit needs the slot to still hold that identity)
+		u32 props_key;  // vanillad1: X536 record: the same state with topology, restart flag and render pass key zeroed, interned (the next key's word 3)
 		// the fragment side, kept when get_current_fragment_program ran (key word 0, bit 0)
 		u32 fp_ctrl;
 		u32 fp_texcoord;
@@ -121,9 +130,22 @@ private:
 		std::array<vd1_prec_key_t, 4096> key{};
 		std::array<vd1_prec_val_t, 4096> val{};
 		std::array<u8, 1024> way{};
-		std::array<vd1_prec_props_t, 1024> props{}; // the pipeline state interned: 256 sets of 4 ways
-		std::array<u8, 256> props_way{};
+		std::array<vd1_prec_props_t, 2048> props{}; // the pipeline state interned: 512 sets of 4 ways (X536 record: was 256 sets; it now also holds the normalised states)
+		std::array<u8, 512> props_way{};
 		u32 next_props_id = 1;
+		// vanillad1: X536 record (r2): per entry bit 0 = hit since the replacement pointer last passed it (second chance),
+		// bit 1 = hit since it was stored (the diagnostic); both cleared by a store
+		std::array<u8, 4096> flags{};
+		// vanillad1: X536 record (r2), the diagnostic: the hashes of evicted keys (direct-mapped), and per (fragment identity,
+		// vertex identity) pair the last key seen (check mode only)
+		std::array<u64, 16384> evicted{};
+		struct pair_t
+		{
+			u32 fp;
+			u32 vp;
+			vd1_prec_key_t key;
+		};
+		std::array<pair_t, 4096> pairs{};
 	};
 	// One load_program's record step, from vd1_prec_begin to vd1_prec_end
 	struct vd1_prec_ctx_t
@@ -133,7 +155,7 @@ private:
 		int early = 0;         // with a program bound: the decoded state against m_pipeline_properties, 1 equal, 2 not (0 = not compared)
 		bool keyed = false;    // the key was built
 		bool hit = false;      // check mode: the record's entry for this key
-		u32 slot = 0;          // the entry's index (a hit), or the one a store replaces
+		u32 slot = 0;          // the entry's index (a hit), or a free way / umax on a miss (X536 record r2: the victim is then picked at the store)
 		u64 hash = 0;
 		u32 gstate0 = 0;       // m_graphics_state when the step began
 		u32 wraps = 0;         // m_vd1_prec_wraps when the step began
@@ -141,9 +163,13 @@ private:
 	};
 	std::unique_ptr<vd1_prec_table_t> m_vd1_prec;
 	u32 m_vd1_prec_props_id = 0;   // m_pipeline_properties' identity (0 = unknown: SP60 off, or not yet interned)
+	// vanillad1: X536 record: m_pipeline_properties with topology, restart flag and render pass key zeroed, interned: the key's
+	// word 3 for a draw without the config bit (stock overwrites exactly those three fields before its lookup); 0 = unknown
+	u32 m_vd1_prec_props_key = 0;
+	bool m_vd1_prec_state_born = false; // X536 record: a normalised state identity was made since the last record step
+	bool m_vd1_prec_intern_new = false; // X536 record: the last vd1_prec_intern made a new identity
 	u32 m_vd1_prec_clear_gen = 0;  // the program cache's clear() count the table was filled under
-	u32 m_vd1_prec_epoch = 0;      // the identities' epoch the table was filled under
-	u64 m_vd1_prec_stats[32]{};
+	u64 m_vd1_prec_stats[64]{}; // vanillad1: X536 record: 64 (the diagnostics' fields)
 	vk::pipeline_props m_vd1_prec_decoded; // the state decoded by the record step, used by stock's step after a miss
 	u32 vd1_prec_intern(const vk::pipeline_props& props, u32* slot);
 	u32 m_vd1_prec_wraps = 0;      // the intern table's identities wrapped (every entry dropped): a step across it stores nothing
@@ -185,10 +211,23 @@ private:
 		vk::texture_cache::sampled_image_descriptor desc{};
 		vk::sampler* smp = nullptr;
 		u8 lod_shift = 0;
+		u32 bgen = 0; // vanillad1: X536 build 2 texture (SP61): m_vd1_rm_blit_gen at the store
+		bool x302 = false; // vanillad1: X536 build 2 texture (SP61=3 shadow): the unit ended on an X302 bind memo hit (refused by the narrower rule)
+		u32 ioaddr = 0;    // vanillad1: X536 build 2 texture (SP61=3 shadow): rsx::get_address(offset, location) at the store (0 = not taken)
 	};
 	std::array<vd1_rmemo_t, 512> m_vd1_rmemo{}; // X527.14l: 128 sets x 4 ways
 	std::array<u8, 128> m_vd1_rmemo_way{}; // X527.14l: each set's next way to replace
 	bool m_vd1_rmemo_any = false; // an entry was stored since the last emptying
+	// vanillad1: X536 build 2 texture (SP61, re/notes/X536/build2_texture.md): RMEMO not emptied by a blit. Every setter of
+	// m_samplers_dirty also sets its source bit (counted by load_texture_env's RMEMO line). With SP61 >= 1 a blit's mark is held
+	// in m_vd1_blit_dirty instead of m_samplers_dirty: load_texture_env reads the two together for everything stock does with the
+	// mark (every unit resolved again, the X302 memo emptied, TEXU's counts), and only RMEMO's emptying reads m_samplers_dirty
+	// alone, so any other source, known or not (the flip, a fault, an unmap ...), still empties it. The sources: vd1_sdm_t above
+	// the class.
+	atomic_t<u32> m_vd1_sdm_src = { 0 }; // the setters' bits since a draw last read them (fault and unmap: other threads)
+	bool m_vd1_blit_dirty = false;       // SP61 >= 1: a blit's mark (RSX thread only: blits run in the FIFO, NV3089)
+	u32 m_vd1_rm_blit_gen = 0;           // moved when a blit-only mark kept a non-empty RMEMO (SP61 >= 1)
+	void vd1_sdm(u32 src) { m_vd1_sdm_src.fetch_or(1u << src); }
 	std::array<vk::sampler*, rsx::limits::vertex_textures_count> vs_sampler_handles{};
 
 	std::unique_ptr<vk::buffer_view> m_persistent_attribute_storage;

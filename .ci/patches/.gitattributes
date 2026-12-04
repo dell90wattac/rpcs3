@@ -1,0 +1,2 @@
+# vanillad1 (X536): patches are applied byte for byte to submodules (git apply); never convert their line endings
+*.patch -text
