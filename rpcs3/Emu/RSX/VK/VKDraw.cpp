@@ -614,6 +614,10 @@ namespace vd1_texu
 		rm_empties, rm_dropped, rm_evicted, // X527.14l
 		rm_old_bytes, // X527.14m
 		xb_kept, xb_hits, xb_compared, xb_different, sdm_draws, sdm_empties, // vanillad1: X536 build 2 texture (SP61)
+		// vanillad1: X536 build 2 texture (SP61=3 shadow, re/notes/X536/deep_re_rmemo.md): the narrower rule, counted only
+		sh_found, sh_ctag, sh_stag, sh_rejected, sh_would_ctag, sh_would_stag, sh_would_other,
+		sh_fail_x302, sh_fail_btag, sh_fail_bound, sh_fail_io, sh_fail_bytes,
+		sh_compared, sh_different, sh_cpu_upload, sh_stock_x302, sh_stored, sh_stored_x302,
 		count
 	};
 
@@ -664,6 +668,23 @@ namespace vd1_texu
 				"that kept the memo %llu; hits on entries kept across a blit %llu; check (SP61=2): compared %llu, different %llu",
 				vd1::live(vd1::lf::SP61), g[sdm_draws], seen, g[sdm_empties], emptied, g[xb_kept], g[xb_hits], g[xb_compared],
 				g[xb_different]);
+
+			// vanillad1: X536 build 2 texture (SP61=3 shadow, re/notes/X536/build2_texture.md "Shadow"): the narrower rule, counted
+			if (const u32 sp61 = vd1::live(vd1::lf::SP61); sp61 >= 3)
+			{
+				const u32 maps = rsx::g_vd1_io_maps.exchange(0, std::memory_order_relaxed);
+				const u32 unmaps = rsx::g_vd1_io_unmaps.exchange(0, std::memory_order_relaxed);
+				rsx_log.notice("vanillad1: RMEMO shadow 10s: SP61=%u entries found %llu: cache tag moved %llu, surface tag moved %llu (each "
+					"counted on its own); rejected by today's rule %llu: would-be hits of the narrower rule %llu (today rejected on the "
+					"cache tag %llu, the surface tag %llu, other %llu); narrower rule refused: X302-sourced %llu, block epoch %llu, address "
+					"bound as a target %llu, IO address %llu, bytes %llu; would-be hits compared with stock %llu, different %llu, stock "
+					"took the CPU upload path %llu (must be 0), the unit ended on an X302 memo hit %llu; stored %llu, of them from an X302 "
+					"memo hit %llu; sys_rsx IO maps %u, unmaps %u",
+					sp61, g[sh_found], g[sh_ctag], g[sh_stag], g[sh_rejected], g[sh_would_ctag] + g[sh_would_stag] + g[sh_would_other],
+					g[sh_would_ctag], g[sh_would_stag], g[sh_would_other], g[sh_fail_x302], g[sh_fail_btag], g[sh_fail_bound],
+					g[sh_fail_io], g[sh_fail_bytes], g[sh_compared], g[sh_different], g[sh_cpu_upload], g[sh_stock_x302], g[sh_stored],
+					g[sh_stored_x302], maps, unmaps);
+			}
 		}
 		for (auto& v : g) v = 0;
 		for (auto& v : g_sdm_seen) v = 0;    // vanillad1: X536 build 2 texture (SP61)
@@ -914,6 +935,8 @@ void VKGSRender::load_texture_env()
 		VKGSRender::vd1_rmemo_t* vd1_rm_e = nullptr;
 		bool vd1_rm_would = false;
 		bool vd1_rm_xb = false; // vanillad1: X536 build 2 texture (SP61): a would-be hit on an entry that outlived a blit
+		bool vd1_rm_shadow = false; // vanillad1: X536 build 2 texture (SP61=3): a would-be hit of the narrower rule (a miss today)
+		bool vd1_rm_x302 = false;   // vanillad1: X536 build 2 texture: the unit ended on an X302 bind memo hit (set below, read by the store)
 		u32 r9[9]{};
 		u32 vd1_rm_flags = 0;
 
@@ -965,6 +988,40 @@ void VKGSRender::load_texture_env()
 					std::memcmp(vd1_rm_e->bytes.data(), vm::get_super_ptr<u8>(vd1_rm_e->desc.ref_address), vd1_rm_e->bytes.size()) != 0))
 					vd1_texu::g[vd1_texu::rm_old_bytes]++;
 				else vd1_rm_would = true;
+
+				// vanillad1: X536 build 2 texture (SP61=3 shadow, re/notes/X536/deep_re_rmemo.md): today's rule is unchanged. A
+				// found entry it rejects is tried against the narrower rule (no cache tag: the block epoch with the dirty bump in
+				// set_dirty; no surface tag: the address not bound as a target, compressed formats untested; the IO address as
+				// stored; no entry that came from an X302 memo hit; the small-texture bytes as today). A would-be hit is counted
+				// by what today's rule rejected it on; stock still resolves the unit, and the scope compares the result
+				if (vd1_sp61 >= 3)
+				{
+					namespace t = vd1_texu;
+					const bool c_bad = vd1_rm_e->ctag != m_texture_cache.vd1_cache_tag();
+					const bool s_bad = vd1_rm_e->stag != m_rtts.cache_tag;
+					t::g[t::sh_found]++;
+					if (c_bad) t::g[t::sh_ctag]++;
+					if (s_bad) t::g[t::sh_stag]++; // counted on its own (the else-if chain above hides it behind the cache tag)
+					if (!vd1_rm_would)
+					{
+						t::g[t::sh_rejected]++;
+						const u32 ref = vd1_rm_e->desc.ref_address;
+						const bool compressed = rsx::texture_cache_helpers::is_compressed_gcm_format(tex.format() & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN));
+						if (vd1_rm_e->x302) t::g[t::sh_fail_x302]++;
+						else if (vd1_rm_e->btag != m_texture_cache.vd1_block_epoch(ref)) t::g[t::sh_fail_btag]++;
+						else if (!compressed && (!ref || m_rtts.address_is_bound(ref))) t::g[t::sh_fail_bound]++;
+						else if (!vd1_rm_e->ioaddr || rsx::get_address(tex.offset(), tex.location()) != vd1_rm_e->ioaddr) t::g[t::sh_fail_io]++;
+						else if (!vd1_rm_e->bytes.empty() &&
+							(!vm::check_addr(ref, vm::page_readable, ::size32(vd1_rm_e->bytes)) ||
+							std::memcmp(vd1_rm_e->bytes.data(), vm::get_super_ptr<u8>(ref), vd1_rm_e->bytes.size()) != 0))
+							t::g[t::sh_fail_bytes]++;
+						else
+						{
+							vd1_rm_shadow = true;
+							t::g[c_bad ? t::sh_would_ctag : s_bad ? t::sh_would_stag : t::sh_would_other]++;
+						}
+					}
+				}
 			}
 			else
 			{
@@ -1041,7 +1098,10 @@ void VKGSRender::load_texture_env()
 			u32 pre_addr;
 			u32 pre_len;     // 0 = no copy (a section of 4 KiB or more, or none taken)
 			bool pre_ok;
-			bool xb;         // vanillad1: X536 build 2 texture (SP61=2): a would-be hit on an entry that outlived a blit
+			bool xblit;      // vanillad1: X536 build 2 texture (SP61=2): a would-be hit on an entry that outlived a blit
+			bool shadow;     // vanillad1: X536 build 2 texture (SP61=3): the narrower rule's would-be hit: compared before the store
+			const bool* x302; // vanillad1: X536 build 2 texture: the unit took an X302 memo hit (declared before the scope: alive here)
+			u32 misses0;     // vanillad1: X536 build 2 texture (SP61=3): the texture cache's CPU upload count before stock's lookup
 
 			~vd1_rm_scope_t()
 			{
@@ -1049,10 +1109,11 @@ void VKGSRender::load_texture_env()
 				vk::sampler* smp = self->fs_sampler_handles[unit];
 				const u8 shift = s_vd1_texrepl_shift[unit];
 
-				if (would) // check mode: the entry against what stock ended on, field by field
+				// vanillad1: X536 build 2 texture: the entry against what stock ended on, field by field (RMEMO's check, made a lambda so
+				// the SP61=3 shadow compares the same way; fields = count each differing field, as the check modes do)
+				auto differs = [&](bool fields) -> bool
 				{
 					namespace t = vd1_texu;
-					t::g[xb ? t::xb_compared : t::rm_compared]++; // vanillad1: X536 build 2 texture (SP61): its own count
 					const bool d_img = e->desc.image_handle != desc->image_handle;
 					const bool d_ref = e->desc.ref_address != desc->ref_address;
 					const bool d_ctx = e->desc.upload_context != desc->upload_context;
@@ -1069,15 +1130,38 @@ void VKGSRender::load_texture_env()
 							std::memcmp(xa.clamp_max, xb.clamp_max, sizeof(xa.clamp_max)) != 0));
 					const bool d_smp = e->smp != smp;
 					const bool d_sh = e->lod_shift != shift;
-					if (d_img) t::g[t::rd_img]++;
-					if (d_ref) t::g[t::rd_ref]++;
-					if (d_ctx) t::g[t::rd_ctx]++;
-					if (d_cls) t::g[t::rd_cls]++;
-					if (d_cyc) t::g[t::rd_cyc]++;
-					if (d_xf) t::g[t::rd_xf]++;
-					if (d_smp) t::g[t::rd_smp]++;
-					if (d_sh) t::g[t::rd_sh]++;
-					if (d_img || d_ref || d_ctx || d_cls || d_cyc || d_xf || d_smp || d_sh) t::g[xb ? t::xb_different : t::rm_different]++;
+					if (fields)
+					{
+						if (d_img) t::g[t::rd_img]++;
+						if (d_ref) t::g[t::rd_ref]++;
+						if (d_ctx) t::g[t::rd_ctx]++;
+						if (d_cls) t::g[t::rd_cls]++;
+						if (d_cyc) t::g[t::rd_cyc]++;
+						if (d_xf) t::g[t::rd_xf]++;
+						if (d_smp) t::g[t::rd_smp]++;
+						if (d_sh) t::g[t::rd_sh]++;
+					}
+					return d_img || d_ref || d_ctx || d_cls || d_cyc || d_xf || d_smp || d_sh;
+				};
+
+				// vanillad1: X536 build 2 texture (SP61=3 shadow): a would-be hit of the narrower rule is a miss today, so stock ran:
+				// compared before the store below replaces the entry; also whether stock's lookup took the CPU upload path (a dirty
+				// section re-uploaded, maybe into the same image and view: the failure a descriptor compare cannot see; must be 0),
+				// and whether the unit ended on an X302 memo hit instead of stock's lookup (then the compare is against the memo)
+				if (shadow)
+				{
+					namespace t = vd1_texu;
+					t::g[t::sh_compared]++;
+					if (differs(false)) t::g[t::sh_different]++;
+					if (self->m_texture_cache.get_texture_upload_misses_this_frame() != misses0) t::g[t::sh_cpu_upload]++;
+					if (*x302) t::g[t::sh_stock_x302]++;
+				}
+
+				if (would) // check mode: the entry against what stock ended on, field by field
+				{
+					namespace t = vd1_texu;
+					t::g[xblit ? t::xb_compared : t::rm_compared]++; // vanillad1: X536 build 2 texture (SP61): its own count
+					if (differs(true)) t::g[xblit ? t::xb_different : t::rm_different]++;
 					return;
 				}
 
@@ -1126,6 +1210,16 @@ void VKGSRender::load_texture_env()
 				e->desc = *desc;
 				e->lod_shift = shift;
 				e->bgen = self->m_vd1_rm_blit_gen; // vanillad1: X536 build 2 texture (SP61)
+				// vanillad1: X536 build 2 texture: what the narrower rule needs (deep_re_rmemo.md): the X302 source (refused by it)
+				// and, while the SP61=3 shadow runs, the IO address the registers named at the store
+				e->x302 = *x302;
+				e->ioaddr = 0;
+				if (vd1::live(vd1::lf::SP61) >= 3)
+				{
+					e->ioaddr = rsx::get_address(tex->offset(), tex->location());
+					vd1_texu::g[vd1_texu::sh_stored]++;
+					if (e->x302) vd1_texu::g[vd1_texu::sh_stored_x302]++;
+				}
 				e->ctag = self->m_texture_cache.vd1_cache_tag();
 				e->stag = self->m_rtts.cache_tag;
 				e->btag = self->m_texture_cache.vd1_block_epoch(desc->ref_address); // X527.14j: the section's block (SP21's epoch)
@@ -1142,7 +1236,8 @@ void VKGSRender::load_texture_env()
 				vd1_texu::g[vd1_texu::rm_stored]++;
 			}
 		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex, r9, vd1_rm_flags,
-			vd1_rm_pre.data(), vd1_rm_pre_addr, vd1_rm_pre_len, vd1_rm_pre_ok, vd1_rm_xb };
+			vd1_rm_pre.data(), vd1_rm_pre_addr, vd1_rm_pre_len, vd1_rm_pre_ok, vd1_rm_xb, vd1_rm_shadow, &vd1_rm_x302,
+			vd1_rm_shadow ? m_texture_cache.get_texture_upload_misses_this_frame() : 0u };
 
 		// vanillad1: texture bind memo (X302)
 		bool vd1_memo_hit = false;
@@ -1158,6 +1253,7 @@ void VKGSRender::load_texture_env()
 				{
 					*sampler_state = slot.entries[n].desc;
 					vd1_memo_hit = true;
+					vd1_rm_x302 = true; // vanillad1: X536 build 2 texture: RMEMO's store records it (the narrower rule refuses such entries)
 					if (vd1_tu) vd1_texu::g[vd1_texu::memo_hits]++; // vanillad1: X527.14e TEXU
 					break;
 				}

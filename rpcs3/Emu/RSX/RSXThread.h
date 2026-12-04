@@ -2,6 +2,7 @@
 
 #include <queue>
 #include <deque>
+#include <atomic> // vanillad1: X536 build 2 texture (SP61=3 shadow)
 
 #include "RSXFIFO.h"
 #include "RSXOffload.h"
@@ -41,6 +42,11 @@ namespace rsx
 	class RSXDMAWriter;
 
 	struct context;
+
+	// vanillad1: X536 build 2 texture (SP61=3 shadow): successful sys_rsx IO map / unmap calls (lv2/sys_rsx.cpp), relaxed,
+	// read and zeroed by the RMEMO shadow 10-s line (VKDraw.cpp): does this game change the IO map at runtime?
+	inline std::atomic<u32> g_vd1_io_maps{0};
+	inline std::atomic<u32> g_vd1_io_unmaps{0};
 
 	namespace overlays
 	{
