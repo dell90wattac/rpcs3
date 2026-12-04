@@ -613,11 +613,16 @@ namespace vd1_texu
 		rm_old_block, rd_img, rd_ref, rd_ctx, rd_cls, rd_cyc, rd_xf, rd_smp, rd_sh, // X527.14j
 		rm_empties, rm_dropped, rm_evicted, // X527.14l
 		rm_old_bytes, // X527.14m
+		xb_kept, xb_hits, xb_compared, xb_different, sdm_draws, sdm_empties, // vanillad1: X536 build 2 texture (SP61)
 		count
 	};
 
 	static u64 g[count]{};
 	static u64 s_last_us = 0;
+	// vanillad1: X536 build 2 texture (SP61): per source (VKGSRender::vd1_sdm_t), the draws that saw the samplers marked dirty and
+	// the RMEMO emptyings those marks caused (a draw counts every source marked since the previous one)
+	static u64 g_sdm_seen[vd1_sdm_count]{};
+	static u64 g_sdm_emptied[vd1_sdm_count]{};
 
 	static void tick()
 	{
@@ -644,8 +649,25 @@ namespace vd1_texu
 				g[rm_old_cache], g[rm_old_surf], g[rm_old_block], g[rm_miss], g[rm_stored], g[rm_inelig], g[rm_compared], g[rm_different],
 				g[rd_img], g[rd_ref], g[rd_ctx], g[rd_cls], g[rd_cyc], g[rd_xf], g[rd_smp], g[rd_sh],
 				g[rm_empties], g[rm_dropped], g[rm_evicted], g[rm_old_bytes]);
+
+			// vanillad1: X536 build 2 texture (SP61): what marks the samplers dirty, and what empties the memo, by source
+			static constexpr const char* s_sdm_names[vd1_sdm_count] = { "fault", "unmap", "memory pressure", "tile unbound",
+				"fault write-back", "RB32", "blit", "GPU light", "sdsm", "stale replacement", "rung change", "flip", "unattributed" };
+			std::string seen, emptied;
+			for (u32 s = 0; s < vd1_sdm_count; s++)
+			{
+				fmt::append(seen, "%s%s %llu", s ? ", " : "", s_sdm_names[s], g_sdm_seen[s]);
+				fmt::append(emptied, "%s%s %llu", s ? ", " : "", s_sdm_names[s], g_sdm_emptied[s]);
+			}
+			rsx_log.notice("vanillad1: RMEMO 10s: SP61=%u draws that saw the samplers marked dirty %llu, by source (a draw counts every "
+				"source marked since the previous one): %s; the memo emptied by those marks %llu times, by source: %s; blit-only marks "
+				"that kept the memo %llu; hits on entries kept across a blit %llu; check (SP61=2): compared %llu, different %llu",
+				vd1::live(vd1::lf::SP61), g[sdm_draws], seen, g[sdm_empties], emptied, g[xb_kept], g[xb_hits], g[xb_compared],
+				g[xb_different]);
 		}
 		for (auto& v : g) v = 0;
+		for (auto& v : g_sdm_seen) v = 0;    // vanillad1: X536 build 2 texture (SP61)
+		for (auto& v : g_sdm_emptied) v = 0;
 	}
 }
 
@@ -669,10 +691,42 @@ void VKGSRender::load_texture_env()
 		vd1_texu::tick();
 	}
 
+	// vanillad1: X536 build 2 texture (SP61): a blit's mark held apart from m_samplers_dirty (VKGSRender::scaled_image_from_memory,
+	// SP61 >= 1). Everything stock does with the mark reads the two together (vd1_blit_sd below: the X302 memo, TEXU, every unit's
+	// skip test; end()'s DRAWCLASS and PHASE rows); only RMEMO's emptying reads m_samplers_dirty alone. Cleared with
+	// m_samplers_dirty at the end of this step.
+	const bool vd1_blit_sd = m_vd1_blit_dirty;
+	const u32 vd1_sp61 = vd1::live(vd1::lf::SP61);
+	u32 vd1_sdm_bits = 0;
+	if (m_samplers_dirty || vd1_blit_sd)
+	{
+		// The sources since the last draw that saw a mark (counted only). The flip has no bit (VKPresent.cpp is not touched): a
+		// moved flip index stands for it; a mark with no bit at all is unattributed (the start, or a setter not listed)
+		static u64 s_vd1_flip_seen = 0; // RSX thread only
+		vd1_sdm_bits = m_vd1_sdm_src.exchange(0);
+		if (int_flip_index != s_vd1_flip_seen)
+		{
+			s_vd1_flip_seen = int_flip_index;
+			vd1_sdm_bits |= 1u << vd1_sdm_flip;
+		}
+		if (!vd1_sdm_bits)
+		{
+			vd1_sdm_bits = 1u << vd1_sdm_unattributed;
+		}
+		if (vd1::live(vd1::lf::SP31))
+		{
+			vd1_texu::g[vd1_texu::sdm_draws]++;
+			for (u32 s = 0; s < vd1_sdm_count; s++)
+			{
+				if (vd1_sdm_bits & (1u << s)) vd1_texu::g_sdm_seen[s]++;
+			}
+		}
+	}
+
 	// vanillad1: texture bind memo (X302)
 	const bool vd1_memo_on = vd1::live(vd1::lf::E6) != 0;
 	auto& vd1_memo = vd1_texture_memo();
-	if (!vd1_memo_on || m_samplers_dirty)
+	if (!vd1_memo_on || m_samplers_dirty || vd1_blit_sd) // vanillad1: X536 build 2 texture (SP61): a held blit mark empties it too
 	{
 		for (auto& slot : vd1_memo)
 		{
@@ -683,11 +737,26 @@ void VKGSRender::load_texture_env()
 
 	// vanillad1: X527.14i RMEMO (SP31 >= 2): emptied when the samplers are dirty (faults, blits, every frame) or when off; the
 	// entries' sampler references are given back
+	// vanillad1: X536 build 2 texture (SP61 >= 1): a blit's mark alone (held in vd1_blit_sd) keeps the memo; the generation moves
+	// so a later hit on an entry stored before it is known (counted; SP61=2 checks it against stock)
 	const u32 vd1_rm_mode = vd1::live(vd1::lf::SP31);
+	if (m_vd1_rmemo_any && vd1_rm_mode >= 2 && vd1_blit_sd && !m_samplers_dirty)
+	{
+		m_vd1_rm_blit_gen++;
+		vd1_texu::g[vd1_texu::xb_kept]++;
+	}
 	if (m_vd1_rmemo_any && (vd1_rm_mode < 2 || m_samplers_dirty))
 	{
 		m_vd1_rmemo_any = false;
 		vd1_texu::g[vd1_texu::rm_empties]++; // X527.14l
+		if (vd1_rm_mode >= 2) // vanillad1: X536 build 2 texture (SP61): by the sources of the mark that emptied it
+		{
+			vd1_texu::g[vd1_texu::sdm_empties]++;
+			for (u32 s = 0; s < vd1_sdm_count; s++)
+			{
+				if (vd1_sdm_bits & (1u << s)) vd1_texu::g_sdm_emptied[s]++;
+			}
+		}
 		for (auto& e : m_vd1_rmemo)
 		{
 			if (e.valid) vd1_texu::g[vd1_texu::rm_dropped]++;
@@ -753,11 +822,11 @@ void VKGSRender::load_texture_env()
 		// vanillad1: X527.14e TEXU (live SP31, counts only): why each referenced unit is resolved again, and whether the
 		// resolve ended where it started (the same image view, address, context and sampler object: work that changed nothing)
 		const bool vd1_tu = vd1::live(vd1::lf::SP31) != 0;
-		const bool vd1_tu_samplers = vd1_tu && m_samplers_dirty;
+		const bool vd1_tu_samplers = vd1_tu && (m_samplers_dirty || vd1_blit_sd); // vanillad1: X536 build 2 texture (SP61)
 		const bool vd1_tu_regs = vd1_tu && m_textures_dirty[i];
 		if (vd1_tu) vd1_texu::g[vd1_texu::units]++;
 
-		if (!m_samplers_dirty &&
+		if (!(m_samplers_dirty || vd1_blit_sd) && // vanillad1: X536 build 2 texture (SP61): a held blit mark resolves every unit, as stock's
 			!m_textures_dirty[i] &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
@@ -844,6 +913,7 @@ void VKGSRender::load_texture_env()
 		// effects (X515.2's shadow note, the LOD shift record, the format-class dirty bit) still run.
 		VKGSRender::vd1_rmemo_t* vd1_rm_e = nullptr;
 		bool vd1_rm_would = false;
+		bool vd1_rm_xb = false; // vanillad1: X536 build 2 texture (SP61): a would-be hit on an entry that outlived a blit
 		u32 r9[9]{};
 		u32 vd1_rm_flags = 0;
 
@@ -902,9 +972,14 @@ void VKGSRender::load_texture_env()
 				vd1_rm_e = vd1_free ? vd1_free : &m_vd1_rmemo[vd1_set * 4 + (m_vd1_rmemo_way[vd1_set]++ & 3)];
 			}
 
-			if (vd1_rm_would && (vd1_rm_mode == 2 || vd1_rm_mode == 4))
+			// vanillad1: X536 build 2 texture (SP61): a hit on an entry stored before a blit-only mark kept the memo. By part 1's
+			// proof there is none (every such blit moved the cache tag, so the entry fails the tag test above); counted, and with
+			// SP61=2 not taken: stock resolves the unit and the scope below compares it with the entry
+			vd1_rm_xb = vd1_rm_would && vd1_rm_e->bgen != m_vd1_rm_blit_gen;
+			if (vd1_rm_would && (vd1_rm_mode == 2 || vd1_rm_mode == 4) && !(vd1_rm_xb && vd1_sp61 == 2))
 			{
 				vd1_texu::g[vd1_texu::rm_hits]++;
+				if (vd1_rm_xb) vd1_texu::g[vd1_texu::xb_hits]++; // vanillad1: X536 build 2 texture (SP61)
 				*sampler_state = vd1_rm_e->desc;
 				if (vk::vd1_shadow::on() && vk::vd1_shadow::note(i, *sampler_state, tex))
 				{
@@ -966,6 +1041,7 @@ void VKGSRender::load_texture_env()
 			u32 pre_addr;
 			u32 pre_len;     // 0 = no copy (a section of 4 KiB or more, or none taken)
 			bool pre_ok;
+			bool xb;         // vanillad1: X536 build 2 texture (SP61=2): a would-be hit on an entry that outlived a blit
 
 			~vd1_rm_scope_t()
 			{
@@ -976,7 +1052,7 @@ void VKGSRender::load_texture_env()
 				if (would) // check mode: the entry against what stock ended on, field by field
 				{
 					namespace t = vd1_texu;
-					t::g[t::rm_compared]++;
+					t::g[xb ? t::xb_compared : t::rm_compared]++; // vanillad1: X536 build 2 texture (SP61): its own count
 					const bool d_img = e->desc.image_handle != desc->image_handle;
 					const bool d_ref = e->desc.ref_address != desc->ref_address;
 					const bool d_ctx = e->desc.upload_context != desc->upload_context;
@@ -1001,7 +1077,7 @@ void VKGSRender::load_texture_env()
 					if (d_xf) t::g[t::rd_xf]++;
 					if (d_smp) t::g[t::rd_smp]++;
 					if (d_sh) t::g[t::rd_sh]++;
-					if (d_img || d_ref || d_ctx || d_cls || d_cyc || d_xf || d_smp || d_sh) t::g[t::rm_different]++;
+					if (d_img || d_ref || d_ctx || d_cls || d_cyc || d_xf || d_smp || d_sh) t::g[xb ? t::xb_different : t::rm_different]++;
 					return;
 				}
 
@@ -1049,6 +1125,7 @@ void VKGSRender::load_texture_env()
 				e->flags = flags;
 				e->desc = *desc;
 				e->lod_shift = shift;
+				e->bgen = self->m_vd1_rm_blit_gen; // vanillad1: X536 build 2 texture (SP61)
 				e->ctag = self->m_texture_cache.vd1_cache_tag();
 				e->stag = self->m_rtts.cache_tag;
 				e->btag = self->m_texture_cache.vd1_block_epoch(desc->ref_address); // X527.14j: the section's block (SP21's epoch)
@@ -1065,7 +1142,7 @@ void VKGSRender::load_texture_env()
 				vd1_texu::g[vd1_texu::rm_stored]++;
 			}
 		} vd1_rm_scope{ this, vd1_rm_e, vd1_rm_would, vd1_rm_mode, i, sampler_state, &tex, r9, vd1_rm_flags,
-			vd1_rm_pre.data(), vd1_rm_pre_addr, vd1_rm_pre_len, vd1_rm_pre_ok };
+			vd1_rm_pre.data(), vd1_rm_pre_addr, vd1_rm_pre_len, vd1_rm_pre_ok, vd1_rm_xb };
 
 		// vanillad1: texture bind memo (X302)
 		bool vd1_memo_hit = false;
@@ -1449,7 +1526,7 @@ void VKGSRender::load_texture_env()
 		const auto& tex = rsx::method_registers.vertex_textures[i];
 		const auto previous_format_class = sampler_state->format_class;
 
-		if (!m_samplers_dirty &&
+		if (!(m_samplers_dirty || vd1_blit_sd) && // vanillad1: X536 build 2 texture (SP61): as in the fragment loop
 			!m_vertex_textures_dirty[i] &&
 			check_surface_cache_sampler_valid(sampler_state, tex))
 		{
@@ -1537,6 +1614,7 @@ void VKGSRender::load_texture_env()
 	}
 
 	m_samplers_dirty.store(false);
+	m_vd1_blit_dirty = false; // vanillad1: X536 build 2 texture (SP61): the held blit mark, consumed with stock's
 
 	// vanillad1: X536 LADDER rungs 31 / 32: the samplers are marked clean as stock does (else every later draw would resolve
 	// every unit and the rung would read more than stock's per-unit work); what follows is rung 3's side and is not run:
@@ -1552,6 +1630,7 @@ void VKGSRender::load_texture_env()
 	if (u32 vd1_start = 0, vd1_length = 0; rsx::vd1_texrepl::take_stale(vd1_start, vd1_length))
 	{
 		m_texture_cache.invalidate_range(*m_current_command_buffer, utils::address_range32::start_length(vd1_start, vd1_length), rsx::invalidation_cause::write);
+		vd1_sdm(vd1_sdm_stale); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 		m_samplers_dirty.store(true);
 	}
 
@@ -2370,7 +2449,7 @@ void VKGSRender::end()
 			// masks set it). Now: a vertex texture unit the vertex program samples is marked dirty (m_vertex_textures_dirty,
 			// which load_texture_env clears); a program that samples none never counts (a changed program counts as vp ucode)
 			vtex,
-			m_samplers_dirty.load(), tex
+			m_samplers_dirty.load() || m_vd1_blit_dirty, tex // vanillad1: X536 build 2 texture (SP61): a held blit mark counts as stock's
 		};
 		vd1_dc.on = true;
 		vd1_dc.clean = true;
@@ -2430,7 +2509,7 @@ void VKGSRender::end()
 		const bool fp_s = !!(bits & rsx::pipeline_state::fragment_program_state_dirty);
 		const bool cfg = !!(bits & rsx::pipeline_state::pipeline_config_dirty);
 		const bool clean = !(bits & (rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
-			rsx::pipeline_state::fragment_texture_state_dirty)) && !m_samplers_dirty.load() && !tex;
+			rsx::pipeline_state::fragment_texture_state_dirty)) && !m_samplers_dirty.load() && !m_vd1_blit_dirty && !tex; // vanillad1: X536 build 2 texture (SP61)
 		namespace p = vd1_phase;
 		vd1_ph.rows = (clean ? 1u << p::row_clean : 1u << p::row_other) | (fp_u ? 1u << p::row_fp_ucode : 0u) |
 			(fp_s ? 1u << p::row_fp_state : 0u) | (tex ? 1u << p::row_texture : 0u) | (cfg ? 1u << p::row_config : 0u);
@@ -2564,6 +2643,7 @@ void VKGSRender::end()
 		if (vd1_rung != s_vd1_last_rung) [[unlikely]]
 		{
 			s_vd1_last_rung = vd1_rung;
+			vd1_sdm(vd1_sdm_rung); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 			m_samplers_dirty.store(true);
 			m_graphics_state |= rsx::pipeline_state::invalidate_pipeline_bits | rsx::pipeline_state::pipeline_config_dirty |
 				rsx::pipeline_state::fragment_texture_state_dirty | rsx::pipeline_state::vertex_texture_state_dirty;

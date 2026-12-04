@@ -1227,6 +1227,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 	if (result.invalidate_samplers)
 	{
 		std::lock_guard lock(m_sampler_mutex);
+		vd1_sdm(vd1_sdm_fault); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 		m_samplers_dirty.store(true);
 	}
 
@@ -1444,6 +1445,7 @@ void VKGSRender::on_invalidate_memory_range(const utils::address_range32 &range,
 			m_texture_cache.purge_unreleased_sections();
 			{
 				std::lock_guard lock(m_sampler_mutex);
+				vd1_sdm(vd1_sdm_unmap); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 				m_samplers_dirty.store(true);
 			}
 		}
@@ -1559,6 +1561,7 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 
 		if (invalidate_samplers)
 		{
+			vd1_sdm(vd1_sdm_pressure); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 			m_samplers_dirty.store(true);
 		}
 	}
@@ -1594,6 +1597,7 @@ void VKGSRender::notify_tile_unbound(u32 tile)
 
 	{
 		std::lock_guard lock(m_sampler_mutex);
+		vd1_sdm(vd1_sdm_tile); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 		m_samplers_dirty.store(true);
 	}
 }
@@ -2718,6 +2722,7 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 				[](vk::cached_texture_section& section) { return section.vd1_copy_done(0); }))
 			{
 				std::lock_guard lock(m_sampler_mutex);
+				vd1_sdm(vd1_sdm_fault_wb); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 				m_samplers_dirty.store(true);
 			}
 		}
@@ -2729,6 +2734,7 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 				[](vk::cached_texture_section& section) { return section.vd1_copy_state() == 1; }))
 			{
 				std::lock_guard lock(m_sampler_mutex);
+				vd1_sdm(vd1_sdm_rb32); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 				m_samplers_dirty.store(true);
 			}
 		}
@@ -4862,7 +4868,19 @@ bool VKGSRender::scaled_image_from_memory(const rsx::blit_src_info& src, const r
 
 	if (m_texture_cache.blit(src, dst, interpolate, m_rtts, *m_current_command_buffer))
 	{
-		m_samplers_dirty.store(true);
+		// vanillad1: X536 build 2 texture (SP61 >= 1): the blit's mark held apart, so it does not empty RMEMO. Exact because every
+		// blit that returns true has moved the texture cache's update tag (upload_scaled_image: update_cache_tag 5 on a DMA
+		// destination, 6 on a matched locked section of the target, 3 inside lock_memory_region_impl otherwise; the only other
+		// exit returns false), and RMEMO takes no entry whose cache tag differs (re/notes/X536/build2_texture.md, part 1)
+		vd1_sdm(vd1_sdm_blit);
+		if (vd1::live(vd1::lf::SP61))
+		{
+			m_vd1_blit_dirty = true;
+		}
+		else
+		{
+			m_samplers_dirty.store(true);
+		}
 		m_current_command_buffer->set_flag(vk::command_buffer::cb_has_blit_transfer);
 
 		if (m_current_command_buffer->flags & vk::command_buffer::cb_has_dma_transfer)
@@ -6041,6 +6059,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 				s->vd1_seen_valid = true;
 			}
 		}
+		vd1_sdm(vd1_sdm_gpu_light); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 		m_samplers_dirty.store(true);
 		c.lit++;
 	}
@@ -6614,6 +6633,7 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 			zs->vd1_seen = bands;   // guest memory is not going to change: the RCB rule must not reload over this
 			zs->vd1_seen_valid = true;
 		}
+		vd1_sdm(vd1_sdm_sdsm); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
 		m_samplers_dirty.store(true);
 	}
 
