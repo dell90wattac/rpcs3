@@ -2324,10 +2324,11 @@ namespace rsx
 		};
 
 		// vanillad1: X536 PREC (live SP60): a fragment program's content identity, made in prefetch_fragment_program. 256
-		// candidates chosen by the first 16 ucode bytes and the shader control word; a candidate holds the bytes its analysis
+		// candidates chosen by the first 16 ucode bytes (X536 record: no longer the shader control word); a candidate holds the bytes its analysis
 		// read (the prefix before the start and every instruction slot through END) and that analysis. One slot-by-slot compare
 		// (the inline constant slots skipped, as the analysis, the X302 hash and fragment_program_compare skip them) takes the
-		// candidate's metadata and its identity, and the analysis pass is not run (SP60=1; SP60=2 runs it and compares).
+		// candidate's metadata and its identity, and the analysis pass is not run (SP60=1; SP60=2 runs it and compares). X536
+		// record: a candidate miss takes the identity the by-content table (fpi) holds for those bytes, else a new one.
 		struct vd1_fpcand_t
 		{
 			u32 id = 0; // 0 = empty
@@ -2335,7 +2336,8 @@ namespace rsx
 			program_hash_util::fragment_program_utils::fragment_program_metadata meta{};
 		};
 
-		// vanillad1: X536 PREC: a referenced fragment unit's inputs to get_current_fragment_program: its 9 register words and
+		// vanillad1: X536 PREC: a referenced fragment unit's inputs to get_current_fragment_program: the five texture register
+		// words it reads (X536 record: FORMAT, ADDRESS, CONTROL0, CONTROL1, FILTER in regs[1..5]; regs[0], [6..8] stay 0) and
 		// the descriptor fields that function reads (image type, format class, samples, cyclic, texcoord transform, format_ex).
 		// Interned to a small identity: equal inputs, one identity while its entry lives.
 		struct vd1_unit_in_t
@@ -2386,8 +2388,8 @@ namespace rsx
 			std::array<vd1_fpcand_t, 2048> fpi{};
 			std::array<u8, 512> fpi_way{};
 			vd1_unit_intern_t units{};
-			u32 next_id = 2;               // identities of every kind; 1 = the NOP substitute; never reused (a wrap moves the epoch)
-			u32 epoch = 0;                 // moved when next_id wraps: the backend's record is emptied
+			u32 next_id = 2;               // identities of every kind; 1 = the NOP substitute; never reused
+			bool exhausted = false;        // vanillad1: X536 record: next_id reached its limit: no identity is issued again (0 = not keyed)
 			vd1_vp_entry* vp_lent = nullptr; // the E20 entry whose data and jump table current_vertex_program holds (swapped in)
 		};
 
@@ -2425,16 +2427,22 @@ namespace rsx
 			return true;
 		}
 
-		// vanillad1: X536 PREC: a new identity (never 0 or 1); a wrap moves the epoch, which empties the backend's record
+		// vanillad1: X536 PREC: a new identity (never 1), or 0 = "not keyed". X536 record: once the counter reaches its limit no
+		// identity is issued again for the rest of the session (no restart: an identity still held by a candidate, the
+		// by-content table, a unit entry, an E20 entry or a record could otherwise be issued for other content). Every holder
+		// reads 0 as empty / unknown and the backend's key refuses it, so from then on nothing is keyed or stored.
 		u32 vd1_prec_new_id(vd1_prog_cache_t& pc)
 		{
-			const u32 id = pc.next_id++;
-			if (pc.next_id >= 0xffffff00u) [[unlikely]]
+			if (pc.exhausted || pc.next_id >= 0xffffff00u) [[unlikely]]
 			{
-				pc.next_id = 2;
-				pc.epoch++;
+				if (!pc.exhausted)
+				{
+					pc.exhausted = true;
+					rsx_log.warning("vanillad1: PREC: the record's identities are exhausted: the record is off for the rest of the session");
+				}
+				return 0;
 			}
-			return id;
+			return pc.next_id++;
 		}
 
 		// vanillad1: X536 PREC: the candidate's bytes against the guest's, one 16-byte slot at a time from the start of the
@@ -2628,7 +2636,8 @@ namespace rsx
 		}
 
 		// vanillad1: X536 PREC: check mode compares the candidate's analysis with this one; a miss (or a differing candidate)
-		// stores these bytes and their analysis under a new identity. A long scan (FPSCAN's, X301.1) is never a candidate.
+		// stores these bytes and their analysis under the identity the by-content table holds for them (X536 record), else a
+		// new one (0 once the identities are exhausted: the candidate is then empty). A long scan (FPSCAN's, X301.1) is never a candidate.
 		if (vd1_cand && !(vd1_cand_hit && vd1_prec == 1))
 		{
 			if (vd1_cand_hit && !vd1_meta_equal(current_fp_metadata, vd1_cand->meta))
@@ -2668,11 +2677,14 @@ namespace rsx
 					{
 						id = vd1_prec_new_id(vd1_p);
 						m_vd1_prec_fp_stats[6]++;
-						m_vd1_prec_fp_born = true;
-						auto& e = vd1_p.fpi[fpi_set * 4 + (vd1_p.fpi_way[fpi_set]++ & 3)];
-						e.id = id;
-						e.meta = current_fp_metadata;
-						e.bytes.assign(p, p + current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length);
+						if (id) // 0: the identities are exhausted: nothing filed, the candidate left empty (id 0), the prefetch's identity 0
+						{
+							m_vd1_prec_fp_born = true;
+							auto& e = vd1_p.fpi[fpi_set * 4 + (vd1_p.fpi_way[fpi_set]++ & 3)];
+							e.id = id;
+							e.meta = current_fp_metadata;
+							e.bytes.assign(p, p + current_fp_metadata.program_start_offset + current_fp_metadata.program_ucode_length);
+						}
 					}
 					vd1_cand->id = id;
 					vd1_cand->meta = current_fp_metadata;
@@ -2857,8 +2869,8 @@ namespace rsx
 						// vanillad1: X536 PREC: the entry's identity (made here for an entry stored while SP60 was off)
 						if (!e.vd1_id)
 						{
-							e.vd1_id = vd1_prec_new_id(vd1_p);
-							m_vd1_prec_vp_born = true; // vanillad1: X536 record: the miss diagnostic
+							e.vd1_id = vd1_prec_new_id(vd1_p); // 0 once exhausted: the identity below is then 0 (not keyed)
+							m_vd1_prec_vp_born = e.vd1_id != 0; // vanillad1: X536 record: the miss diagnostic
 						}
 						m_vd1_prec_vp_ident = e.vd1_id;
 					}
@@ -2908,7 +2920,7 @@ namespace rsx
 				vd1_p.vp_cur = &e;
 				// vanillad1: X536 PREC: new content, a new identity (0 while SP60 is off: made at the entry's first hit with it on)
 				e.vd1_id = vd1_prec ? vd1_prec_new_id(vd1_p) : 0;
-				m_vd1_prec_vp_born = m_vd1_prec_vp_born || vd1_prec; // vanillad1: X536 record: the miss diagnostic
+				m_vd1_prec_vp_born = m_vd1_prec_vp_born || e.vd1_id != 0; // vanillad1: X536 record: the miss diagnostic (0: off or exhausted)
 				m_vd1_prec_vp_ident = e.vd1_id;
 			}
 		}
@@ -3335,9 +3347,10 @@ namespace rsx
 	// vanillad1: X536 PREC (live SP60; VKGSRender::load_program): the program record's key reads what get_current_fragment_program
 	// and get_current_vertex_program read, without running them. Kept next to them: a change there must change these.
 
-	u32 thread::vd1_prec_epoch() const
+	// vanillad1: X536 record: true once the identities are exhausted (vd1_prec_new_id): the backend keys nothing from then on
+	bool thread::vd1_prec_exhausted() const
 	{
-		return vd1_pc().epoch;
+		return vd1_pc().exhausted;
 	}
 
 	// get_current_fragment_program's inputs outside the units, 6 words (the export bits it keeps, the registers it reads, the
@@ -3375,8 +3388,11 @@ namespace rsx
 	// vanillad1: X536 merge: a unit whose resolve mark is clear (m_vd1_prec_unit_marks: no point in load_texture_env that can
 	// change its registers or descriptor fields was passed since this function last read it) keeps its identity without the
 	// 96-byte compare (SP60=1). SP60=2 compares every unit and counts a changed unit that had no mark (should read 0).
-	void thread::vd1_prec_unit_ids(u32* out, u32 mode)
+	// vanillad1: X536 record: false = a referenced unit has no identity (0: the identities are exhausted); its word would read
+	// as an unreferenced unit's, so the backend keys nothing for this step
+	bool thread::vd1_prec_unit_ids(u32* out, u32 mode)
 	{
+		bool all = true;
 		auto& pc = vd1_pc();
 		auto& t = pc.units;
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
@@ -3462,17 +3478,23 @@ namespace rsx
 					if (!t.e[set * 4 + w].id) pick = w;
 				}
 				if (pick == 4) pick = t.way[set]++ & 3;
-				auto& e = t.e[set * 4 + pick];
-				e.id = id = vd1_prec_new_id(pc);
-				e.hash = h;
-				e.in = in;
-				m_vd1_prec_unit_stats[1]++;
-				m_vd1_prec_unit_born = true; // vanillad1: X536 record: the miss diagnostic
+				id = vd1_prec_new_id(pc);
+				if (id) // vanillad1: X536 record: 0 once exhausted: nothing filed, last_id 0 (unknown), the step not keyed
+				{
+					auto& e = t.e[set * 4 + pick];
+					e.id = id;
+					e.hash = h;
+					e.in = in;
+					m_vd1_prec_unit_stats[1]++;
+					m_vd1_prec_unit_born = true; // vanillad1: X536 record: the miss diagnostic
+				}
 			}
 			t.last_in[i] = in;
 			t.last_id[i] = id;
 			out[i] = id;
+			all = all && id != 0;
 		}
+		return all;
 	}
 
 	// The units get_current_fragment_program writes texture parameters for: referenced, enabled, a defined format class

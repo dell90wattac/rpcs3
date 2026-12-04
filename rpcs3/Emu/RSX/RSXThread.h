@@ -340,13 +340,13 @@ namespace rsx
 		bool m_vd1_prec_fp_born = false;
 		bool m_vd1_prec_vp_born = false;
 		bool m_vd1_prec_unit_born = false;
-		// vanillad1: X536 merge: the fragment units whose record inputs (9 registers, the descriptor fields) may have changed
+		// vanillad1: X536 merge: the fragment units whose record inputs (5 registers since X536 record, the descriptor fields) may have changed
 		// since vd1_prec_unit_ids last read them: set by VKGSRender::load_texture_env at every point that can change them,
 		// read and cleared (for the units it reads) by vd1_prec_unit_ids. All set at start. RSX thread only.
 		u16 m_vd1_prec_unit_marks = 0xffff;
-		u32 vd1_prec_epoch() const;        // moves when the identities wrap: the record is emptied
+		bool vd1_prec_exhausted() const;   // vanillad1: X536 record: the identities ran out: nothing is keyed from then on
 		void vd1_prec_fp_inputs(u32* out) const; // 6 words
-		void vd1_prec_unit_ids(u32* out, u32 mode); // 16 words; mode = SP60 (2 = check: every unit compared)
+		bool vd1_prec_unit_ids(u32* out, u32 mode); // 16 words; mode = SP60 (2 = check: every unit compared); false = a unit has no identity
 		u16 vd1_prec_fp_written_mask() const;
 		bool vd1_prec_vp_post(u32* out) const;   // 4 words; false = not recordable
 

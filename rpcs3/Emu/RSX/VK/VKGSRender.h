@@ -148,8 +148,7 @@ private:
 	bool m_vd1_prec_state_born = false; // X536 record: a normalised state identity was made since the last record step
 	bool m_vd1_prec_intern_new = false; // X536 record: the last vd1_prec_intern made a new identity
 	u32 m_vd1_prec_clear_gen = 0;  // the program cache's clear() count the table was filled under
-	u32 m_vd1_prec_epoch = 0;      // the identities' epoch the table was filled under
-	u64 m_vd1_prec_stats[32]{};
+	u64 m_vd1_prec_stats[40]{}; // vanillad1: X536 record: 40 (the diagnostic's fields)
 	vk::pipeline_props m_vd1_prec_decoded; // the state decoded by the record step, used by stock's step after a miss
 	u32 vd1_prec_intern(const vk::pipeline_props& props, u32* slot);
 	u32 m_vd1_prec_wraps = 0;      // the intern table's identities wrapped (every entry dropped): a step across it stores nothing

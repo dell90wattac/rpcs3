@@ -2785,10 +2785,11 @@ namespace
 		// vanillad1: X536 record: a miss by its first cause (an identity in its key made since the previous record step: the
 		// fragment program's, the vertex program's, a unit's, the state's; else every identity old), and stores over a live entry
 		vd1p_mc_fp = vd1p_f0 + 11, vd1p_mc_vp, vd1p_mc_unit, vd1p_mc_state, vd1p_mc_old, vd1p_evict,
+		vd1p_no_unit, vd1p_exhausted, // vanillad1: X536 record: not keyed: a unit without an identity; the identities exhausted
 		vd1p_count
 	};
 	constexpr u32 vd1p_fields = 11;
-	static_assert(vd1p_count <= 32); // m_vd1_prec_stats
+	static_assert(vd1p_count <= 40); // m_vd1_prec_stats
 
 	// The pipeline state compared and hashed byte for byte, all but cs.pAttachments (a pointer into the object itself, rebased
 	// on every copy). Not stock's operator== (it skips the attachments past the count and the multisample state at one
@@ -2957,14 +2958,15 @@ void VKGSRender::vd1_prec_tick(u32 mode)
 		"fp candidates: hits %u, misses %u, analysis different %u; unit identities kept %u, interned %u, kept without a compare "
 		"(no resolve mark) %u; unit intern finds %u; misses by first cause: new fp %llu, new vp %llu, new unit %llu, new state %llu, "
 		"all old %llu; stores over a live entry %llu; fp candidate misses into an occupied slot %u, into an empty slot %u; "
-		"fp identities found by content %u, new %u",
+		"fp identities found by content %u, new %u; not keyed: unit identity %llu, identities exhausted %llu",
 		mode, s[vd1p_steps], s[vd1p_hits], s[vd1p_misses], s[vd1p_stores], s[vd1p_refused], s[vd1p_no_fp], s[vd1p_no_vp],
 		s[vd1p_no_state], s[vd1p_vtex], s[vd1p_early], s[vd1p_skip], s[vd1p_gone],
 		m_vd1_prec_fp_stats[0], m_vd1_prec_fp_stats[1], m_vd1_prec_fp_stats[2], m_vd1_prec_unit_stats[0], m_vd1_prec_unit_stats[1],
 		m_vd1_prec_unit_stats[2],
 		// vanillad1: X536 record: the diagnostic's fields, after the old ones (build1_parse.py reads the line's start)
 		m_vd1_prec_unit_stats[4], s[vd1p_mc_fp], s[vd1p_mc_vp], s[vd1p_mc_unit], s[vd1p_mc_state], s[vd1p_mc_old], s[vd1p_evict],
-		m_vd1_prec_fp_stats[3], m_vd1_prec_fp_stats[4], m_vd1_prec_fp_stats[5], m_vd1_prec_fp_stats[6]);
+		m_vd1_prec_fp_stats[3], m_vd1_prec_fp_stats[4], m_vd1_prec_fp_stats[5], m_vd1_prec_fp_stats[6],
+		s[vd1p_no_unit], s[vd1p_exhausted]);
 	if (mode == 2)
 	{
 		// vanillad1: X536 merge: "units changed without a resolve mark" is the mark's own check (every unit is compared in
@@ -2992,17 +2994,16 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 	{
 		m_vd1_prec = std::make_unique<vd1_prec_table_t>();
 		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
-		m_vd1_prec_epoch = vd1_prec_epoch();
 		m_vd1_prec_props_id = 0;
 		m_vd1_prec_props_key = 0; // vanillad1: X536 record
 	}
-	else if (m_vd1_prec_clear_gen != m_prog_buffer->m_vd1_clear_gen || m_vd1_prec_epoch != vd1_prec_epoch()) [[unlikely]]
+	else if (m_vd1_prec_clear_gen != m_prog_buffer->m_vd1_clear_gen) [[unlikely]]
 	{
-		// The program cache was cleared (its elements and pipelines are gone) or the identities wrapped: all dropped
+		// The program cache was cleared (its elements and pipelines are gone): all dropped. (X536 record: the identities no
+		// longer wrap, they stop at their limit; vd1_prec_exhausted below, so no epoch is followed here.)
 		m_vd1_prec->tag.fill(0);
 		for (auto& p : m_vd1_prec->props) p.id = 0;
 		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
-		m_vd1_prec_epoch = vd1_prec_epoch();
 		m_vd1_prec_props_id = 0;
 		m_vd1_prec_props_key = 0; // vanillad1: X536 record
 	}
@@ -3020,6 +3021,14 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 	const bool born_vp = std::exchange(m_vd1_prec_vp_born, false);
 	bool born_state = std::exchange(m_vd1_prec_state_born, false);
 	m_vd1_prec_unit_born = false;
+
+	// vanillad1: X536 record: the RSX thread's identities ran out (vd1_prec_new_id stops at its limit): nothing is keyed or
+	// stored for the rest of the session (identities issued before stay valid, but the record is simply off)
+	if (vd1_prec_exhausted()) [[unlikely]]
+	{
+		st[vd1p_exhausted]++;
+		return false;
+	}
 
 	const u32 g = ctx.gstate0;
 	const bool fdirty = !!(g & static_cast<u32>(rsx::pipeline_state::fragment_program_dirty));
@@ -3127,7 +3136,13 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		// get_current_fragment_program's inputs: its registers and state (6 words), each referenced unit's identity (16), and
 		// the old dimension bits of the referenced units it does not write (it clears a unit's other bits, not these)
 		vd1_prec_fp_inputs(&k.w[12]);
-		vd1_prec_unit_ids(&k.w[18], mode); // vanillad1: X536 merge: units without a resolve mark keep their identity (SP60=1)
+		// vanillad1: X536 merge: units without a resolve mark keep their identity (SP60=1). X536 record: a referenced unit
+		// without an identity (0) would read as an unreferenced one: not keyed
+		if (!vd1_prec_unit_ids(&k.w[18], mode))
+		{
+			st[vd1p_no_unit]++;
+			return false;
+		}
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
 		const u32 written = vd1_prec_fp_written_mask();
 		k.w[34] = current_fp_texture_state.texture_dimensions & vd1_ext2(ref & ~written);
@@ -3340,8 +3355,10 @@ void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in 
 	}
 
 	// A miss: stored only for a compiled pipeline found whole (not null, not the interpreter, not still compiling)
+	// vanillad1: X536 record: and only with both state identities known (the intern never returns 0; kept as a guard: a
+	// value naming identity 0 would pass the hit's slot check against an empty slot)
 	if (!m_program || m_shader_interpreter.is_interpreter(m_program) || !m_vertex_prog || !m_fragment_prog ||
-		m_prog_buffer->check_cache_missed())
+		m_prog_buffer->check_cache_missed() || !m_vd1_prec_props_id || !m_vd1_prec_props_key)
 	{
 		st[vd1p_refused]++;
 		return;
