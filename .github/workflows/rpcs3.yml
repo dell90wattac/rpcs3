@@ -56,6 +56,11 @@ on:
         description: 'vanillad1 (X536): the release holding clangpgo_x64.zip (the training run''s *.profraw, or a merged *.profdata / *.proftext) for clang_pgo=use'
         required: false
         default: 'vd1-clangpgo'
+      clang_only:
+        description: 'vanillad1 (X536): true = skip the MSVC build (Windows_Build), so only the clang entries chosen by clang / clang_pgo run; false = today''s behaviour'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -422,7 +427,14 @@ jobs:
           VD1_EXTRA_CL: ${{ github.event_name == 'workflow_dispatch' && inputs.extra_cl || '' }}
           VD1_CLANG: ${{ github.event_name == 'workflow_dispatch' && inputs.clang || false }}
           VD1_CLANG_PGO: ${{ github.event_name == 'workflow_dispatch' && inputs.clang_pgo || 'off' }}
+          VD1_CLANG_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.clang_only || false }}
         run: |
+          # X536: clang_only=true skips the MSVC build (Windows_Build's if); with no clang entry asked for it would build nothing
+          if [ "$VD1_CLANG_ONLY" = "true" ] && [ "$VD1_CLANG" != "true" ] && [ "$VD1_CLANG_PGO" = "off" ]; then
+            echo "::error::clang_only=true needs clang=true or clang_pgo=instrument / use (else nothing is built)"
+            exit 1
+          fi
+
           # The clang job (Windows_Build_Clang): upstream's two entries on RPCS3/rpcs3; on the fork it runs only with
           # clang=true, X64 only (cflags empty = upstream's x86-64 baseline), plus x86-64-v3 (AVX2, FMA, BMI2) with avx2=true.
           # X536: clang_pgo=instrument / use adds one X64 entry of its own (pgo, label, suffix); with clang_pgo alone
@@ -474,7 +486,8 @@ jobs:
   Windows_Build:
     # Only run push event on master branch of main repo, but run all PRs
     needs: [Clean_Code_Caches, Windows_Plan]
-    if: github.event_name != 'push' || startsWith(github.ref_name, 'p18-') || startsWith(github.ref_name, 'p19-') || (github.repository == 'RPCS3/rpcs3' && github.ref_name == 'master')
+    # vanillad1 (X536): a dispatch with clang_only=true leaves this MSVC build out
+    if: (github.event_name != 'push' || startsWith(github.ref_name, 'p18-') || startsWith(github.ref_name, 'p19-') || (github.repository == 'RPCS3/rpcs3' && github.ref_name == 'master')) && !(github.event_name == 'workflow_dispatch' && inputs.clang_only)
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.Windows_Plan.outputs.matrix) }}

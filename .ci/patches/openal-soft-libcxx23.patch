@@ -1,0 +1,41 @@
+diff --git a/alc/alc.cpp b/alc/alc.cpp
+index 321b185..bb9868f 100644
+--- a/alc/alc.cpp
++++ b/alc/alc.cpp
+@@ -1781,7 +1781,7 @@ auto UpdateDeviceParams(gsl::not_null<al::Device*> device,
+          * configuration in aluInitEffectPanning.
+          */
+         std::ranges::for_each(context->mEffectSlotClusters
+-            | std::views::transform(&ContextBase::EffectSlotCluster::operator*)
++            | std::views::transform(al::dereference{})
+             | std::views::join, [](EffectSlotBase &slot)
+         {
+             slot.mWetBuffer.clear();
+diff --git a/common/opthelpers.h b/common/opthelpers.h
+index 2470904..d5d72ed 100644
+--- a/common/opthelpers.h
++++ b/common/opthelpers.h
+@@ -3,6 +3,7 @@
+ 
+ #include <memory>
+ #include <type_traits>
++#include <utility>
+ 
+ #include "gsl/gsl"
+ 
+@@ -74,6 +75,15 @@ template<typename T>
+ constexpr std::underlying_type_t<T> to_underlying(T e) noexcept
+ { return static_cast<std::underlying_type_t<T>>(e); }
+ 
++template<typename T>
++concept dereferenceable = requires(T& p) { *p; };
++
++struct dereference {
++    template<dereferenceable T> [[nodiscard]] constexpr
++    auto operator()(T&& p) const noexcept(noexcept(*std::forward<T>(p))) -> decltype(auto)
++    { return *std::forward<T>(p); }
++};
++
+ /**
+  * Gets a not_null<T*> from a not_null<SmartPtr<T>>, hopefully avoiding ths
+  * extraneous null check from not_null's constructor.
