@@ -2323,8 +2323,8 @@ namespace rsx
 			u32 vd1_id = 0; // vanillad1: X536 PREC: this entry's content identity (never reused while records live), 0 = none
 		};
 
-		// vanillad1: X536 PREC (live SP60): a fragment program's content identity, made in prefetch_fragment_program. 256
-		// candidates chosen by the first 16 ucode bytes (X536 record: no longer the shader control word); a candidate holds the bytes its analysis
+		// vanillad1: X536 PREC (live SP60): a fragment program's content identity, made in prefetch_fragment_program. 256 sets
+		// of 4 candidates (X536 record r2; 256 direct-mapped before), the set chosen by the first 16 ucode bytes (X536 record: no longer the shader control word); a candidate holds the bytes its analysis
 		// read (the prefix before the start and every instruction slot through END) and that analysis. One slot-by-slot compare
 		// (the inline constant slots skipped, as the analysis, the X302 hash and fragment_program_compare skip them) takes the
 		// candidate's metadata and its identity, and the analysis pass is not run (SP60=1; SP60=2 runs it and compares). X536
@@ -2988,7 +2988,8 @@ namespace rsx
 				e.metadata = current_vp_metadata;
 				e.prog = nullptr; // vanillad1: X527 VPHINT: set by the next lookup (vd1_prog_note)
 				vd1_p.vp_cur = &e;
-				// vanillad1: X536 PREC: new content, a new identity (0 while SP60 is off: made at the entry's first hit with it on)
+				// vanillad1: X536 PREC: new content: its identity by content, an old one for equal words else a new one (0 while
+				// SP60 is off: made at the entry's first hit with it on)
 				// X536 record (r2): the identity by content: the same program re-analysed after E20 pushed it out takes its old one
 				bool born = false;
 				e.vd1_id = vd1_prec ? vd1_vp_ident(vd1_p, e, born) : 0;

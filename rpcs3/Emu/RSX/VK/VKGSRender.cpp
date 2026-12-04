@@ -2926,6 +2926,8 @@ u32 VKGSRender::vd1_prec_intern(const vk::pipeline_props& props, u32* slot)
 		// The identities wrap: every record and every interned state is dropped and the numbering starts again
 		t.tag.fill(0);
 		for (auto& p : t.props) p.id = 0;
+		t.evicted.fill(0); // vanillad1: X536 record (r2): the diagnostic's memories, of keys under the old numbering
+		for (auto& p : t.pairs) p.fp = p.vp = 0;
 		t.next_props_id = 1;
 		m_vd1_prec_props_id = 0;
 		m_vd1_prec_props_key = 0; // vanillad1: X536 record
@@ -3014,6 +3016,8 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		// longer wrap, they stop at their limit; vd1_prec_exhausted below, so no epoch is followed here.)
 		m_vd1_prec->tag.fill(0);
 		for (auto& p : m_vd1_prec->props) p.id = 0;
+		m_vd1_prec->evicted.fill(0); // vanillad1: X536 record (r2): the diagnostic's memories
+		for (auto& p : m_vd1_prec->pairs) p.fp = p.vp = 0;
 		m_vd1_prec_clear_gen = m_prog_buffer->m_vd1_clear_gen;
 		m_vd1_prec_props_id = 0;
 		m_vd1_prec_props_key = 0; // vanillad1: X536 record
@@ -3264,29 +3268,10 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 	}
 	note_pair();
 
-	// vanillad1: X536 record (r2): the way a store will use: a free one, else second chance (the set's pointer passes a way
-	// that hit since its last pass, clearing that bit, and takes the first one that did not; at most 4 passes)
-	if (empty != umax)
-	{
-		ctx.slot = empty;
-	}
-	else
-	{
-		u32 pick = umax;
-		for (u32 n = 0; n < 5 && pick == umax; n++)
-		{
-			const u32 i = set * 4 + (t.way[set]++ & 3);
-			if (t.flags[i] & 1)
-			{
-				t.flags[i] = static_cast<u8>(t.flags[i] & ~1u);
-			}
-			else
-			{
-				pick = i;
-			}
-		}
-		ctx.slot = pick;
-	}
+	// vanillad1: X536 record (r2): a free way if the set has one; else umax, and the victim is picked at the store
+	// (vd1_prec_end), so a miss that is never stored (no pipeline yet, interpreter, still compiling) clears no way's
+	// second chance
+	ctx.slot = empty;
 	return false;
 }
 
@@ -3444,6 +3429,31 @@ void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in 
 	{
 		st[vd1p_refused]++;
 		return;
+	}
+
+	// vanillad1: X536 record (r2): the victim, picked here at the store: a free way found by the lookup, else second chance
+	// (the set's pointer passes a way that hit since its last pass, clearing that bit, and takes the first that did not; at
+	// most 5 steps: after 4 cleared bits the fifth way has none). The lookup's slot index is still valid here: between
+	// vd1_prec_begin and this function nothing stores into the record table (stores are made only here, one per
+	// load_program, on the RSX thread); the table is emptied only in vd1_prec_begin or by an intern wrap, and a wrap makes
+	// ctx.wraps differ, which returned above before any store.
+	if (ctx.slot == umax)
+	{
+		const u32 set = static_cast<u32>(ctx.hash & 1023);
+		u32 pick = umax;
+		for (u32 n = 0; n < 5 && pick == umax; n++)
+		{
+			const u32 i = set * 4 + (t.way[set]++ & 3);
+			if (t.flags[i] & 1)
+			{
+				t.flags[i] = static_cast<u8>(t.flags[i] & ~1u);
+			}
+			else
+			{
+				pick = i;
+			}
+		}
+		ctx.slot = pick;
 	}
 
 	auto& v = t.val[ctx.slot];

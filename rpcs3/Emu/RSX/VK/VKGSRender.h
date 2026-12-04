@@ -147,7 +147,7 @@ private:
 		int early = 0;         // with a program bound: the decoded state against m_pipeline_properties, 1 equal, 2 not (0 = not compared)
 		bool keyed = false;    // the key was built
 		bool hit = false;      // check mode: the record's entry for this key
-		u32 slot = 0;          // the entry's index (a hit), or the one a store replaces
+		u32 slot = 0;          // the entry's index (a hit), or a free way / umax on a miss (X536 record r2: the victim is then picked at the store)
 		u64 hash = 0;
 		u32 gstate0 = 0;       // m_graphics_state when the step began
 		u32 wraps = 0;         // m_vd1_prec_wraps when the step began
