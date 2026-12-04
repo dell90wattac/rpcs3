@@ -13,6 +13,7 @@
 #include "VKRenderPass.h"
 #include "VKResourceManager.h"
 #include "vd1_shadow_scaled.h" // vanillad1: X515.2
+#include "vd1_vxenv.h" // vanillad1: X536 build 2 geometry (SP63)
 
 #include "vkutils/buffer_object.h"
 #include "vkutils/scratch.h"
@@ -4226,6 +4227,216 @@ void VKGSRender::upload_transform_constants(const rsx::io_buffer& buffer)
 	}
 }
 
+namespace
+{
+	// vanillad1: X536 build 2 geometry (SP63, vd1_vxenv.h): the bytes stock writes into a record (the nine header words and
+	// the attribute pair of every input the vertex program references), compared
+	bool vd1_vx_masked_equal(const u8* a, const u8* b, u16 mask)
+	{
+		if (std::memcmp(a, b, vd1_vxenv::c_header_words * 4u) != 0)
+		{
+			return false;
+		}
+
+		for (u32 i = 0; i < 16u; i++)
+		{
+			if (((mask >> i) & 1u) && std::memcmp(a + 40u + 8u * i, b + 40u + 8u * i, 8u) != 0)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	// vanillad1: X536 build 2 geometry: the record's layout part (which inputs, each pair's first word, the second word's three
+	// flag bits; not the 29-bit offset): what a per-layout template would hold. Never 0 (0 marks an empty table slot).
+	u64 vd1_vx_layout_key(const u8* rec, u16 mask)
+	{
+		u64 h = 0xcbf29ce484222325ull ^ mask;
+		for (u32 i = 0; i < 16u; i++)
+		{
+			if (!((mask >> i) & 1u))
+			{
+				continue;
+			}
+
+			u32 w[2];
+			std::memcpy(w, rec + 40u + 8u * i, 8u);
+			h = (h ^ w[0]) * 0x100000001b3ull;
+			h = (h ^ (w[1] & 0xe0000000u) ^ (i << 8)) * 0x100000001b3ull;
+		}
+		return h | 1u;
+	}
+
+	// vanillad1: X536 build 2 geometry (SP63 2 and 4): what changed from the draw before, by field group; whether the whole
+	// record repeats (the draw before, or one of the last eight, in this frame: the only repeats mode 1 could take); the
+	// layouts (same as the draw before; a 256-slot table by key: hits, new, slots taken over)
+	void vd1_vx_count(const vd1_vxenv::record_t& rec, u16 mask, u64 frame, const void* program)
+	{
+		auto& g = vd1_vxenv::g_state;
+		auto& s = g.s;
+		s.counted++;
+
+		if (g.prev_valid)
+		{
+			u32 h[vd1_vxenv::c_header_words];
+			u32 p[vd1_vxenv::c_header_words];
+			std::memcpy(h, rec.b, sizeof(h));
+			std::memcpy(p, g.prev.b, sizeof(p));
+
+			if (h[0] != p[0] || h[1] != p[1]) s.chg_base++;
+			if (h[2] != p[2]) s.chg_draw_id++;
+			if (h[3] != p[3]) s.chg_xform++;
+			if (h[4] != p[4]) s.chg_vsctx++;
+			if (h[5] != p[5]) s.chg_fsconst++;
+			if (h[6] != p[6]) s.chg_fsctx++;
+			if (h[7] != p[7]) s.chg_texbase++;
+			if (h[8] != p[8]) s.chg_stipple++;
+
+			if (mask != g.prev_mask)
+			{
+				s.chg_mask++;
+				s.chg_attr_fixed++;
+				s.chg_attr_offset++;
+			}
+			else
+			{
+				bool fixed = false, offset = false;
+				for (u32 i = 0; i < 16u; i++)
+				{
+					if (!((mask >> i) & 1u))
+					{
+						continue;
+					}
+
+					u32 w[2], pw[2];
+					std::memcpy(w, rec.b + 40u + 8u * i, 8u);
+					std::memcpy(pw, g.prev.b + 40u + 8u * i, 8u);
+					fixed = fixed || w[0] != pw[0] || (w[1] & 0xe0000000u) != (pw[1] & 0xe0000000u);
+					offset = offset || (w[1] & 0x1fffffffu) != (pw[1] & 0x1fffffffu);
+				}
+				if (fixed) s.chg_attr_fixed++;
+				if (offset) s.chg_attr_offset++;
+			}
+
+			if (g.prev_frame == frame && std::memcmp(rec.b, g.prev.b, vd1_vxenv::c_record_bytes) == 0)
+			{
+				s.same_record++;
+			}
+		}
+
+		bool in_recent = false;
+		for (u32 k = 0; k < vd1_vxenv::c_recent && !in_recent; k++)
+		{
+			in_recent = g.recent_frame[k] == frame && std::memcmp(rec.b, g.recent[k].b, vd1_vxenv::c_record_bytes) == 0;
+		}
+		if (in_recent) s.same_recent++;
+		g.recent[g.recent_next] = rec;
+		g.recent_frame[g.recent_next] = frame;
+		g.recent_next = (g.recent_next + 1u) % vd1_vxenv::c_recent;
+
+		const u64 key = vd1_vx_layout_key(rec.b, mask);
+		if (g.prev_valid && key == g.prev_layout) s.same_layout++;
+		auto& slot = g.layouts[key >> 56];
+		if (slot.key == key)
+		{
+			s.layout_hits++;
+			slot.draws++;
+		}
+		else
+		{
+			if (slot.key) s.layout_evicted++;
+			slot.key = key;
+			slot.draws = 1;
+			s.layout_new++;
+		}
+
+		if (program != g.prev_program) s.program_changed++;
+		g.prev_program = program;
+
+		g.prev = rec;
+		g.prev_frame = frame;
+		g.prev_mask = mask;
+		g.prev_valid = true;
+		g.prev_layout = key;
+	}
+
+	// vanillad1: X536 build 2 geometry: the 10-s lines (every 1,024 records the clock is read). Line 1: the record path's own
+	// counts; line 2 (modes 2, 4): the field groups; line 3 (mode 4): ns a draw for each piece between rungs 62 and 63.
+	void vd1_vx_report(bool e12_supported)
+	{
+		auto& g = vd1_vxenv::g_state;
+		auto& s = g.s;
+		if (s.records & 1023u)
+		{
+			return;
+		}
+
+		const u64 now = get_system_time();
+		if (!s.last_us)
+		{
+			s.last_us = now;
+			return;
+		}
+
+		if (now - s.last_us < 10'000'000)
+		{
+			return;
+		}
+
+		rsx_log.notice("vanillad1: VXREC 10s: SP63=%u records %llu (immediate or inline %llu, in clauses of several passes %llu); "
+			"written %llu, repeats taken %llu (not taken: none kept %llu, new frame %llu, heap moved %llu, bytes differ %llu); "
+			"check: compared %llu, different %llu, repeats %llu, repeats different %llu",
+			s.mode, s.records, s.immediate, s.multi_pass, s.written, s.reused, s.miss_none, s.miss_frame, s.miss_heap, s.miss_bytes,
+			s.compared, s.different, s.repeats, s.repeats_different);
+
+		if (s.counted)
+		{
+			u64 top[3] = {};
+			for (const auto& slot : g.layouts)
+			{
+				if (!slot.key) continue;
+				if (slot.draws > top[0]) { top[2] = top[1]; top[1] = top[0]; top[0] = slot.draws; }
+				else if (slot.draws > top[1]) { top[2] = top[1]; top[1] = slot.draws; }
+				else if (slot.draws > top[2]) { top[2] = slot.draws; }
+			}
+
+			rsx_log.notice("vanillad1: VXREC 10s: SP63=%u counted %llu, changed from the draw before: vertex bases %llu, draw id %llu, "
+				"transform constants offset %llu, vertex context %llu, fragment constants %llu, fragment context %llu, texture parameters %llu, "
+				"stipple %llu, input mask %llu, attribute formats %llu, attribute offsets %llu; whole record as the draw before %llu, "
+				"as one of the 8 before %llu (same frame); layout as the draw before %llu, layouts new %llu (slots taken over %llu), "
+				"hits %llu, draws on the three most used %llu %llu %llu; program changed %llu",
+				s.mode, s.counted, s.chg_base, s.chg_draw_id, s.chg_xform, s.chg_vsctx, s.chg_fsconst, s.chg_fsctx, s.chg_texbase,
+				s.chg_stipple, s.chg_mask, s.chg_attr_fixed, s.chg_attr_offset, s.same_record, s.same_recent, s.same_layout,
+				s.layout_new, s.layout_evicted, s.layout_hits, top[0], top[1], top[2], s.program_changed);
+		}
+
+		if (s.timed)
+		{
+			const double ns_per_tick = 1e9 / static_cast<double>(std::max<u64>(utils::get_tsc_freq(), 1));
+			const double per = ns_per_tick / static_cast<double>(s.timed);
+			rsx_log.notice("vanillad1: VXREC 10s: SP63=%u ns a draw (%llu timed): occlusion begin %.1f, views and ring allocation %.1f, "
+				"record header %.1f, push constants %.1f, attribute fill %.1f, the two view binds %.1f; the bind changed the slot: "
+				"persistent %llu, volatile %llu; occlusion queries begun %llu; blend pushes %llu; E12 %u (device support %u)",
+				s.mode, s.timed, static_cast<double>(s.tk[vd1_vxenv::tk_occlusion]) * per, static_cast<double>(s.tk[vd1_vxenv::tk_alloc]) * per,
+				static_cast<double>(s.tk[vd1_vxenv::tk_header]) * per, static_cast<double>(s.tk[vd1_vxenv::tk_push]) * per,
+				static_cast<double>(s.tk[vd1_vxenv::tk_fill]) * per, static_cast<double>(s.tk[vd1_vxenv::tk_binds]) * per,
+				s.bind_changed[0], s.bind_changed[1], s.occlusion_begun, s.blend_push,
+				vk::vd1_draw_id_from_base_instance() ? 1u : 0u, e12_supported ? 1u : 0u);
+		}
+
+		const u32 mode = s.mode;
+		s = {};
+		s.mode = mode;
+		s.last_us = now;
+		for (auto& slot : g.layouts)
+		{
+			slot = {};
+		}
+	}
+}
+
 void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_info)
 {
 #pragma pack(push, 1)
@@ -4248,75 +4459,238 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 	// Actual allocation must have been done previously
 	const u32 vs_constant_id_offset = static_cast<u32>(m_xform_constants_dynamic_offset) / 16u;
 	const u32 vertex_context_offset = static_cast<u32>(m_vertex_env_dynamic_offset) / 96u;
-	const u32 vertex_layout_offset = static_cast<u32>(m_vertex_layout_dynamic_offset) / 168u;
 	const u32 fs_constant_id_offset = static_cast<u32>(m_fragment_constants_dynamic_offset) / 16u;
 	const u32 fs_context_offset = static_cast<u32>(m_fragment_env_dynamic_offset) / 32u;
 	const u32 fs_texture_base_index = static_cast<u32>(m_texture_parameters_dynamic_offset) / 48u;
 	const u32 fs_stipple_pattern_offset = static_cast<u32>(m_stipple_array_dynamic_offset) / 16u;
 
+	// vanillad1: X536 build 2 geometry (SP63, vd1_vxenv.h): stock's statements, unchanged, as three steps a record can be built
+	// with: the nine header words, the push constants, the attribute pairs. emit_geometry chose the pass's mode.
+	auto& vd1_g = vd1_vxenv::g_state;
+	const u32 vd1_mode = vd1_g.draw_mode;
+	const bool vd1_measure = (vd1_mode == vd1_vxenv::mode_measure);
+
+	const auto vd1_pack_header = [&](rsx_prog_vertex_layout_entry_t* dst)
+	{
+		// Pack
+		dst->vertex_base_index = vertex_info.vertex_index_base;
+		dst->vertex_index_offset = vertex_info.vertex_index_offset;
+		dst->draw_id = id;
+
+		dst->xform_constants_offset = vs_constant_id_offset;
+		dst->vs_context_offset = vertex_context_offset;
+
+		dst->fs_constants_offset = fs_constant_id_offset;
+		dst->fs_context_offset = fs_context_offset;
+		dst->fs_texture_base_index = fs_texture_base_index;
+		dst->fs_stipple_pattern_offset = fs_stipple_pattern_offset;
+	};
+
+	const auto vd1_push = [&]()
+	{
+		// vanillad1: draw parameters through the instance base (X302, upstream 8e26652): the vertex shader reads it from there when on
+		if (!vk::vd1_draw_id_from_base_instance())
+		{
+			vkCmdPushConstants(
+				*m_current_command_buffer,
+				m_program->layout(),
+				VK_SHADER_STAGE_VERTEX_BIT,
+				0,
+				4,
+				&m_draw_parameters_index);
+		}
+
+		if (current_fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+		{
+			// TODO: This should be cached aggressively.
+			u32 blend_config[7];
+			blend_config[0] = REGS(m_ctx)->registers[NV4097_SET_BLEND_EQUATION];
+			blend_config[1] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_SFACTOR];
+			blend_config[2] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_DFACTOR];
+
+			const auto blend_colors = rsx::get_constant_blend_colors();
+			blend_config[3] = std::bit_cast<u32>(blend_colors[0]);
+			blend_config[4] = std::bit_cast<u32>(blend_colors[1]);
+			blend_config[5] = std::bit_cast<u32>(blend_colors[2]);
+			blend_config[6] = std::bit_cast<u32>(blend_colors[3]);
+
+			vkCmdPushConstants(
+				*m_current_command_buffer,
+				m_program->layout(),
+				VK_SHADER_STAGE_FRAGMENT_BIT,
+				4,
+				28,
+				blend_config);
+
+			if (vd1_measure) vd1_g.s.blend_push++;
+		}
+	};
+
+	const auto vd1_fill = [&](rsx_prog_vertex_layout_entry_t* dst)
+	{
+		// Now actually fill in the data
+		m_draw_processor.fill_vertex_layout_state(
+			m_vertex_layout,
+			current_vp_metadata,
+			vertex_info.first_vertex,
+			vertex_info.allocated_vertex_count,
+			dst->attrib_data,
+			vertex_info.persistent_window_offset,
+			vertex_info.volatile_window_offset);
+	};
+
+	// vanillad1: X536 build 2 geometry: the record built in cached memory (modes 1-4). Zeroed first, so the bytes stock never
+	// writes (the reserved word, the pairs of inputs the vertex program does not reference) are 0 here instead of the ring's
+	// old bytes; the shader reads neither (RSXVertexFetch.glsl reads attrib_data[location] for the program's own inputs only).
+	const auto vd1_build = [&](vd1_vxenv::record_t& rec)
+	{
+		std::memset(rec.b, 0, sizeof(rec.b));
+		auto* r = reinterpret_cast<rsx_prog_vertex_layout_entry_t*>(rec.b);
+		vd1_pack_header(r);
+		vd1_fill(r);
+	};
+
+	const auto vd1_is_immediate = [&]()
+	{
+		const auto& clause = REGS(m_ctx)->current_draw_clause;
+		return clause.is_immediate_draw || clause.command == rsx::draw_command::inlined_array;
+	};
+
+	if (vd1_mode == vd1_vxenv::mode_use || vd1_mode == vd1_vxenv::mode_write) [[unlikely]]
+	{
+		// vanillad1: X536 build 2 geometry (SP63=1 use, 3 write): the record built in cached memory, then either a repeat
+		// (mode 1, single-pass clause: emit_geometry made no allocation) or one contiguous copy into the ring.
+		auto& s = vd1_g.s;
+		s.records++;
+		if (vd1_is_immediate()) s.immediate++;
+		if (!vd1_g.single_pass) s.multi_pass++;
+
+		vd1_vxenv::record_t rec;
+		vd1_build(rec);
+
+		const u64 frame = vk::get_current_frame_id();
+		const void* heap = m_vertex_layout_ring_info.heap.get();
+		const void* buffer = m_vertex_layout_ring_info.heap->value;
+		bool reuse = false;
+
+		if (vd1_g.deferred)
+		{
+			// Exact: the bytes are the same, so the shader reads the same parameters at the old index. Safe: the old record was
+			// written in this frame (the frame id advances right after tag_frame_end takes the heap snapshot that later frees
+			// it, VKPresent.cpp), into this heap's buffer (a grown heap is a new buffer), and the ring never hands out a range
+			// of the frame being recorded; the record buffer this draw binds is that same buffer.
+			if (!vd1_g.last_valid) s.miss_none++;
+			else if (vd1_g.last_frame != frame) s.miss_frame++;
+			else if (vd1_g.last_heap != heap || vd1_g.last_buffer != buffer || m_vertex_layout_stream_info.buffer != m_vertex_layout_ring_info.heap->value) s.miss_heap++;
+			else if (std::memcmp(rec.b, vd1_g.last.b, vd1_vxenv::c_record_bytes) != 0) s.miss_bytes++;
+			else reuse = true;
+		}
+
+		if (reuse)
+		{
+			m_draw_parameters_index = vd1_g.last_index;
+			s.reused++;
+		}
+		else
+		{
+			if (vd1_g.deferred)
+			{
+				// As emit_geometry would have allocated for a clause of one pass
+				m_vertex_layout_dynamic_offset = m_vertex_layout_ring_info.alloc<8>(168u);
+			}
+
+			const u32 vertex_layout_offset = static_cast<u32>(m_vertex_layout_dynamic_offset) / 168u;
+			auto buf = m_vertex_layout_ring_info.map(m_vertex_layout_dynamic_offset + (168u * id), 168u);
+			std::memcpy(buf, rec.b, vd1_vxenv::c_record_bytes);
+			m_vertex_layout_ring_info.unmap();
+
+			m_draw_parameters_index = vertex_layout_offset + id;
+			s.written++;
+
+			vd1_g.last = rec;
+			vd1_g.last_index = m_draw_parameters_index;
+			vd1_g.last_frame = frame;
+			vd1_g.last_heap = m_vertex_layout_ring_info.heap.get();
+			vd1_g.last_buffer = m_vertex_layout_ring_info.heap->value;
+			vd1_g.last_valid = true;
+		}
+
+		vd1_g.deferred = false;
+		vd1_push();
+		vd1_vx_report(m_device->get_shader_draw_parameters_support());
+		return;
+	}
+
+	const u32 vertex_layout_offset = static_cast<u32>(m_vertex_layout_dynamic_offset) / 168u;
 	auto buf = m_vertex_layout_ring_info.map(m_vertex_layout_dynamic_offset + (168u * id), 168u);
 	auto dst = reinterpret_cast<rsx_prog_vertex_layout_entry_t*>(buf);
 
-	// Pack
-	dst->vertex_base_index = vertex_info.vertex_index_base;
-	dst->vertex_index_offset = vertex_info.vertex_index_offset;
-	dst->draw_id = id;
+	vd1_pack_header(dst);
+	if (vd1_measure) vd1_vxenv::tick(vd1_vxenv::tk_header);
 
-	dst->xform_constants_offset = vs_constant_id_offset;
-	dst->vs_context_offset = vertex_context_offset;
-
-	dst->fs_constants_offset = fs_constant_id_offset;
-	dst->fs_context_offset = fs_context_offset;
-	dst->fs_texture_base_index = fs_texture_base_index;
-	dst->fs_stipple_pattern_offset = fs_stipple_pattern_offset;
-
-	// vanillad1: draw parameters through the instance base (X302, upstream 8e26652): the vertex shader reads it from there when on
 	m_draw_parameters_index = vertex_layout_offset + id;
-	if (!vk::vd1_draw_id_from_base_instance())
-	{
-		vkCmdPushConstants(
-			*m_current_command_buffer,
-			m_program->layout(),
-			VK_SHADER_STAGE_VERTEX_BIT,
-			0,
-			4,
-			&m_draw_parameters_index);
-	}
+	vd1_push();
+	if (vd1_measure) vd1_vxenv::tick(vd1_vxenv::tk_push);
 
-	if (current_fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
-	{
-		// TODO: This should be cached aggressively.
-		u32 blend_config[7];
-		blend_config[0] = REGS(m_ctx)->registers[NV4097_SET_BLEND_EQUATION];
-		blend_config[1] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_SFACTOR];
-		blend_config[2] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_DFACTOR];
-
-		const auto blend_colors = rsx::get_constant_blend_colors();
-		blend_config[3] = std::bit_cast<u32>(blend_colors[0]);
-		blend_config[4] = std::bit_cast<u32>(blend_colors[1]);
-		blend_config[5] = std::bit_cast<u32>(blend_colors[2]);
-		blend_config[6] = std::bit_cast<u32>(blend_colors[3]);
-
-		vkCmdPushConstants(
-			*m_current_command_buffer,
-			m_program->layout(),
-			VK_SHADER_STAGE_FRAGMENT_BIT,
-			4,
-			28,
-			blend_config);
-	}
-
-	// Now actually fill in the data
-	m_draw_processor.fill_vertex_layout_state(
-		m_vertex_layout,
-		current_vp_metadata,
-		vertex_info.first_vertex,
-		vertex_info.allocated_vertex_count,
-		dst->attrib_data,
-		vertex_info.persistent_window_offset,
-		vertex_info.volatile_window_offset);
+	vd1_fill(dst);
 
 	m_vertex_layout_ring_info.unmap();
+
+	if (vd1_mode == vd1_vxenv::mode_off) [[likely]]
+	{
+		return;
+	}
+
+	// vanillad1: X536 build 2 geometry (SP63=2 check, 4 measure): stock wrote the ring above. Its record again in cached
+	// memory (A: built over 0xA5 bytes, so only what stock writes is defined) and the use mode's (B), outside the timed pieces
+	if (vd1_measure) vd1_vxenv::tick(vd1_vxenv::tk_fill);
+
+	auto& s = vd1_g.s;
+	s.records++;
+	if (vd1_is_immediate()) s.immediate++;
+	if (!vd1_g.single_pass) s.multi_pass++;
+
+	const u16 mask = current_vp_metadata.referenced_inputs_mask;
+	const u64 frame = vk::get_current_frame_id();
+	vd1_vxenv::record_t b;
+	vd1_build(b);
+
+	if (vd1_mode == vd1_vxenv::mode_check)
+	{
+		vd1_vxenv::record_t a;
+		std::memset(a.b, 0xA5, sizeof(a.b));
+		auto* ra = reinterpret_cast<rsx_prog_vertex_layout_entry_t*>(a.b);
+		vd1_pack_header(ra);
+		vd1_fill(ra);
+
+		s.compared++;
+		if (!vd1_vx_masked_equal(a.b, b.b, mask)) s.different++;
+
+		// The use mode's repeat decision, as mode 1 would take it: a would-be repeat must give every byte stock writes now
+		const void* heap = m_vertex_layout_ring_info.heap.get();
+		const void* buffer = m_vertex_layout_ring_info.heap->value;
+		if (vd1_g.single_pass && vd1_g.last_valid && vd1_g.last_frame == frame && vd1_g.last_heap == heap && vd1_g.last_buffer == buffer &&
+			m_vertex_layout_stream_info.buffer == m_vertex_layout_ring_info.heap->value &&
+			std::memcmp(b.b, vd1_g.last.b, vd1_vxenv::c_record_bytes) == 0)
+		{
+			s.repeats++;
+			if (!vd1_vx_masked_equal(a.b, vd1_g.last.b, mask)) s.repeats_different++;
+		}
+		else
+		{
+			vd1_g.last = b;
+			vd1_g.last_index = m_draw_parameters_index;
+			vd1_g.last_frame = frame;
+			vd1_g.last_heap = heap;
+			vd1_g.last_buffer = buffer;
+			vd1_g.last_valid = true;
+		}
+	}
+
+	vd1_vx_count(b, mask, frame, m_program);
+	vd1_vx_report(m_device->get_shader_draw_parameters_support());
+
+	if (vd1_measure) vd1_g.t_mark = utils::get_tsc();
 }
 
 void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32 count)
