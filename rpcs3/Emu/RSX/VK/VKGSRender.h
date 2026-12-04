@@ -125,6 +125,19 @@ private:
 		std::array<vd1_prec_props_t, 2048> props{}; // the pipeline state interned: 512 sets of 4 ways (X536 record: was 256 sets; it now also holds the normalised states)
 		std::array<u8, 512> props_way{};
 		u32 next_props_id = 1;
+		// vanillad1: X536 record (r2): per entry bit 0 = hit since the replacement pointer last passed it (second chance),
+		// bit 1 = hit since it was stored (the diagnostic); both cleared by a store
+		std::array<u8, 4096> flags{};
+		// vanillad1: X536 record (r2), the diagnostic: the hashes of evicted keys (direct-mapped), and per (fragment identity,
+		// vertex identity) pair the last key seen (check mode only)
+		std::array<u64, 16384> evicted{};
+		struct pair_t
+		{
+			u32 fp;
+			u32 vp;
+			vd1_prec_key_t key;
+		};
+		std::array<pair_t, 4096> pairs{};
 	};
 	// One load_program's record step, from vd1_prec_begin to vd1_prec_end
 	struct vd1_prec_ctx_t
@@ -148,7 +161,7 @@ private:
 	bool m_vd1_prec_state_born = false; // X536 record: a normalised state identity was made since the last record step
 	bool m_vd1_prec_intern_new = false; // X536 record: the last vd1_prec_intern made a new identity
 	u32 m_vd1_prec_clear_gen = 0;  // the program cache's clear() count the table was filled under
-	u64 m_vd1_prec_stats[40]{}; // vanillad1: X536 record: 40 (the diagnostic's fields)
+	u64 m_vd1_prec_stats[64]{}; // vanillad1: X536 record: 64 (the diagnostics' fields)
 	vk::pipeline_props m_vd1_prec_decoded; // the state decoded by the record step, used by stock's step after a miss
 	u32 vd1_prec_intern(const vk::pipeline_props& props, u32* slot);
 	u32 m_vd1_prec_wraps = 0;      // the intern table's identities wrapped (every entry dropped): a step across it stores nothing

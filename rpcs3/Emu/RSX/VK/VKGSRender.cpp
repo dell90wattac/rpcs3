@@ -2786,10 +2786,15 @@ namespace
 		// fragment program's, the vertex program's, a unit's, the state's; else every identity old), and stores over a live entry
 		vd1p_mc_fp = vd1p_f0 + 11, vd1p_mc_vp, vd1p_mc_unit, vd1p_mc_state, vd1p_mc_old, vd1p_evict,
 		vd1p_no_unit, vd1p_exhausted, // vanillad1: X536 record: not keyed: a unit without an identity; the identities exhausted
+		// vanillad1: X536 record (r2), the diagnostic: evicted entries that had hit / never hit; all-old misses whose key was
+		// evicted before; all-old misses (not evicted before, check mode) by the word group that differs from the last key of
+		// the same (fragment identity, vertex identity) pair, a miss counted in every group that differs
+		vd1p_ev_hit, vd1p_ev_nohit, vd1p_old_evicted,
+		vd1p_d_path, vd1p_d_state, vd1p_d_topo, vd1p_d_rp, vd1p_d_vp, vd1p_d_fp, vd1p_d_units, vd1p_d_dims, vd1p_d_none, vd1p_d_nopair,
 		vd1p_count
 	};
 	constexpr u32 vd1p_fields = 11;
-	static_assert(vd1p_count <= 40); // m_vd1_prec_stats
+	static_assert(vd1p_count <= 64); // m_vd1_prec_stats
 
 	// The pipeline state compared and hashed byte for byte, all but cs.pAttachments (a pointer into the object itself, rebased
 	// on every copy). Not stock's operator== (it skips the attachments past the count and the multisample state at one
@@ -2958,7 +2963,10 @@ void VKGSRender::vd1_prec_tick(u32 mode)
 		"fp candidates: hits %u, misses %u, analysis different %u; unit identities kept %u, interned %u, kept without a compare "
 		"(no resolve mark) %u; unit intern finds %u; misses by first cause: new fp %llu, new vp %llu, new unit %llu, new state %llu, "
 		"all old %llu; stores over a live entry %llu; fp candidate misses into an occupied slot %u, into an empty slot %u; "
-		"fp identities found by content %u, new %u; not keyed: unit identity %llu, identities exhausted %llu",
+		"fp identities found by content %u, new %u; not keyed: unit identity %llu, identities exhausted %llu; "
+		"evicted entries that had hit %llu, never hit %llu; all-old misses among recently evicted keys %llu; all-old misses by "
+		"the word group that differs from the pair's last key (check mode): path %llu, state %llu, topology / restart %llu, "
+		"render pass %llu, vertex %llu, fragment %llu, units %llu, old dimension bits %llu, none %llu, no earlier key %llu",
 		mode, s[vd1p_steps], s[vd1p_hits], s[vd1p_misses], s[vd1p_stores], s[vd1p_refused], s[vd1p_no_fp], s[vd1p_no_vp],
 		s[vd1p_no_state], s[vd1p_vtex], s[vd1p_early], s[vd1p_skip], s[vd1p_gone],
 		m_vd1_prec_fp_stats[0], m_vd1_prec_fp_stats[1], m_vd1_prec_fp_stats[2], m_vd1_prec_unit_stats[0], m_vd1_prec_unit_stats[1],
@@ -2966,7 +2974,10 @@ void VKGSRender::vd1_prec_tick(u32 mode)
 		// vanillad1: X536 record: the diagnostic's fields, after the old ones (build1_parse.py reads the line's start)
 		m_vd1_prec_unit_stats[4], s[vd1p_mc_fp], s[vd1p_mc_vp], s[vd1p_mc_unit], s[vd1p_mc_state], s[vd1p_mc_old], s[vd1p_evict],
 		m_vd1_prec_fp_stats[3], m_vd1_prec_fp_stats[4], m_vd1_prec_fp_stats[5], m_vd1_prec_fp_stats[6],
-		s[vd1p_no_unit], s[vd1p_exhausted]);
+		s[vd1p_no_unit], s[vd1p_exhausted],
+		s[vd1p_ev_hit], s[vd1p_ev_nohit], s[vd1p_old_evicted],
+		s[vd1p_d_path], s[vd1p_d_state], s[vd1p_d_topo], s[vd1p_d_rp], s[vd1p_d_vp], s[vd1p_d_fp], s[vd1p_d_units], s[vd1p_d_dims],
+		s[vd1p_d_none], s[vd1p_d_nopair]);
 	if (mode == 2)
 	{
 		// vanillad1: X536 merge: "units changed without a resolve mark" is the mark's own check (every unit is compared in
@@ -3180,10 +3191,23 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		if (!t.tag[i] && empty == umax) empty = i;
 	}
 
+	// vanillad1: X536 record (r2), the diagnostic (check mode): the last key seen for this (fragment, vertex) identity pair
+	auto* pair = mode == 2 ? &t.pairs[static_cast<u32>(((u64{k.w[1]} * 0x9E3779B97F4A7C15ull) ^ (u64{k.w[2]} * 0xC2B2AE3D27D4EB4Full)) >> 52)] : nullptr;
+	const auto note_pair = [&]()
+	{
+		if (pair)
+		{
+			pair->fp = k.w[1];
+			pair->vp = k.w[2];
+			pair->key = k;
+		}
+	};
+
 	if (found != umax)
 	{
 		const auto& v = t.val[found];
 		ctx.slot = found;
+		note_pair();
 		if (t.props[v.props_slot].id != v.props_id)
 		{
 			// the state it left was evicted from the intern table: a miss, the store replaces this entry
@@ -3192,6 +3216,7 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		}
 
 		st[vd1p_hits]++;
+		t.flags[found] |= 3; // vanillad1: X536 record (r2): the second chance, and the diagnostic's "had hit"
 		if (mode == 1)
 		{
 			vd1_prec_apply(ctx, v);
@@ -3203,8 +3228,65 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 
 	st[vd1p_misses]++;
 	// vanillad1: X536 record: the miss by its first cause
-	st[born_fp ? vd1p_mc_fp : born_vp ? vd1p_mc_vp : m_vd1_prec_unit_born ? vd1p_mc_unit : born_state ? vd1p_mc_state : vd1p_mc_old]++;
-	ctx.slot = empty != umax ? empty : set * 4 + (t.way[set]++ & 3);
+	const auto cause = born_fp ? vd1p_mc_fp : born_vp ? vd1p_mc_vp : m_vd1_prec_unit_born ? vd1p_mc_unit : born_state ? vd1p_mc_state : vd1p_mc_old;
+	st[cause]++;
+
+	// vanillad1: X536 record (r2), the diagnostic: an all-old miss whose key was evicted before (capacity), else (check mode)
+	// which word groups differ from the pair's last key
+	if (cause == vd1p_mc_old)
+	{
+		if (t.evicted[h & 16383] == h)
+		{
+			st[vd1p_old_evicted]++;
+		}
+		else if (pair)
+		{
+			if (pair->fp != k.w[1] || pair->vp != k.w[2])
+			{
+				st[vd1p_d_nopair]++;
+			}
+			else
+			{
+				const auto diff = [&](u32 from, u32 to)
+				{
+					return std::memcmp(&pair->key.w[from], &k.w[from], (to - from) * sizeof(u32)) != 0;
+				};
+				const bool d[8] = { diff(0, 1), diff(3, 4), diff(4, 6), diff(6, 8), diff(8, 12), diff(12, 18), diff(18, 34), diff(34, 35) };
+				bool any = false;
+				for (u32 i = 0; i < 8; i++)
+				{
+					st[vd1p_d_path + i] += d[i];
+					any = any || d[i];
+				}
+				st[vd1p_d_none] += !any;
+			}
+		}
+	}
+	note_pair();
+
+	// vanillad1: X536 record (r2): the way a store will use: a free one, else second chance (the set's pointer passes a way
+	// that hit since its last pass, clearing that bit, and takes the first one that did not; at most 4 passes)
+	if (empty != umax)
+	{
+		ctx.slot = empty;
+	}
+	else
+	{
+		u32 pick = umax;
+		for (u32 n = 0; n < 5 && pick == umax; n++)
+		{
+			const u32 i = set * 4 + (t.way[set]++ & 3);
+			if (t.flags[i] & 1)
+			{
+				t.flags[i] = static_cast<u8>(t.flags[i] & ~1u);
+			}
+			else
+			{
+				pick = i;
+			}
+		}
+		ctx.slot = pick;
+	}
 	return false;
 }
 
@@ -3398,9 +3480,13 @@ void VKGSRender::vd1_prec_end(vd1_prec_ctx_t& ctx, u32 /*mode: the same work in 
 	if (t.tag[ctx.slot] && std::memcmp(t.key[ctx.slot].w, ctx.key.w, sizeof(ctx.key.w)) != 0)
 	{
 		st[vd1p_evict]++;
+		// vanillad1: X536 record (r2), the diagnostic: did the evicted entry ever hit; its hash kept for the "evicted before" count
+		st[(t.flags[ctx.slot] & 2) ? vd1p_ev_hit : vd1p_ev_nohit]++;
+		t.evicted[t.tag[ctx.slot] & 16383] = t.tag[ctx.slot];
 	}
 	t.key[ctx.slot] = ctx.key;
 	t.tag[ctx.slot] = ctx.hash;
+	t.flags[ctx.slot] = 0; // vanillad1: X536 record (r2)
 	st[vd1p_stores]++;
 }
 

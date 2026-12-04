@@ -2366,6 +2366,17 @@ namespace rsx
 			std::array<u32, 16> last_id{};
 		};
 
+		// vanillad1: X536 record (r2): an E20 program's content (its entry point, base address and the raw words E20 compares)
+		// and the identity it was given
+		struct vd1_vpi_t
+		{
+			u32 id = 0; // 0 = empty
+			u32 entry = 0;
+			u32 base = 0;
+			u64 hash = 0;
+			std::vector<u32> raw;
+		};
+
 		struct vd1_prog_cache_t
 		{
 			std::array<vd1_fpmru_t, 256> fp{}; // X527 build 7: direct-mapped by address (build 6's 8 slots hit 0.1 %)
@@ -2381,12 +2392,20 @@ namespace rsx
 			decltype(RSXVertexProgram::texture_state) vp_would_tex{};
 			u32 fp_hit = 0, fp_miss = 0, fp_seed = 0, fp_bad = 0, vp_seed = 0, vp_bad = 0;
 			// vanillad1: X536 PREC
-			std::array<vd1_fpcand_t, 256> fpc{};
+			// X536 record (r2): 1,024 candidates, 256 sets of 4 ways (were 256 direct-mapped: 147k of 158k misses a 10 s at the
+			// plaza went into an occupied slot, each one a second analysis pass); the set is build 1's slot index
+			std::array<vd1_fpcand_t, 1024> fpc{};
+			std::array<u8, 256> fpc_way{};
 			// vanillad1: X536 record: the fragment identities by content (2,048 entries, 512 sets of 4 ways, chosen by the
 			// analysis' X302 hash, start and length): a candidate miss whose bytes were seen before takes their identity back
 			// instead of a new one (build 1 made a new identity at every candidate miss: 138k a 10 s at the plaza)
 			std::array<vd1_fpcand_t, 2048> fpi{};
 			std::array<u8, 512> fpi_way{};
+			// vanillad1: X536 record (r2): the vertex identities by content (1,024 entries, 256 sets of 4 ways): an E20 miss whose
+			// program was in E20 before (its 16 entries turn over: 58k new vertex identities a 10 s at the plaza) takes its
+			// identity back
+			std::array<vd1_vpi_t, 1024> vpi{};
+			std::array<u8, 256> vpi_way{};
 			vd1_unit_intern_t units{};
 			u32 next_id = 2;               // identities of every kind; 1 = the NOP substitute; never reused
 			bool exhausted = false;        // vanillad1: X536 record: next_id reached its limit: no identity is issued again (0 = not keyed)
@@ -2508,6 +2527,40 @@ namespace rsx
 			return h ^ (h >> 31);
 		}
 
+		// vanillad1: X536 record (r2): the identity of an E20 entry's content. Exact for E20's own reason (X302): the analysis
+		// depends only on the entry point and the words it walked, which are the entry's raw words from its base address; equal
+		// (entry, base, raw) is equal content, so an earlier identity for them names this program. Else a new identity, filed
+		// here (0 once the identities are exhausted: nothing filed, the caller's identity 0 = not keyed). born: a new one.
+		u32 vd1_vp_ident(vd1_prog_cache_t& pc, const vd1_vp_entry& v, bool& born)
+		{
+			const u64 h = vd1_hash_words(v.raw.data(), v.raw.size()) ^ (u64{v.entry} * 0x9E3779B97F4A7C15ull) ^
+				(u64{v.base_address} * 0xC2B2AE3D27D4EB4Full);
+			const u32 set = static_cast<u32>((h ^ (h >> 23)) & 255);
+			u32 pick = 4;
+			for (u32 w = 0; w < 4; w++)
+			{
+				const auto& c = pc.vpi[set * 4 + w];
+				if (c.id && c.hash == h && c.entry == v.entry && c.base == v.base_address && c.raw == v.raw)
+				{
+					return c.id;
+				}
+				if (!c.id && pick == 4) pick = w;
+			}
+			const u32 id = vd1_prec_new_id(pc);
+			if (id)
+			{
+				if (pick == 4) pick = pc.vpi_way[set]++ & 3;
+				auto& c = pc.vpi[set * 4 + pick];
+				c.id = id;
+				c.entry = v.entry;
+				c.base = v.base_address;
+				c.hash = h;
+				c.raw = v.raw;
+				born = true;
+			}
+			return id;
+		}
+
 		bool vd1_meta_equal(const program_hash_util::fragment_program_utils::fragment_program_metadata& a,
 			const program_hash_util::fragment_program_utils::fragment_program_metadata& b)
 		{
@@ -2588,12 +2641,27 @@ namespace rsx
 		bool vd1_cand_hit = false;
 		if (vd1_prec)
 		{
-			vd1_cand = &vd1_p.fpc[vd1_fpcand_slot(data_ptr)];
-			vd1_cand_hit = vd1_cand->id && vd1_fpcand_match(data_ptr, *vd1_cand);
+			// vanillad1: X536 record (r2): 4 ways; a miss's store goes to a free way, else the set's next in turn
+			const u32 vd1_cset = vd1_fpcand_slot(data_ptr);
+			vd1_fpcand_t* vd1_free = nullptr;
+			for (u32 w = 0; w < 4 && !vd1_cand_hit; w++)
+			{
+				auto& c = vd1_p.fpc[vd1_cset * 4 + w];
+				if (c.id && vd1_fpcand_match(data_ptr, c))
+				{
+					vd1_cand = &c;
+					vd1_cand_hit = true;
+				}
+				else if (!c.id && !vd1_free)
+				{
+					vd1_free = &c;
+				}
+			}
 			m_vd1_prec_fp_stats[vd1_cand_hit ? 0 : 1]++;
 			if (!vd1_cand_hit)
 			{
-				m_vd1_prec_fp_stats[vd1_cand->id ? 3 : 4]++; // vanillad1: X536 record: a miss into an occupied / an empty slot
+				m_vd1_prec_fp_stats[vd1_free ? 4 : 3]++; // vanillad1: X536 record: a miss into a full set (an eviction) / a free way
+				vd1_cand = vd1_free ? vd1_free : &vd1_p.fpc[vd1_cset * 4 + (vd1_p.fpc_way[vd1_cset]++ & 3)];
 			}
 		}
 
@@ -2869,8 +2937,10 @@ namespace rsx
 						// vanillad1: X536 PREC: the entry's identity (made here for an entry stored while SP60 was off)
 						if (!e.vd1_id)
 						{
-							e.vd1_id = vd1_prec_new_id(vd1_p); // 0 once exhausted: the identity below is then 0 (not keyed)
-							m_vd1_prec_vp_born = e.vd1_id != 0; // vanillad1: X536 record: the miss diagnostic
+							// X536 record (r2): by content (0 once exhausted: the identity below is then 0, not keyed)
+							bool born = false;
+							e.vd1_id = vd1_vp_ident(vd1_p, e, born);
+							m_vd1_prec_vp_born = m_vd1_prec_vp_born || born; // vanillad1: X536 record: the miss diagnostic
 						}
 						m_vd1_prec_vp_ident = e.vd1_id;
 					}
@@ -2919,8 +2989,10 @@ namespace rsx
 				e.prog = nullptr; // vanillad1: X527 VPHINT: set by the next lookup (vd1_prog_note)
 				vd1_p.vp_cur = &e;
 				// vanillad1: X536 PREC: new content, a new identity (0 while SP60 is off: made at the entry's first hit with it on)
-				e.vd1_id = vd1_prec ? vd1_prec_new_id(vd1_p) : 0;
-				m_vd1_prec_vp_born = m_vd1_prec_vp_born || e.vd1_id != 0; // vanillad1: X536 record: the miss diagnostic (0: off or exhausted)
+				// X536 record (r2): the identity by content: the same program re-analysed after E20 pushed it out takes its old one
+				bool born = false;
+				e.vd1_id = vd1_prec ? vd1_vp_ident(vd1_p, e, born) : 0;
+				m_vd1_prec_vp_born = m_vd1_prec_vp_born || born; // vanillad1: X536 record: the miss diagnostic (0: off or exhausted)
 				m_vd1_prec_vp_ident = e.vd1_id;
 			}
 		}
