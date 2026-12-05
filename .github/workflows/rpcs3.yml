@@ -61,6 +61,11 @@ on:
         type: boolean
         required: false
         default: false
+      zen2:
+        description: 'vanillad1 (X538, *-linux branches): also the Linux clang AppImage built with -march=znver2 -mtune=znver2 for the Steam Deck, artefact "RPCS3 for Linux (X64, clang, Zen 2 Deck test)" (a test build, never the default); the plain Linux build runs as ever'
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: ${{ github.ref }}-${{ github.event_name }}
@@ -198,6 +203,65 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ${{ steps.restore-build-ccache.outputs.cache-primary-key }}
+
+  # vanillad1 (X538): a dispatch on a *-linux branch with zen2=true adds this job beside Linux_Build: the same container,
+  # script and flags as Linux_Build's clang entry, plus CFLAGS="-march=znver2 -mtune=znver2" (build-linux.sh hands CFLAGS
+  # to CMAKE_C_FLAGS and CMAKE_CXX_FLAGS; for clang it is otherwise empty). The Steam Deck's own build (Zen 2), measured on
+  # the Deck before it becomes anyone's default: its artefact and AppImage name say "Zen 2 Deck test". No ccache (the
+  # flags differ, nothing to reuse), no release upload.
+  # Dispatch: gh workflow run rpcs3.yml -R dell90wattac/rpcs3 --ref <branch>-linux -f zen2=true
+  Linux_Build_Zen2:
+    needs: Clean_Code_Caches
+    if: github.event_name == 'workflow_dispatch' && inputs.zen2 && endsWith(github.ref_name, '-linux')
+    name: RPCS3 Linux ubuntu-24.04 clang Zen 2 (Deck test)
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/ccache
+      DEPLOY_APPIMAGE: true
+      APPDIR: "/rpcs3/build/appdir"
+      ARTDIR: "/root/artifacts"
+      RELEASE_MESSAGE: "/rpcs3/GitHubReleaseMessage.txt"
+      COMPILER: clang
+      RUN_UNIT_TESTS: github.event_name == 'pull_request' && 'ON' || 'OFF'
+      VD1_ARCH_FLAGS: "-march=znver2 -mtune=znver2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@main
+        with:
+          fetch-depth: 0
+
+      - name: Docker setup and build
+        run: |
+          mkdir -p "${{ env.CCACHE_DIR }}"
+          docker pull --quiet rpcs3/rpcs3-ci-jammy:2.1
+          docker run \
+            -v $PWD:/rpcs3 \
+            --env-file .ci/docker.env \
+            --env CFLAGS="${VD1_ARCH_FLAGS}" \
+            -v ${{ env.CCACHE_DIR }}:/root/.ccache  \
+            -v ${{ env.BUILD_ARTIFACTSTAGINGDIRECTORY }}:${{ env.ARTDIR }} \
+            rpcs3/rpcs3-ci-jammy:2.1 \
+            /rpcs3/.ci/build-linux.sh
+
+      - name: Name the AppImage as the Zen 2 Deck test
+        run: |
+          cd "${{ env.BUILD_ARTIFACTSTAGINGDIRECTORY }}"
+          found=0
+          for f in *.AppImage; do
+            [ -e "$f" ] || continue
+            sudo mv "$f" "${f%.AppImage}_zen2-deck-test.AppImage"
+            found=1
+          done
+          [ "$found" = 1 ] || { echo "no AppImage was made"; exit 1; }
+          ls -l
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@main
+        with:
+          name: RPCS3 for Linux (${{ runner.arch }}, clang, Zen 2 Deck test)
+          path: ${{ env.BUILD_ARTIFACTSTAGINGDIRECTORY }}/*.AppImage
+          compression-level: 0
+          if-no-files-found: error
 
   Mac_Build:
     # Only run push event on master branch of main repo, but run all PRs
