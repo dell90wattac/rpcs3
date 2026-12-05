@@ -9,6 +9,11 @@
 #ifdef _WIN32
 #include "Emu/NP/np_handler.h"
 #include "Emu/NP/np_helpers.h"
+#else
+#include <array>
+#include <cstdlib>
+#include <string>
+#include <string_view>
 #endif
 
 LOG_CHANNEL(sys_net);
@@ -197,6 +202,198 @@ bool is_ip_public_address(const ::sockaddr_in& addr)
 
 	return true;
 }
+
+#ifndef _WIN32
+namespace
+{
+	struct vd1_port_pair
+	{
+		u16 from = 0;
+		u16 to = 0;
+	};
+
+	struct vd1_port_map_t
+	{
+		std::array<vd1_port_pair, 8> pairs{};
+		usz count = 0;
+	};
+
+	bool vd1_parse_port(std::string_view text, u16& out)
+	{
+		if (text.empty() || text.size() > 5)
+		{
+			return false;
+		}
+
+		u32 value = 0;
+
+		for (const char c : text)
+		{
+			if (c < '0' || c > '9')
+			{
+				return false;
+			}
+
+			value = value * 10 + static_cast<u32>(c - '0');
+		}
+
+		if (value == 0 || value > 0xffff)
+		{
+			return false;
+		}
+
+		out = static_cast<u16>(value);
+		return true;
+	}
+
+	std::string_view vd1_trim(std::string_view text)
+	{
+		while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
+		{
+			text.remove_prefix(1);
+		}
+
+		while (!text.empty() && (text.back() == ' ' || text.back() == '\t'))
+		{
+			text.remove_suffix(1);
+		}
+
+		return text;
+	}
+
+	// VANILLAD1_PORT_MAP, read once at the first native connect
+	const vd1_port_map_t& vd1_port_map()
+	{
+		static const vd1_port_map_t s_map = []()
+		{
+			vd1_port_map_t map{};
+
+			const char* env = std::getenv("VANILLAD1_PORT_MAP");
+
+			if (!env || !*env)
+			{
+				return map;
+			}
+
+			std::string said;
+			std::string_view rest(env);
+
+			while (!rest.empty())
+			{
+				const usz comma = rest.find(',');
+				const std::string_view item = vd1_trim(rest.substr(0, comma));
+				rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+
+				if (item.empty())
+				{
+					continue;
+				}
+
+				const usz colon = item.find(':');
+				u16 from = 0;
+				u16 to = 0;
+
+				if (colon == std::string_view::npos || !vd1_parse_port(vd1_trim(item.substr(0, colon)), from) ||
+					!vd1_parse_port(vd1_trim(item.substr(colon + 1)), to) || from == to)
+				{
+					sys_net.error("vanillad1: VANILLAD1_PORT_MAP: '%s' is not FROM:TO (two different ports 1-65535), skipped", std::string(item));
+					continue;
+				}
+
+				bool seen = false;
+
+				for (usz i = 0; i < map.count; i++)
+				{
+					seen = seen || map.pairs[i].from == from;
+				}
+
+				if (seen)
+				{
+					sys_net.error("vanillad1: VANILLAD1_PORT_MAP: port %d is mapped twice, the second skipped", from);
+					continue;
+				}
+
+				if (map.count == map.pairs.size())
+				{
+					sys_net.error("vanillad1: VANILLAD1_PORT_MAP: more than %d pairs, the rest skipped", map.pairs.size());
+					break;
+				}
+
+				map.pairs[map.count++] = {from, to};
+				said += fmt::format(" %d->%d", from, to);
+			}
+
+			if (map.count)
+			{
+				sys_net.warning("vanillad1: X538 port map on (loopback connects):%s", said);
+			}
+			else
+			{
+				sys_net.error("vanillad1: VANILLAD1_PORT_MAP='%s' gave no pair: no port map", env);
+			}
+
+			return map;
+		}();
+
+		return s_map;
+	}
+
+	bool vd1_is_loopback(const ::sockaddr_in& addr)
+	{
+		return reinterpret_cast<const u8*>(&addr.sin_addr.s_addr)[0] == 127;
+	}
+}
+
+void vd1_port_map_connect(::sockaddr_in& native_addr)
+{
+	const auto& map = vd1_port_map();
+
+	if (!map.count || native_addr.sin_family != AF_INET || !vd1_is_loopback(native_addr))
+	{
+		return;
+	}
+
+	const u16 port = std::bit_cast<be_t<u16>, u16>(native_addr.sin_port);
+
+	for (usz i = 0; i < map.count; i++)
+	{
+		if (map.pairs[i].from == port)
+		{
+			native_addr.sin_port = std::bit_cast<u16>(be_t<u16>{map.pairs[i].to});
+			sys_net.notice("[Native] vanillad1 port map: connect %s:%d goes to port %d", native_addr.sin_addr, port, map.pairs[i].to);
+			return;
+		}
+	}
+}
+
+void vd1_port_map_peer(::sockaddr_storage& native_addr)
+{
+	const auto& map = vd1_port_map();
+
+	if (!map.count || native_addr.ss_family != AF_INET)
+	{
+		return;
+	}
+
+	auto& addr_in = *reinterpret_cast<::sockaddr_in*>(&native_addr);
+
+	if (!vd1_is_loopback(addr_in))
+	{
+		return;
+	}
+
+	const u16 port = std::bit_cast<be_t<u16>, u16>(addr_in.sin_port);
+
+	for (usz i = 0; i < map.count; i++)
+	{
+		if (map.pairs[i].to == port)
+		{
+			addr_in.sin_port = std::bit_cast<u16>(be_t<u16>{map.pairs[i].from});
+			return;
+		}
+	}
+}
+#endif
 
 u32 network_clear_queue(ppu_thread& ppu)
 {
