@@ -26,6 +26,9 @@ public:
 	/** Repaint log colors after new stylesheet was applied */
 	void RepaintTextColors();
 
+	/** vanillad1: X540: no main window (--no-gui, --headless): the GUI log listener keeps nothing from now on */
+	static void DiscardGuiLog();
+
 public Q_SLOTS:
 	/** Loads from settings. Public so that main_window can call this easily. */
 	void LoadSettings();

@@ -4,6 +4,7 @@
 #include <iostream>
 #include <chrono>
 #include <clocale>
+#include <cstdlib>
 #include <span>
 
 #include <QApplication>
@@ -20,6 +21,7 @@
 #include "rpcs3qt/fatal_error_dialog.h"
 #include "rpcs3qt/curl_handle.h"
 #include "rpcs3qt/main_window.h"
+#include "rpcs3qt/log_frame.h"
 #include "rpcs3qt/uuid.h"
 
 #include "headless_application.h"
@@ -713,6 +715,35 @@ int run_rpcs3(int argc, char** argv)
 		logs::set_init({std::move(ver), std::move(arch), std::move(sys), std::move(os), std::move(qt), std::move(time)});
 	}
 
+	// vanillad1: X540: VANILLAD1_LOG=fatal|error|warning, read once here: no log channel is let above that level for the
+	// whole session, whatever the config's Log: section or a later level change asks (logs::set_level_cap). The header
+	// lines above and "always" lines still pass. Unset or empty: no cap, stock behaviour. The lines below are the build's
+	// mark (the start scripts look for them in the exe).
+	if (const char* env = std::getenv("VANILLAD1_LOG"); env && *env)
+	{
+		const std::string_view word = env;
+
+		if (word == "fatal")
+		{
+			sys_log.always()("vanillad1: X540 log file at fatal only (VANILLAD1_LOG)");
+			logs::set_level_cap(logs::level::fatal);
+		}
+		else if (word == "error")
+		{
+			sys_log.always()("vanillad1: X540 log file at error only (VANILLAD1_LOG)");
+			logs::set_level_cap(logs::level::error);
+		}
+		else if (word == "warning")
+		{
+			sys_log.always()("vanillad1: X540 log file at warning only (VANILLAD1_LOG)");
+			logs::set_level_cap(logs::level::warning);
+		}
+		else
+		{
+			sys_log.always()("vanillad1: X540 VANILLAD1_LOG=%s not known (fatal, error, warning): no cap", env);
+		}
+	}
+
 #ifdef ARCH_ARM64
 	utils::init_arm_timer_scale();
 #endif
@@ -992,6 +1023,13 @@ int run_rpcs3(int argc, char** argv)
 	{
 		// Should be unreachable
 		report_fatal_error("RPCS3 initialization failed!");
+	}
+
+	// vanillad1: X540: no main window, so no log window ever empties the GUI log listener's queue (X539): keep nothing.
+	// With the GUI (no --no-gui) nothing changes.
+	if (g_headless || s_no_gui)
+	{
+		log_frame::DiscardGuiLog();
 	}
 
 	// Check if the current location is actually useable

@@ -180,6 +180,9 @@ namespace logs
 	// Log level control: get channel level
 	level get_level(const std::string& ch_name);
 
+	// vanillad1: X540: no channel above this level from now on (applied at once and to every later level change); VANILLAD1_LOG
+	void set_level_cap(level value);
+
 	// Log level control: set specific channels to level::fatal
 	void set_channel_levels(const std::map<std::string, logs::level, std::less<>>& map);
 
