@@ -41,6 +41,10 @@ struct gui_listener : logs::listener
 	atomic_t<bool> show_prefix{false};
 	atomic_t<bool> logging_enabled{true};
 
+	// vanillad1: X540: set once when there is no main window. Only the log window empties the queue, so without one every
+	// message would stay in memory for the whole session (X539: 1.2-10 MB a minute under --no-gui).
+	atomic_t<bool> discard{false};
+
 	gui_listener()
 		: logs::listener()
 	{
@@ -55,6 +59,11 @@ struct gui_listener : logs::listener
 	void log(u64 stamp, const logs::message& msg, std::string_view prefix, std::string_view text) override
 	{
 		Q_UNUSED(stamp)
+
+		if (discard)
+		{
+			return;
+		}
 
 		if (msg <= enabled && (logging_enabled || msg <= logs::level::fatal))
 		{
@@ -109,6 +118,15 @@ struct gui_listener : logs::listener
 
 // GUI Listener instance
 static gui_listener s_gui_listener;
+
+// vanillad1: X540: called once from main() when no main window will exist (no log_frame ever reads the queue)
+void log_frame::DiscardGuiLog()
+{
+	s_gui_listener.discard = true;
+	s_gui_listener.logging_enabled = false;
+	s_gui_listener.enabled = logs::level::always;
+	s_gui_listener.clear();
+}
 
 log_frame::log_frame(std::shared_ptr<gui_settings> _gui_settings, QWidget* parent)
 	: custom_dock_widget(tr("Log"), parent), m_gui_settings(std::move(_gui_settings))

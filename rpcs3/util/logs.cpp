@@ -197,13 +197,34 @@ namespace logs
 	// Must be set to true in main()
 	static atomic_t<bool> g_init{false};
 
+	// vanillad1: X540: the highest level any channel may take (VANILLAD1_LOG, set once in main); 0xff = no cap (stock)
+	static atomic_t<uchar> g_level_cap{0xff};
+
+	static level capped(level value)
+	{
+		const uchar cap = g_level_cap.load();
+		return static_cast<uchar>(value) > cap ? static_cast<level>(cap) : value;
+	}
+
+	void set_level_cap(level value)
+	{
+		std::lock_guard lock(g_mutex);
+
+		g_level_cap.release(static_cast<uchar>(value));
+
+		for (auto&& pair : get_logger()->channels)
+		{
+			pair.second->enabled.release(capped(pair.second->enabled.load()));
+		}
+	}
+
 	void reset()
 	{
 		std::lock_guard lock(g_mutex);
 
 		for (auto&& pair : get_logger()->channels)
 		{
-			pair.second->enabled.release(level::_default);
+			pair.second->enabled.release(capped(level::_default));
 		}
 	}
 
@@ -220,6 +241,9 @@ namespace logs
 	void set_level(const std::string& ch_name, level value)
 	{
 		std::lock_guard lock(g_mutex);
+
+		// vanillad1: X540: VANILLAD1_LOG's cap wins over the config's per-channel levels (e.g. sys_net: Trace)
+		value = capped(value);
 
 		if (ch_name.find_first_of(".+*?^$()[]{}|\\") != umax)
 		{
