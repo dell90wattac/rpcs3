@@ -168,6 +168,24 @@ namespace rsx
 		return s_on;
 	}
 
+	// vanillad1: green menus (2026-12-05, design X515.12 p31): VANILLAD1_BLIT_DST_PACKED=1 (read once, logged once; unset / 0 = as
+	// before): a blit destination made for a render target of another texel width that is itself at guest size (Destiny's FP16
+	// 256x156 depth statistics moved as A8R8G8B8 512x156) stays at guest size: a scaled one is bit-cast back in host texel pairs,
+	// which swaps the FP16 channels at any Resolution Scale != 100 (the blown lens flare, re/notes/gfx_upgrade/dashed_lines.md P2).
+	// With it, Minimum Scalable Dimension can stay at 300, which keeps the menus' FP16 512x312 alias at 0xCEA18000 scaled with
+	// its 1024x624 parent (512 split them: the green menus, docs/plans/graphics_quality/green_menus_2026-12-05.md).
+	inline bool vd1_blit_dst_packed()
+	{
+		static const bool s_on = []()
+		{
+			const char* env = std::getenv("VANILLAD1_BLIT_DST_PACKED");
+			const bool on = env && *env && std::strcmp(env, "0") != 0;
+			if (on) rsx_log.notice("vanillad1: blit destinations of a repacked guest-size render target kept at guest size (VANILLAD1_BLIT_DST_PACKED=%s)", env);
+			return on;
+		}();
+		return s_on;
+	}
+
 	// vanillad1: X515.7 p30: VANILLAD1_POOL_GUEST_SIZE=1 (read once, logged once; unset / 0 = as before): bind_surface_address
 	// (surface_store.h) takes a surface from the invalidated pool only if its guest size equals the request's, not only its
 	// image size. A split remainder of a resolution-scaled surface (clone_surface: its image scaled by its SOURCE's rule, its own
@@ -464,6 +482,7 @@ namespace rsx
 		std::atomic<u32> stock_inh{0}, stock_noinh{0}; // vanillad1: RCB stock noinherit (P13.3): inheritances from a flagged STOCK surface, those skipped
 		std::atomic<u32> hn_rb{0}, hn_rl{0}; // vanillad1: X467.2 p28 (c): nearest readbacks / reloads
 		std::atomic<u32> fl_resync{0}; // vanillad1: X467.2 p28 (d): flushes that resynced a scaled RANGE surface's hash
+		std::atomic<u32> bd_packed{0}; // vanillad1: green menus: blit destinations kept at guest size (VANILLAD1_BLIT_DST_PACKED)
 	};
 	inline vd1_rcb_counters g_vd1_rcb;
 
@@ -500,6 +519,8 @@ namespace rsx
 		if (!vd1_handoff_nearest_ranges().empty() || vd1_rcb_flush_resync()) // vanillad1: X467.2 p28 (c), (d)
 			rsx_log.notice("vanillad1: rcb 10s scaled: nearest readbacks=%u reloads=%u (VANILLAD1_HANDOFF_NEAREST); flush resyncs=%u (VANILLAD1_RCB_FLUSH_RESYNC)",
 				c.hn_rb.exchange(0), c.hn_rl.exchange(0), c.fl_resync.exchange(0));
+		if (vd1_blit_dst_packed()) // vanillad1: green menus
+			rsx_log.notice("vanillad1: rcb 10s blit dst: packed kept at guest size=%u (VANILLAD1_BLIT_DST_PACKED)", c.bd_packed.exchange(0));
 	}
 
 	enum surface_state_flags : u32
