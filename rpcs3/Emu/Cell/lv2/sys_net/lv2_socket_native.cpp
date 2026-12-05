@@ -221,6 +221,11 @@ std::optional<s32> lv2_socket_native::connect(const sys_net_sockaddr& addr)
 
 	sys_net.notice("[Native] Attempting to connect on %s:%d", native_addr.sin_addr, std::bit_cast<be_t<u16>, u16>(native_addr.sin_port));
 
+#ifndef _WIN32
+	// vanillad1 X538: VANILLAD1_PORT_MAP (a loopback 80/443 to the helper's high ports; unset = no change)
+	vd1_port_map_connect(native_addr);
+#endif
+
 	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 	if (!nph.get_net_status() && is_ip_public_address(native_addr))
 	{
@@ -323,6 +328,11 @@ std::pair<s32, sys_net_sockaddr> lv2_socket_native::getpeername()
 	if (::getpeername(native_socket, reinterpret_cast<struct sockaddr*>(&native_addr), &native_addrlen) == 0)
 	{
 		ensure(native_addr.ss_family == AF_INET);
+
+#ifndef _WIN32
+		// vanillad1 X538: the game sees the port it connected to, not VANILLAD1_PORT_MAP's
+		vd1_port_map_peer(native_addr);
+#endif
 
 		sys_net_sockaddr sn_addr = native_addr_to_sys_net_addr(native_addr);
 
