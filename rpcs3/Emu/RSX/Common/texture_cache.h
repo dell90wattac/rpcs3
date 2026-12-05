@@ -2127,6 +2127,7 @@ namespace rsx
 				bool src_is_render_target,
 				bool dst_is_argb8,
 				bool use_null_region,
+				bool vd1_src_packed, // vanillad1: green menus (VANILLAD1_BLIT_DST_PACKED)
 				/*out*/ size2i& dst_dimensions,
 				/*out*/ areai& dst_area,
 				/*out*/ section_storage_type*& cached_dest,
@@ -2232,7 +2233,8 @@ namespace rsx
 
 					surface_scaling_config_t scaling_config{};
 					// vanillad1: X467.2 p28 (f): VANILLAD1_BLIT_DST_NOSCALE: a destination of guest-memory data stays at its guest size
-					const bool vd1_noscale = !src_is_render_target && rsx::vd1_blit_dst_noscale();
+					const bool vd1_noscale = (!src_is_render_target && rsx::vd1_blit_dst_noscale()) || vd1_src_packed; // vanillad1: green menus
+					if (vd1_src_packed) rsx::g_vd1_rcb.bd_packed++;
 					if (!g_cfg.video.disable_blit_engine_upscaling && !vd1_noscale)
 					{
 						scaling_config =
@@ -5120,6 +5122,12 @@ namespace rsx
 			// Reverse-project the clip rect to the source to avoid post-transfer clipping.
 			blit_engine_helpers::reproject_clip_offsets(dst, src_area, max_dst_width, max_dst_height, scale_x, scale_y, typeless_info);
 
+			// vanillad1: green menus (VANILLAD1_BLIT_DST_PACKED): the source is a render target of another texel width, at guest size
+			const bool vd1_src_packed = rsx::vd1_blit_dst_packed() && src_is_render_target && src_subres.surface &&
+				typeless_info.src_is_typeless && typeless_info.src_scaling_hint != 1.f &&
+				src_subres.surface->template get_surface_width<rsx::surface_metrics::pixels>() == src_subres.surface->width() &&
+				src_subres.surface->template get_surface_height<rsx::surface_metrics::pixels>() == src_subres.surface->height();
+
 			if (!cached_dest && !dst_is_render_target)
 			{
 				blit_engine_internals::create_blit_dst(
@@ -5139,6 +5147,7 @@ namespace rsx
 					src_is_render_target,
 					dst_is_argb8,
 					use_null_region,
+					vd1_src_packed,
 					dst_dimensions,
 					dst_area,
 					cached_dest,
