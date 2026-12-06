@@ -64,6 +64,13 @@
 #include "util/asm.hpp"
 #include "Emu/vd1_live.h" // vanillad1 (X527.16): PPUSPIN
 #include "vd1_ppuspin.h"
+#include "vd1_links.h" // vanillad1 (X537): SP64, the audio link counters
+#include <mutex>
+#include <ctime>
+#ifdef __linux__
+#include <unistd.h>
+#include <sys/syscall.h>
+#endif
 
 #if defined(ARCH_X64)
 #ifdef _MSC_VER
@@ -1921,6 +1928,12 @@ void lv2_obj::schedule_all(u64 current_time)
 
 				target->start_time = 0;
 
+				// vanillad1 (X537, SP64): the moment lv2 gave this thread its run slot (the audio link counters' "slot" stage)
+				if (vd1::links_on()) [[unlikely]]
+				{
+					vd1::links_signalled(*target);
+				}
+
 				if ((target->state.fetch_op(AOFN(x += cpu_flag::signal, x -= cpu_flag::suspend, x-= remove_yield, void())) & (cpu_flag::wait + cpu_flag::signal)) != cpu_flag::wait)
 				{
 					continue;
@@ -2542,5 +2555,535 @@ namespace vd1
 
 		ppu_log.warning("vanillad1: ppuspin 10s: PPUSPIN=%u us: spins %llu (%.0f a second), signalled in the spin %llu (%.1f %%), spun %.1f ms (%.2f ms a second, %.1f us a spin) (%.1f s)",
 			n, spins, spins / secs, sig, spins ? 100. * sig / spins : 0., us / 1000., us / 1000. / secs, spins ? 1. * us / spins : 0., secs);
+	}
+}
+
+// vanillad1 (X537, SP64=1, live, off by default): the audio link counters (vd1_links.h says what each stage is). Each PPU
+// thread has a slot (id & 0xff) of time stamps; each finished receive or contended lwmutex take goes into a small table
+// under one mutex, keyed by (thread, queue) or (thread, lwmutex); every 10 s the busiest rows are logged and emptied.
+// Times in us; the CPU clocks (Linux only, "n/a" elsewhere) are kept as ns + 1 so that 0 means "not read".
+namespace vd1
+{
+	namespace
+	{
+		// Bucket upper edges (us); the last bucket holds everything above the last edge
+		constexpr u32 s_edges[] = {5, 10, 20, 35, 50, 75, 100, 150, 200, 300, 400, 500, 650, 800, 1000, 1250, 1500, 2000,
+			2500, 3000, 4000, 5000, 6500, 8000, 10000, 15000, 20000, 30000, 50000, 100000};
+		constexpr usz s_nb = std::size(s_edges) + 1;
+
+		struct links_hist_t
+		{
+			u32 b[s_nb]{};
+			u64 n = 0;
+			u64 sum = 0;
+
+			void add(u64 us)
+			{
+				usz i = 0;
+
+				while (i < std::size(s_edges) && us > s_edges[i])
+				{
+					i++;
+				}
+
+				b[i]++;
+				n++;
+				sum += us;
+			}
+
+			// The bucket edge at or below which the share p of the samples lies
+			std::string pct(double p) const
+			{
+				const u64 want = std::max<u64>(1, static_cast<u64>(p * static_cast<double>(n) + 0.999999));
+				u64 acc = 0;
+
+				for (usz i = 0; i < std::size(s_edges); i++)
+				{
+					acc += b[i];
+
+					if (acc >= want)
+					{
+						return fmt::format("%u", s_edges[i]);
+					}
+				}
+
+				return std::string(">100000");
+			}
+
+			std::string text() const
+			{
+				if (!n)
+				{
+					return std::string("-");
+				}
+
+				return fmt::format("mean %.0f p50 %s p90 %s p99 %s", static_cast<double>(sum) / static_cast<double>(n), pct(0.5), pct(0.9), pct(0.99));
+			}
+		};
+
+		struct links_row_t
+		{
+			u32 thread = 0;
+			u32 queue = 0;
+			u64 receives = 0;
+			u64 slept = 0;
+			u64 by_spu = 0;
+			u64 by_ppu = 0;
+			u64 by_host = 0;
+			links_hist_t link, build, spu, slot, wake;
+			u64 build_known_us = 0; // build stages with a CPU clock
+			u64 build_cpu_us = 0;
+			u64 spu_known_n = 0;    // spu stages whose sender's CPU clock was read
+			u64 spu_known_us = 0;
+			u64 spu_cpu_us = 0;
+		};
+
+		struct lwm_row_t
+		{
+			u32 thread = 0;
+			u32 lwmutex = 0;
+			links_hist_t wait, wake;
+			u64 holder_free = 0;    // the holder (owner at the block) was not held by lv2
+			u64 holder_lv2 = 0;     // the holder was held by lv2 (asleep in a syscall, or no run slot)
+			u64 holder_unknown = 0; // no PPU thread under the owner's id
+			u32 holder_id[4]{};     // the thread that unlocked it (else the owner at the block)
+			u64 holder_n[4]{};
+			u64 holder_us[4]{};
+			u64 other_n = 0;
+			u64 other_us = 0;
+		};
+
+		struct links_slot_t
+		{
+			atomic_t<u64> enter{0};
+			atomic_t<u64> last_leave{0};
+			atomic_t<u64> last_leave_cpu{0};
+			atomic_t<u64> build_us{0};
+			atomic_t<u64> build_cpu{0};
+			atomic_t<u64> sent{0};
+			atomic_t<u64> sent_spu_cpu{0};
+			atomic_t<u32> sender_kind{0}; // 1 SPU thread, 2 PPU thread, 3 a host thread (cellAudio, timers)
+			atomic_t<u64> sig{0};
+			atomic_t<u64> spu_cpu0[8]{};  // the known SPU threads' CPU clocks at the receive's entry
+			atomic_t<u64> lwm_enter{0};
+			atomic_t<u32> lwm_owner{0};
+			atomic_t<u32> lwm_owner_state{0}; // 1 free, 2 held by lv2, 3 unknown
+			atomic_t<u64> lwm_unlock{0};
+			atomic_t<u32> lwm_unlocker{0};
+		};
+
+		struct links_spu_t
+		{
+			atomic_t<u32> lv2_id{0};
+			atomic_t<u32> tid{0};
+		};
+
+		links_slot_t s_links_slot[256];
+		links_spu_t s_links_spu[8];
+		std::mutex s_links_mutex;
+		std::vector<links_row_t> s_links_rows;
+		std::vector<lwm_row_t> s_lwm_rows;
+		atomic_t<u64> s_links_last_us{0};
+
+		links_slot_t& links_slot(u32 id)
+		{
+			return s_links_slot[id & 0xff];
+		}
+
+		// A host thread's CPU clock in ns + 1 (tid 0: the calling thread); 0 where there is none (not Linux)
+		u64 links_cpu_ns(u32 tid)
+		{
+#ifdef __linux__
+			// A thread's CPU clock id, as glibc's pthread_getcpuclockid makes it: (~tid << 3) | CPUCLOCK_PERTHREAD | CPUCLOCK_SCHED
+			const clockid_t clk = tid ? static_cast<clockid_t>((~tid << 3) | 6u) : CLOCK_THREAD_CPUTIME_ID;
+			struct timespec ts{};
+
+			if (::clock_gettime(clk, &ts) == 0)
+			{
+				return static_cast<u64>(ts.tv_sec) * 1'000'000'000 + static_cast<u64>(ts.tv_nsec) + 1;
+			}
+#else
+			static_cast<void>(tid);
+#endif
+			return 0;
+		}
+
+		std::string links_share(u64 part, u64 whole)
+		{
+			if (!whole)
+			{
+				return std::string("n/a");
+			}
+
+			return fmt::format("%.0f %%", 100. * static_cast<double>(part) / static_cast<double>(whole));
+		}
+
+		void links_report(u64 now)
+		{
+			const u64 last = s_links_last_us.load();
+
+			if (!last)
+			{
+				s_links_last_us.compare_and_swap(0, now);
+				return;
+			}
+
+			if (now <= last || now - last < 10'000'000 || !s_links_last_us.compare_and_swap_test(last, now))
+			{
+				return;
+			}
+
+			std::vector<links_row_t> rows;
+			std::vector<lwm_row_t> lwms;
+			{
+				std::lock_guard lock(s_links_mutex);
+				rows.swap(s_links_rows);
+				lwms.swap(s_lwm_rows);
+			}
+
+			const double secs = static_cast<double>(now - last) / 1e6;
+			const u32 sw = live(lf::SP64);
+
+			std::sort(rows.begin(), rows.end(), [](const links_row_t& a, const links_row_t& b) { return a.receives > b.receives; });
+			std::sort(lwms.begin(), lwms.end(), [](const lwm_row_t& a, const lwm_row_t& b) { return a.wait.sum > b.wait.sum; });
+
+			usz shown = 0;
+
+			for (const auto& r : rows)
+			{
+				if (shown++ >= 10 || r.receives < 20)
+				{
+					break;
+				}
+
+				ppu_log.warning("vanillad1: links 10s: SP64=%u: PPU 0x%x queue 0x%x: receives %llu (%.0f a second), slept %s (woken by an SPU %llu, a PPU %llu, a host thread %llu); "
+					"link %s us; build %s us (on CPU %s); spu %s us (the sender on CPU %s, %llu read); slot %s us; wake %s us (%.1f s)",
+					sw, r.thread, r.queue, r.receives, static_cast<double>(r.receives) / secs, links_share(r.slept, r.receives), r.by_spu, r.by_ppu, r.by_host,
+					r.link.text(), r.build.text(), links_share(r.build_cpu_us, r.build_known_us), r.spu.text(), links_share(r.spu_cpu_us, r.spu_known_us), r.spu_known_n,
+					r.slot.text(), r.wake.text(), secs);
+			}
+
+			shown = 0;
+
+			for (const auto& r : lwms)
+			{
+				if (shown++ >= 10 || r.wait.n < 5)
+				{
+					break;
+				}
+
+				std::string holders;
+
+				for (usz i = 0; i < 4; i++)
+				{
+					if (r.holder_n[i])
+					{
+						fmt::append(holders, " 0x%x:%llu:%.1f", r.holder_id[i], r.holder_n[i], static_cast<double>(r.holder_us[i]) / 1000.);
+					}
+				}
+
+				if (r.other_n)
+				{
+					fmt::append(holders, " others:%llu:%.1f", r.other_n, static_cast<double>(r.other_us) / 1000.);
+				}
+
+				ppu_log.warning("vanillad1: lwm 10s: SP64=%u: PPU 0x%x lwmutex 0x%x: waits %llu (%.1f a second), %.1f ms in all; wait %s us; unlock to return %s us; "
+					"the holder at the block: free %llu, held by lv2 %llu, unknown %llu; holders (id:waits:ms):%s (%.1f s)",
+					sw, r.thread, r.lwmutex, r.wait.n, static_cast<double>(r.wait.n) / secs, static_cast<double>(r.wait.sum) / 1000., r.wait.text(), r.wake.text(),
+					r.holder_free, r.holder_lv2, r.holder_unknown, holders, secs);
+			}
+		}
+	}
+
+	void links_recv_enter(ppu_thread& ppu, u32 queue_id)
+	{
+		static_cast<void>(queue_id);
+
+		auto& s = links_slot(ppu.id);
+		const u64 now = get_system_time();
+		const u64 cpu = links_cpu_ns(0);
+		const u64 last = s.last_leave.load();
+		const u64 last_cpu = s.last_leave_cpu.load();
+
+		s.build_us.release(last && now >= last ? now - last : u64{umax});
+		s.build_cpu.release(cpu && last_cpu && cpu >= last_cpu ? cpu - last_cpu + 1 : u64{0});
+		s.sent.release(0);
+		s.sent_spu_cpu.release(0);
+		s.sender_kind.release(0);
+		s.sig.release(0);
+
+		// The known SPU threads' CPU clocks now, for the sender's share of the spu stage
+		for (usz i = 0; i < std::size(s_links_spu); i++)
+		{
+			const u32 tid = s_links_spu[i].tid.load();
+			s.spu_cpu0[i].release(tid ? links_cpu_ns(tid) : u64{0});
+		}
+
+		s.enter.release(now);
+	}
+
+	void links_sent(ppu_thread& waiter, cpu_thread* sender)
+	{
+		auto& s = links_slot(waiter.id);
+		const u64 now = get_system_time();
+		u32 kind = 3;
+		u64 spu_cpu = 0;
+
+		if (sender && sender->get_class() == thread_class::spu)
+		{
+			kind = 1;
+
+			const u32 my_id = static_cast<spu_thread*>(sender)->lv2_id;
+
+			for (usz i = 0; i < std::size(s_links_spu); i++)
+			{
+				u32 id = s_links_spu[i].lv2_id.load();
+
+				if (!id)
+				{
+					// The first send of this SPU thread: its host thread id, for the waiters' snapshots
+					if (s_links_spu[i].lv2_id.compare_and_swap_test(0, my_id))
+					{
+#ifdef __linux__
+						s_links_spu[i].tid.release(static_cast<u32>(::syscall(SYS_gettid)));
+#endif
+						id = my_id;
+					}
+					else
+					{
+						id = s_links_spu[i].lv2_id.load();
+					}
+				}
+
+				if (id == my_id)
+				{
+					const u64 c0 = s.spu_cpu0[i].load();
+					const u64 c1 = c0 ? links_cpu_ns(0) : u64{0};
+					spu_cpu = c0 && c1 >= c0 ? c1 - c0 + 1 : 0;
+					break;
+				}
+			}
+		}
+		else if (sender && sender->get_class() == thread_class::ppu)
+		{
+			kind = 2;
+		}
+
+		s.sent_spu_cpu.release(spu_cpu);
+		s.sender_kind.release(kind);
+		s.sent.release(now);
+	}
+
+	void links_signalled(const cpu_thread& target)
+	{
+		links_slot(target.id).sig.release(get_system_time());
+	}
+
+	void links_recv_leave(ppu_thread& ppu, u32 queue_id, bool slept)
+	{
+		auto& s = links_slot(ppu.id);
+		const u64 now = get_system_time();
+		const u64 cpu = links_cpu_ns(0);
+		const u64 enter = s.enter.exchange(0);
+		const u64 last = s.last_leave.exchange(now);
+		s.last_leave_cpu.release(cpu);
+
+		if (!enter || now < enter)
+		{
+			return;
+		}
+
+		const u64 build = s.build_us.load();
+		const u64 build_cpu = s.build_cpu.load();
+		const u64 sent = s.sent.load();
+		const u64 sent_cpu = s.sent_spu_cpu.load();
+		const u32 kind = s.sender_kind.load();
+		const u64 sig = s.sig.load();
+
+		{
+			std::lock_guard lock(s_links_mutex);
+
+			links_row_t* row = nullptr;
+
+			for (auto& r : s_links_rows)
+			{
+				if (r.thread == ppu.id && r.queue == queue_id)
+				{
+					row = &r;
+					break;
+				}
+			}
+
+			if (!row)
+			{
+				if (s_links_rows.size() >= 64)
+				{
+					return;
+				}
+
+				row = &s_links_rows.emplace_back();
+				row->thread = ppu.id;
+				row->queue = queue_id;
+			}
+
+			row->receives++;
+
+			if (last && now > last)
+			{
+				row->link.add(now - last);
+			}
+
+			if (build != umax)
+			{
+				row->build.add(build);
+
+				if (build_cpu)
+				{
+					row->build_known_us += build;
+					row->build_cpu_us += (build_cpu - 1) / 1000;
+				}
+			}
+
+			if (slept)
+			{
+				row->slept++;
+
+				if (sent)
+				{
+					(kind == 1 ? row->by_spu : kind == 2 ? row->by_ppu : row->by_host)++;
+
+					const u64 spu = sent > enter ? sent - enter : 0;
+					row->spu.add(spu);
+
+					if (sent_cpu)
+					{
+						row->spu_known_n++;
+						row->spu_known_us += spu;
+						row->spu_cpu_us += (sent_cpu - 1) / 1000;
+					}
+
+					const u64 run = sig > sent ? sig : sent;
+					row->slot.add(sig > sent ? sig - sent : 0);
+					row->wake.add(now > run ? now - run : 0);
+				}
+			}
+		}
+
+		links_report(now);
+	}
+
+	void lwm_block(ppu_thread& ppu, u32 lwmutex_id, u32 owner)
+	{
+		static_cast<void>(lwmutex_id);
+
+		auto& s = links_slot(ppu.id);
+		u32 state = 3;
+
+		// PPU thread ids are 0x01xxxxxx; the owner word can also be free / reserved
+		if (owner >> 24 == 0x01)
+		{
+			if (const auto holder = idm::get_unlocked<named_thread<ppu_thread>>(owner))
+			{
+				const auto st = +holder->state;
+				state = !!(st & cpu_flag::suspend) ? 2 : 1;
+			}
+		}
+
+		s.lwm_owner.release(owner);
+		s.lwm_owner_state.release(state);
+		s.lwm_unlock.release(0);
+		s.lwm_unlocker.release(0);
+		s.lwm_enter.release(get_system_time());
+	}
+
+	void lwm_unlocked(ppu_thread& waiter, u32 unlocker_id)
+	{
+		auto& s = links_slot(waiter.id);
+		s.lwm_unlocker.release(unlocker_id);
+		s.lwm_unlock.release(get_system_time());
+	}
+
+	void lwm_leave(ppu_thread& ppu, u32 lwmutex_id)
+	{
+		auto& s = links_slot(ppu.id);
+		const u64 now = get_system_time();
+		const u64 enter = s.lwm_enter.exchange(0);
+
+		if (!enter || now < enter)
+		{
+			return;
+		}
+
+		const u64 unlock = s.lwm_unlock.load();
+		const u32 unlocker = s.lwm_unlocker.load();
+		const u32 owner = s.lwm_owner.load();
+		const u32 state = s.lwm_owner_state.load();
+		const u64 wait = now - enter;
+		const u32 holder = unlocker ? unlocker : owner;
+
+		{
+			std::lock_guard lock(s_links_mutex);
+
+			lwm_row_t* row = nullptr;
+
+			for (auto& r : s_lwm_rows)
+			{
+				if (r.thread == ppu.id && r.lwmutex == lwmutex_id)
+				{
+					row = &r;
+					break;
+				}
+			}
+
+			if (!row)
+			{
+				if (s_lwm_rows.size() >= 64)
+				{
+					return;
+				}
+
+				row = &s_lwm_rows.emplace_back();
+				row->thread = ppu.id;
+				row->lwmutex = lwmutex_id;
+			}
+
+			row->wait.add(wait);
+
+			if (unlock && unlock >= enter && now >= unlock)
+			{
+				row->wake.add(now - unlock);
+			}
+
+			(state == 1 ? row->holder_free : state == 2 ? row->holder_lv2 : row->holder_unknown)++;
+
+			usz i = 0;
+
+			for (; i < 4; i++)
+			{
+				if (!row->holder_n[i])
+				{
+					row->holder_id[i] = holder;
+					break;
+				}
+
+				if (row->holder_id[i] == holder)
+				{
+					break;
+				}
+			}
+
+			if (i < 4)
+			{
+				row->holder_n[i]++;
+				row->holder_us[i] += wait;
+			}
+			else
+			{
+				row->other_n++;
+				row->other_us += wait;
+			}
+		}
+
+		links_report(now);
 	}
 }
