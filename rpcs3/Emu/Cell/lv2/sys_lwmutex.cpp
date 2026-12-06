@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "sys_lwmutex.h"
 #include "vd1_ppuspin.h" // vanillad1 (X527.16): PPUSPIN
+#include "vd1_links.h" // vanillad1 (X537): SP64, the audio link counters
 
 #include "Emu/IdManager.h"
 
@@ -197,6 +198,14 @@ error_code _sys_lwmutex_lock(ppu_thread& ppu, u32 lwmutex_id, u64 timeout)
 		return not_an_error(ppu.gpr[3]);
 	}
 
+	// vanillad1 (X537, SP64): a contended take that sleeps, and the guest lwmutex's owner now (the audio link counters)
+	const bool vd1_links = vd1::links_on();
+
+	if (vd1_links) [[unlikely]]
+	{
+		vd1::lwm_block(ppu, lwmutex_id, mutex->control->vars.owner.load());
+	}
+
 	while (auto state = +ppu.state)
 	{
 		if (state & cpu_flag::signal && ppu.state.test_and_reset(cpu_flag::signal))
@@ -290,6 +299,11 @@ error_code _sys_lwmutex_lock(ppu_thread& ppu, u32 lwmutex_id, u64 timeout)
 		}
 	}
 
+	if (vd1_links) [[unlikely]]
+	{
+		vd1::lwm_leave(ppu, lwmutex_id);
+	}
+
 	return not_an_error(ppu.gpr[3]);
 }
 
@@ -356,6 +370,12 @@ error_code _sys_lwmutex_unlock(ppu_thread& ppu, u32 lwmutex_id)
 				return;
 			}
 
+			// vanillad1 (X537, SP64): who unlocked, and when, before the waiter can run (the audio link counters)
+			if (vd1::links_on()) [[unlikely]]
+			{
+				vd1::lwm_unlocked(*static_cast<ppu_thread*>(cpu), ppu.id);
+			}
+
 			mutex.awake(cpu);
 			notify.cleanup(); // lv2_lwmutex::mutex is not really active 99% of the time, can be ignored
 		}
@@ -393,6 +413,13 @@ error_code _sys_lwmutex_unlock2(ppu_thread& ppu, u32 lwmutex_id)
 			}
 
 			static_cast<ppu_thread*>(cpu)->gpr[3] = CELL_EBUSY;
+
+			// vanillad1 (X537, SP64): as in _sys_lwmutex_unlock
+			if (vd1::links_on()) [[unlikely]]
+			{
+				vd1::lwm_unlocked(*static_cast<ppu_thread*>(cpu), ppu.id);
+			}
+
 			mutex.awake(cpu);
 			notify.cleanup(); // lv2_lwmutex::mutex is not really active 99% of the time, can be ignored
 		}
