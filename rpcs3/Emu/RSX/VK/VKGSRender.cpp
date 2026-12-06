@@ -5615,6 +5615,23 @@ void VKGSRender::end_conditional_rendering()
 // instances find no tile; 831 at 480 rows never completed the job: a 2 s RSX self-jump a frame). A frame that fails a check stays on the SPUs.
 // <config>/vd1_gpu_light_dump.flag (shadow / 1): that frame is lit by the SPUs too; its inputs and the GPU result go to
 // <config>/vd1_gpu_light_<n>.bin, the SPU's light target to <n>_spu.bin at the next ready word (tools/gpulight.py).
+// vanillad1: X541: VANILLAD1_GPU_LIGHT_GUEST_TILE=1 (read once, logged once; unset / 0 = as before): the scaled pass (VD1_SCALED)
+// leaves a tile alone only when the GUEST 32x24 tile(s) under it are all far, as the SPU job and the guest-size pass do. With
+// it unset the far test runs on 32x24 HOST tiles (8x6 guest pixels at 400 %), so the sky pixels of a mixed guest tile keep
+// what was drawn into the light target before the pass (the sun) where the job overwrites them: near the trees at the
+// Cosmodrome spawn the full sun reaches the bright pass at 400 % (a white disc, rainbow rims, full-width streaks).
+static bool vd1_gl_guest_tile()
+{
+	static const bool s_on = []()
+	{
+		const char* env = std::getenv("VANILLAD1_GPU_LIGHT_GUEST_TILE");
+		const bool on = env && *env && std::strcmp(env, "0") != 0;
+		if (on) rsx_log.notice("vanillad1: scaled GPU lighting skips far tiles by the guest 32x24 tile (VANILLAD1_GPU_LIGHT_GUEST_TILE=%s)", env);
+		return on;
+	}();
+	return s_on;
+}
+
 namespace vk
 {
 	// vanillad1: X467.2 p28 (b): two variants of the shader: Scaled = VD1_SCALED 1, for a frame at a resolution-scaled host size
@@ -5724,6 +5741,7 @@ namespace vk
 			{
 				{ "%vk", "1" },
 				{ "%scaled", scaled ? "1" : "0" }, // vanillad1: X467.2 p28 (b)
+				{ "%gtile", vd1_gl_guest_tile() ? "1" : "0" }, // vanillad1: X541 (VANILLAD1_GPU_LIGHT_GUEST_TILE)
 				{ "%img", std::to_string(variant & 3u) }, // vanillad1: X527.18 GL1
 				{ "%powlut", (variant & 4u) ? "1" : "0" }, // vanillad1: X527.18 GL2
 				{ "%quad", (variant & 8u) ? "1" : "0" }, // vanillad1: X527.18 GL3

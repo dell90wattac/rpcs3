@@ -12,6 +12,9 @@ R"(
 // (f16 -> f32 -> packHalf2x16), so its copy in goes too. VD1_IMG 0 = the buffers, as before.
 #define VD1_VK %vk
 #define VD1_SCALED %scaled
+// X541: VD1_GTILE 1 (VANILLAD1_GPU_LIGHT_GUEST_TILE) = with VD1_SCALED, a tile is far (left alone) only when the guest 32x24 tile(s)
+// under it are: the SPU job's own test; 0 = the host tile's own far test, as before
+#define VD1_GTILE %gtile
 #define VD1_IMG %img
 // X527.18 SP16: VD1_STORE 1 = the light target and G-buffer A's pair stored straight into their surfaces (the two bindings after
 // the samplers: an R32_UINT view of G-buffer A, an R32G32_UINT view of the light target; surfaces made with STORAGE usage and a mutable
@@ -101,6 +104,9 @@ uint word8888(vec4 c)
 #endif
 
 shared uint s_zmin, s_zmax;
+#if VD1_SCALED && VD1_GTILE
+shared uint s_gzmin;   // X541: the guest 32x24 tile(s) under this host tile: their depth minimum (the SPU job's far test)
+#endif
 shared uint s_vis[8];
 shared uint s_qa[VD1_NQ];
 shared uint s_q[3][VD1_NQ];
@@ -303,6 +309,9 @@ void main()
 #endif
 #endif
 	if (li == 0u) { s_zmin = 0xffffffffu; s_zmax = 0u; }
+#if VD1_SCALED && VD1_GTILE
+	if (li == 0u) s_gzmin = 0xffffffffu;
+#endif
 	if (li < 8u) s_vis[li] = 0u;
 #if VD1_EARLY
 	if (li < 8u) s_keep[li] = 0u;
@@ -351,9 +360,41 @@ void main()
 	atomicMax(s_zmax, zw & 0xffffff00u);
 #endif
 #endif
+#if VD1_SCALED && VD1_GTILE
+	{
+		// X541: the job leaves a GUEST tile alone when all its 32x24 guest pixels are far; a host tile is a piece of one
+		// (or, at a scale that is not a whole number, of up to four): their minimum over one sample a guest pixel (the
+		// hand-off holds the guest depth resampled nearest, so the host texel of a guest pixel's centre is its depth)
+		const float scx = 1.0 - 2.0 * bx, scy = 1.0 - 2.0 * by;   // W / w, H / h
+		const uint gwid = uint(float(w) / scx + 0.5), ghei = uint(float(hh) / scy + 0.5);
+		const uint hx0 = gl_WorkGroupID.x * 32u, hy0 = trow * 24u;
+		const uint gtx0 = min(uint(floor((float(hx0) + 0.5) / scx)), gwid - 1u) / 32u, gty0 = min(uint(floor((float(hy0) + 0.5) / scy)), ghei - 1u) / 24u;
+		const uint gtx1 = min(uint(floor((float(min(hx0 + 31u, w - 1u)) + 0.5) / scx)), gwid - 1u) / 32u;
+		const uint gty1 = min(uint(floor((float(min(hy0 + 23u, hh - 1u)) + 0.5) / scy)), ghei - 1u) / 24u;
+		for (uint ty = gty0; ty <= gty1; ++ty)
+		for (uint tx = gtx0; tx <= gtx1; ++tx)
+		for (uint j = 0u; j < uint(24 / VD1_LYI); ++j)
+		{
+			const uint gpx = tx * 32u + gl_LocalInvocationID.x, gpy = ty * 24u + j * uint(VD1_LYI) + gl_LocalInvocationID.y;
+			if (gpx >= gwid || gpy >= ghei) continue;
+			const uint hx = min(uint(floor((float(gpx) + 0.5) * scx)), w - 1u), hy = min(uint(floor((float(gpy) + 0.5) * scy)), hh - 1u);
+#if VD1_IMG
+			const uint zg = word8888(texelFetch(img_z, ivec2(int(hx), int(hy)), 0));
+#else
+			const uint zg = data[o_z + hy * w + hx];
+#endif
+			atomicMin(s_gzmin, zg & 0xffffff00u);
+		}
+	}
+#endif
 	barrier();
 	const float zmin = uintBitsToFloat(s_zmin), zmax = uintBitsToFloat(s_zmax);
-	if (!(55188.0 > zmin))   // 0x0571c: the job leaves a far tile alone (the whole group returns)
+	// 0x0571c: the job leaves a far tile alone (the whole group returns)
+#if VD1_SCALED && VD1_GTILE
+	if (!(55188.0 > uintBitsToFloat(s_gzmin)))
+#else
+	if (!(55188.0 > zmin))
+#endif
 	{
 #if VD1_IMG && !VD1_STORE
 		// X527.18 GL1: no copy in: the far tile's words go into the buffer the copy out reads (SP16: the surface keeps them)
