@@ -22,6 +22,19 @@ namespace rsx
 			return s_mode;
 		}
 
+		// vanillad1: X542: read once, logged once
+		u32 vd1_zpass_flip()
+		{
+			static const u32 s_mode = []() -> u32
+			{
+				const char* env = std::getenv("VANILLAD1_ZPASS_FLIP");
+				const u32 v = (env && *env) ? static_cast<u32>(std::strtoul(env, nullptr, 0)) : 0;
+				if (v) rsx_log.notice("vanillad1: a flip inside a ZPASS bracket ends its open host query before the present pass and re-arms the bracket's query after the swap (VANILLAD1_ZPASS_FLIP=%u)", v);
+				return v;
+			}();
+			return s_mode;
+		}
+
 		ZCULL_control::ZCULL_control()
 		{
 			for (auto& query : m_occlusion_query_data)

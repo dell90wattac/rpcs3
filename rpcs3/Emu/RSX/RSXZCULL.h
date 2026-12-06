@@ -33,6 +33,13 @@ namespace rsx
 		// 2 for every report, 4 precise host queries; unset / 0 = as before (65535 for any hit)
 		u32 vd1_zpass_count();
 
+		// vanillad1: X542: VANILLAD1_ZPASS_FLIP=1 (read once, logged once; unset / 0 = as before): the game's flip, serviced
+		// between FIFO commands (do_local_task), can land inside a ZPASS bracket; it ends a host query still open before the
+		// present pass (stock counts the present's pixels into it: 1,746,544 at a 1761x991 window) and re-arms the bracket's
+		// query on the next command buffer (stock loses the armed flag at the swap: the bracket's draw is never queried and its
+		// report is written as 0, so a flare's ghosts drawn under SET_RENDER_ENABLE mode 2 vanish for that frame)
+		u32 vd1_zpass_flip();
+
 		struct occlusion_query_info
 		{
 			u32 driver_handle;

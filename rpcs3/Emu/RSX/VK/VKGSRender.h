@@ -257,6 +257,8 @@ private:
 	std::unique_ptr<vk::query_pool_manager> m_occlusion_query_manager;
 	bool m_occlusion_query_active = false;
 	rsx::reports::occlusion_query_info *m_active_query_info = nullptr;
+	u32 m_vd1_zflip_flips = 0, m_vd1_zflip_open = 0, m_vd1_zflip_armed = 0, m_vd1_zflip_closed = 0, m_vd1_zflip_rearmed = 0; // vanillad1: X542
+	u64 m_vd1_zflip_last = 0; // vanillad1: X542
 	std::vector<vk::occlusion_data> m_occlusion_map;
 
 	shared_mutex m_secondary_cb_guard;
