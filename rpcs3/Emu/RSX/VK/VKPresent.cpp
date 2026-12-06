@@ -6,6 +6,8 @@
 #include "Emu/RSX/Overlays/overlay_manager.h"
 #include "Emu/RSX/Overlays/overlay_debug_overlay.h"
 #include "Emu/RSX/NV47/HW/nv0039.h" // vanillad1: G-buffer byte on the GPU (X300.7)
+#include "VKRenderPass.h" // vanillad1: X542
+#include "VKHelpers.h"    // vanillad1: X542
 #include "Emu/Cell/Modules/cellVideoOut.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -295,6 +297,14 @@ void VKGSRender::queue_swap_request()
 	m_current_command_buffer->reset();
 	m_current_command_buffer->begin();
 
+	// vanillad1: X542 (VANILLAD1_ZPASS_FLIP): as flush_command_queue does, a ZPASS query still active is begun again by the
+	// next draw (stock: the submit cleared the armed flag, so a bracket the flip cut into wrote its report as 0)
+	if (m_occlusion_query_active && (rsx::reports::vd1_zpass_flip() & 1))
+	{
+		m_current_command_buffer->flags |= vk::command_buffer::cb_load_occluson_task;
+		m_vd1_zflip_rearmed++;
+	}
+
 	// Set up new pointers for the next frame
 	advance_queued_frames();
 }
@@ -537,6 +547,39 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 
 void VKGSRender::flip(const rsx::display_flip_info_t& info)
 {
+	// vanillad1: X542: the game's flip is asynchronous (cellGcmSetFlipImmediate from its vblank handler) and is serviced
+	// wherever the RSX thread is, also inside a ZPASS bracket. Counted always (10 s, logged when any): flips that found the
+	// bracket's host query open (the present pass would be counted into it) or armed and not begun (the swap drops the arm).
+	// VANILLAD1_ZPASS_FLIP=1: the open query is ended here, before anything of the flip is recorded, and the bracket re-armed
+	// (here for a flip that keeps this command buffer, in queue_swap_request for the next one)
+	{
+		const bool open = (m_current_command_buffer->flags & vk::command_buffer::cb_has_open_query) != 0;
+		const bool armed = !open && m_occlusion_query_active && (m_current_command_buffer->flags & vk::command_buffer::cb_load_occluson_task);
+		m_vd1_zflip_flips++;
+		if (open) m_vd1_zflip_open++;
+		if (armed) m_vd1_zflip_armed++;
+		if (open && m_active_query_info && (rsx::reports::vd1_zpass_flip() & 1))
+		{
+			if (vk::use_strict_query_scopes() && vk::is_renderpass_open(*m_current_command_buffer))
+			{
+				vk::end_renderpass(*m_current_command_buffer);
+			}
+			emergency_query_cleanup(m_current_command_buffer);
+			m_current_command_buffer->flags |= vk::command_buffer::cb_load_occluson_task;
+			m_vd1_zflip_closed++;
+		}
+		const u64 now = get_system_time();
+		if (!m_vd1_zflip_last) m_vd1_zflip_last = now;
+		else if (now - m_vd1_zflip_last >= 10'000'000)
+		{
+			if (m_vd1_zflip_open || m_vd1_zflip_armed || m_vd1_zflip_closed || m_vd1_zflip_rearmed)
+				rsx_log.notice("vanillad1: zpass flip 10s: flips=%u inside a ZPASS bracket: query open=%u, armed not begun=%u; VANILLAD1_ZPASS_FLIP: closed=%u re-armed=%u",
+					m_vd1_zflip_flips, m_vd1_zflip_open, m_vd1_zflip_armed, m_vd1_zflip_closed, m_vd1_zflip_rearmed);
+			m_vd1_zflip_last = now;
+			m_vd1_zflip_flips = m_vd1_zflip_open = m_vd1_zflip_armed = m_vd1_zflip_closed = m_vd1_zflip_rearmed = 0;
+		}
+	}
+
 	rsx::nv0039::vd1_release_held(this); // vanillad1: G-buffer byte on the GPU (X300.7): a held copy never outlives its frame
 
 	// Check swapchain condition/status
