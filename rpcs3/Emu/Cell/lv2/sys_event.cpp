@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "sys_event.h"
 #include "vd1_ppuspin.h" // vanillad1 (X527.16): PPUSPIN
+#include "vd1_links.h" // vanillad1 (X537): SP64, the audio link counters
 
 #include "Emu/IdManager.h"
 #include "Emu/IPC.h"
@@ -181,6 +182,12 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 		}
 
 		std::tie(ppu.gpr[4], ppu.gpr[5], ppu.gpr[6], ppu.gpr[7]) = event;
+
+		// vanillad1 (X537, SP64): the send's moment and who sent it, before the waiter can run (the audio link counters)
+		if (vd1::links_on()) [[unlikely]]
+		{
+			vd1::links_sent(ppu, get_current_cpu_thread());
+		}
 
 		awake(&ppu);
 
@@ -469,6 +476,14 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 
 	sys_event.trace("sys_event_queue_receive(equeue_id=0x%x, *0x%x, timeout=0x%llx)", equeue_id, dummy_event, timeout);
 
+	// vanillad1 (X537, SP64): the audio link counters (vd1_links.h)
+	const bool vd1_links = vd1::links_on();
+
+	if (vd1_links) [[unlikely]]
+	{
+		vd1::links_recv_enter(ppu, equeue_id);
+	}
+
 	ppu.gpr[3] = CELL_OK;
 
 	const auto queue = idm::get<lv2_obj, lv2_event_queue>(equeue_id, [&, notify = lv2_obj::notify_all_t()](lv2_event_queue& queue) -> CellError
@@ -516,6 +531,11 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 	}
 	else
 	{
+		if (vd1_links) [[unlikely]]
+		{
+			vd1::links_recv_leave(ppu, equeue_id, false);
+		}
+
 		return CELL_OK;
 	}
 
@@ -585,6 +605,11 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 		{
 			ppu.state.wait(state);
 		}
+	}
+
+	if (vd1_links) [[unlikely]]
+	{
+		vd1::links_recv_leave(ppu, equeue_id, true);
 	}
 
 	return not_an_error(ppu.gpr[3]);
