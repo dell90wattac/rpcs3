@@ -360,7 +360,14 @@ void main()
 	atomicMax(s_zmax, zw & 0xffffff00u);
 #endif
 #endif
+	barrier();
+	const float zmin = uintBitsToFloat(s_zmin), zmax = uintBitsToFloat(s_zmax);
+	// 0x0571c: the job leaves a far tile alone (the whole group returns)
 #if VD1_SCALED && VD1_GTILE
+	bool vd1_far = !(55188.0 > zmin);
+	// X541: only a host tile that is all far can differ: then the guest tile(s) under it decide (zmin is the same for the
+	// whole group, so the barrier below is in uniform control flow; a tile with a near pixel does no extra work)
+	if (vd1_far)
 	{
 		// X541: the job leaves a GUEST tile alone when all its 32x24 guest pixels are far; a host tile is a piece of one
 		// (or, at a scale that is not a whole number, of up to four): their minimum over one sample a guest pixel (the
@@ -385,13 +392,10 @@ void main()
 #endif
 			atomicMin(s_gzmin, zg & 0xffffff00u);
 		}
+		barrier();
+		vd1_far = !(55188.0 > uintBitsToFloat(s_gzmin));
 	}
-#endif
-	barrier();
-	const float zmin = uintBitsToFloat(s_zmin), zmax = uintBitsToFloat(s_zmax);
-	// 0x0571c: the job leaves a far tile alone (the whole group returns)
-#if VD1_SCALED && VD1_GTILE
-	if (!(55188.0 > uintBitsToFloat(s_gzmin)))
+	if (vd1_far)
 #else
 	if (!(55188.0 > zmin))
 #endif
