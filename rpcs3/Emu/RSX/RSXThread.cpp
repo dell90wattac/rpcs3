@@ -1184,6 +1184,10 @@ namespace rsx
 
 		performance_counters.state = FIFO::state::running;
 
+		// vanillad1: X549.2 build 1's boot proof (the build mark of p42-x549): its switches and their boot values
+		rsx_log.notice("vanillad1: X549.2 build 1: SPUOUT 10s (SP70=%u), SPU sleep with no job (SP71=%u mask, SP72=%u us), RSXIDLE 10s (SP73=%u), gpu sdsm also below a 100 %% scale, the census's idle cut at its window",
+			vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP71), vd1::live(vd1::lf::SP72), vd1::live(vd1::lf::SP73));
+
 		fifo_ctrl = std::make_unique<::rsx::FIFO::FIFO_control>(this);
 		fifo_ctrl->set_get(ctrl->get);
 

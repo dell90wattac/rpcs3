@@ -6867,13 +6867,17 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	}
 	// vanillad1: X527: at a resolution scale (vd1_sd_scaled) the host image is bigger than the guest's w x h; the pass works at
 	// the guest size through a nearest shrink and grow (below). sd_hw x sd_hh = the host pixels behind the guest's w x h.
+	// vanillad1: X549.2: also a host image SMALLER than the guest's (a scale below 100: the Deck at 75 % has 768 against 1,024).
+	// The same nearest shrink-or-grow both ways: the input grows from sd_hw x sd_hh to w x h, the linear depth shrinks back.
+	// Above 100 the test and the sizes are as before (sd_down false).
 	const u32 sd_gw = zs->get_surface_width<rsx::surface_metrics::pixels>(), sd_gh = zs->get_surface_height<rsx::surface_metrics::pixels>();
-	const bool sd_scaled = vd1_sd_scaled() && sd_gw == w && sd_gh >= h && zs->width() > w;
+	const bool sd_down = zs->width() < w;
+	const bool sd_scaled = vd1_sd_scaled() && sd_gw == w && sd_gh >= h && zs->width() != w;
 	const u32 sd_hw = sd_scaled ? static_cast<u32>(zs->width()) : w;
 	const u32 sd_hh = sd_scaled ? static_cast<u32>((u64{ zs->height() } * h) / std::max<u32>(sd_gh, 1u)) : h;
 	const bool ok = !zs->is_depth_surface() && zs->samples() == 1 && zs->format() == VK_FORMAT_B8G8R8A8_UNORM &&
 		sd_gw == w && sd_gh >= h &&
-		(sd_scaled ? (sd_hh >= h) : (zs->width() == w && zs->height() >= h)) && zs->get_rsx_pitch() == w * 4;
+		(sd_scaled ? (sd_down ? (sd_hw > 0 && sd_hh > 0 && sd_hh <= h) : (sd_hh >= h)) : (zs->width() == w && zs->height() >= h)) && zs->get_rsx_pitch() == w * 4;
 	if (log_now || !ok)
 	{
 		static u32 s_bad_logs = 0;
