@@ -12,6 +12,7 @@
 #include "NV47/HW/nv4097.h" // vanillad1: X527.16g SP42 (the pure setters' addresses)
 #include "gcm_printing.h" // vanillad1: X527.17d MCOUNT (method names)
 #include "vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
+#include "vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME 5s, RSXWAIT 10s (SP62)
 
 #include "util/asm.hpp"
 
@@ -67,6 +68,9 @@ namespace rsx
 				// Wait for put to allow us to procceed execution
 				sync_get();
 				invalidate_cache();
+
+				// vanillad1: X548.1 instruments: waiting for a packet's argument to be put is an empty command list
+				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_empty, 0, rsx::vd1_wait::m_spin);
 
 				while (read_put() == m_internal_get && !Emu.IsStopped())
 				{
@@ -394,6 +398,7 @@ namespace rsx
 							if (now - s_spin_since < 2'000'000 || put == m_memwatch_addr || put - m_memwatch_addr - 1 < 0x200u || vm::read32(addr + 4) != 0)
 							{
 								// Still spinning in place
+								m_vd1_spin_ea = addr; // vanillad1: X548.1 instruments: run_FIFO books the spin to this self-jump
 								data.reg = FIFO_EMPTY;
 								return;
 							}
@@ -1920,6 +1925,17 @@ namespace rsx
 			}
 			case FIFO::FIFO_EMPTY:
 			{
+				// vanillad1: X548.1 instruments: the idle wait is open (sdsm's self-jump, another self-jump, or an empty list) until
+				// the next method is dispatched (the state block below)
+				if (const u32 vd1_ea = fifo_ctrl->vd1_spin_ea())
+				{
+					rsx::vd1_wait::idle(vd1_ea == m_vd1_sdsm_wait_ea ? rsx::vd1_wait::k_sdsm : rsx::vd1_wait::k_selfjump, vd1_ea);
+				}
+				else
+				{
+					rsx::vd1_wait::idle(rsx::vd1_wait::k_empty, 0);
+				}
+
 				if (performance_counters.state == FIFO::state::running)
 				{
 					performance_counters.FIFO_idle_timestamp = get_system_time();
@@ -2038,6 +2054,8 @@ namespace rsx
 		if (const auto state = performance_counters.state;
 			state != FIFO::state::running)
 		{
+			rsx::vd1_wait::idle_end(); // vanillad1: X548.1 instruments: the idle wait ends before this method's dispatch
+
 			performance_counters.state = FIFO::state::running;
 
 			// Hack: Delay FIFO wake-up according to setting

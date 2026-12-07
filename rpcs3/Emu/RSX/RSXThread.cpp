@@ -37,6 +37,8 @@
 #include <thread>
 #include <unordered_set>
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
+#include "vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME 5s, RSXWAIT 10s (SP62)
+#include "Common/vd1_textime.h" // vanillad1: X548.1 instruments: TEXTIME 10s (SP65)
 #include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 
 namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
@@ -1093,6 +1095,7 @@ namespace rsx
 	{
 		if (external_interrupt_lock)
 		{
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
 			wait_pause();
 		}
 
@@ -1100,6 +1103,7 @@ namespace rsx
 		{
 			// Wait 16ms during emulation pause. This reduces cpu load while still giving us the chance to render overlays.
 			do_local_task(rsx::FIFO::state::paused);
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_emu_pause, rsx::vd1_wait::m_sleep); // vanillad1: X548.1 instruments
 			thread_ctrl::wait_on(state, old, 16000);
 		}
 		else
@@ -1141,6 +1145,8 @@ namespace rsx
 
 	void thread::on_task()
 	{
+		rsx::vd1_wait::tl_rsx = true; // vanillad1: X548.1 instruments: FRAME / RSXWAIT / TEXTIME count on this thread only
+
 		g_tls_log_prefix = []
 		{
 			const auto rsx = get_current_renderer();
@@ -1338,7 +1344,7 @@ namespace rsx
 			// Wait for external pause events
 			if (external_interrupt_lock)
 			{
-				wait_pause();
+				{ rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); wait_pause(); } // vanillad1: X548.1 instruments
 
 				if (!rsx_thread_running)
 				{
@@ -1359,6 +1365,9 @@ namespace rsx
 			// If something is going on in the backend that requires an update, set the interrupt bit explicitly.
 			if ((m_cycles_counter++ & 63) == 0 || m_eng_interrupt_mask)
 			{
+				// vanillad1: X548.1 instruments: while an idle wait is open, this block is work taken out of it
+				rsx::vd1_wait::local_scope vd1_local;
+
 				// Execute backend-local tasks first
 				{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_local); do_local_task(performance_counters.state); } // vanillad1: RSX timers (P3)
 
@@ -3878,6 +3887,8 @@ namespace rsx
 			performance_counters.sampled_frames++;
 
 			vd1_dly_on_flip(); // vanillad1: X527 DLYRSX / DLYGPU
+			rsx::vd1_wait::on_flip(); // vanillad1: X548.1 instruments: FRAME 5s (always on), RSXWAIT 10s (SP62=1)
+			rsx::vd1_textime::on_flip(); // vanillad1: X548.1 instruments: TEXTIME 10s (SP65=1)
 
 			if (m_pause_after_x_flips && m_pause_after_x_flips-- == 1)
 			{

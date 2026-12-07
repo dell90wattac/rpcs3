@@ -12,6 +12,7 @@
 #include "texture_cache_blit_helpers.h"
 #include "surface_utils.h" // vanillad1: RCB range (P13): vd1_rcb_covers
 #include "vd1_texrepl.h" // vanillad1: X515.1 texture replacement
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: RSXWAIT (the readback's address, the cache's lock)
 
 #include <unordered_map>
 #include <array> // vanillad1: X527.15 SP5
@@ -979,10 +980,12 @@ namespace rsx
 
 		// vanillad1: RSX timers (P3): time the RSX thread blocked on m_cache_mutex (debug overlay only). A pre-wait:
 		// try the lock; only when it is taken, a timed lock / unlock, then the site locks as usual.
+		// vanillad1: X548.1 instruments: also with RSXWAIT (live SP62=1), booked there as a lock wait (an OS wait after a short spin)
 		void vd1_wait_cache_mutex(bool exclusive)
 		{
+			const bool vd1_rw = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() == 1;
 			auto* rsxthr = rsx::get_current_renderer();
-			if (!rsxthr || !rsxthr->profiling_enabled() || !rsxthr->is_current_thread()) [[likely]]
+			if (!rsxthr || !(rsxthr->profiling_enabled() || vd1_rw) || !rsxthr->is_current_thread()) [[likely]]
 			{
 				return;
 			}
@@ -993,6 +996,7 @@ namespace rsx
 				return;
 			}
 
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_texcache, rsx::vd1_wait::m_sleep);
 			const u64 t0 = get_system_time();
 			if (exclusive)
 			{
@@ -1004,7 +1008,7 @@ namespace rsx
 				m_cache_mutex.lock_shared();
 				m_cache_mutex.unlock_shared();
 			}
-			rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0);
+			if (rsxthr->profiling_enabled()) rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0); // vanillad1: X548.1: the profiler's own
 		}
 		ranged_storage m_storage;
 		std::unordered_multimap<u32, std::pair<deferred_subresource, image_view_type>> m_temporary_subresource_cache;
@@ -1163,6 +1167,7 @@ namespace rsx
 		void flush_set(commandbuffer_type& cmd, thrashed_set& data, std::function<void()> on_data_transfer_completed, Args&&... extras)
 		{
 			AUDIT(!data.flushed);
+			rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_readback, data.fault_range.start); // vanillad1: X548.1 instruments: the RSX thread's own readback
 
 			if (data.sections_to_flush.size() > 1)
 			{
@@ -4785,6 +4790,7 @@ namespace rsx
 
 			// Do direct upload from CPU as the last resort
 			m_texture_upload_misses_this_frame++;
+			const vd1_textime::miss_scope vd1_tt(attributes.address, attributes.width, attributes.height, attributes.gcm_format); // vanillad1: X548.1 TEXTIME (SP65)
 			if (vd1::live(vd1::lf::UPLOADS)) vd1_upload_note(attributes.address, attributes.width, attributes.height, attributes.depth, attributes.pitch, attributes.gcm_format); // vanillad1: CPU uploads by address (X302)
 
 			const auto subresources_layout = get_subresources_layout(tex);

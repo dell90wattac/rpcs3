@@ -8,6 +8,7 @@
 #include "Emu/RSX/Common/simple_array.hpp"
 #include "Emu/RSX/Utils/rsx_utils.h"
 #include "Emu/RSX/rsx_cache.h"
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the command buffer ring's wait
 #include "Utilities/mutex.h"
 #include "util/asm.hpp"
 
@@ -69,6 +70,7 @@ namespace vk
 		{
 			if (is_pending && !poke())
 			{
+				rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_cb_reuse); // vanillad1: X548.1 instruments: this buffer is still on the card
 				wait(FRAME_PRESENT_TIMEOUT);
 			}
 

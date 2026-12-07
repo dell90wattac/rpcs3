@@ -15,6 +15,7 @@
 #include "VKResourceManager.h"
 #include "vd1_shadow_scaled.h" // vanillad1: X515.2
 #include "vd1_vxenv.h" // vanillad1: X536 build 2 geometry (SP63)
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME / RSXWAIT (the card's call sites)
 
 #include "vkutils/buffer_object.h"
 #include "vkutils/scratch.h"
@@ -1367,6 +1368,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 
 			std::lock_guard lock(m_flush_queue_mutex);
 
+			rsx::vd1_wait::g_flush_addr.store(address, std::memory_order_relaxed); // vanillad1: X548.1 instruments: RSXWAIT's address
 			m_flush_requests.post(false);
 			m_eng_interrupt_mask |= rsx::backend_interrupt;
 			has_queue_ref = true;
@@ -1463,6 +1465,8 @@ void VKGSRender::on_semaphore_acquire_wait()
 		(async_flip_requested & flip_request::emu_requested) ||
 		(m_queue_status & flush_queue_state::deadlock))
 	{
+		// vanillad1: X548.1 instruments: this work inside a semaphore or empty-list wait is taken out of it (its own card waits stay card)
+		rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_local, 0, rsx::vd1_wait::m_spin);
 		do_local_task(rsx::FIFO::state::lock_wait);
 	}
 }
@@ -2005,6 +2009,8 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 
 	if (hard_sync)
 	{
+		rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_hard_sync); // vanillad1: X548.1 instruments: the card waits of a hard sync
+
 		// wait for the latest instruction to execute
 		m_current_command_buffer->reset();
 
@@ -2012,9 +2018,22 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 		m_primary_cb_list.poke_all();
 
 		// Drain present queue
+		// vanillad1: X548.1 instruments: the polls that finished no frame are one wait for the card (a poll that did is cleanup work)
+		const bool vd1_drain_on = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() != 2 && !m_queued_frames.empty();
+		u64 vd1_drain = 0;
 		while (!m_queued_frames.empty())
 		{
+			const usz vd1_queued = m_queued_frames.size();
+			const u64 vd1_t0 = vd1_drain_on ? rsx::vd1_wait::clk() : 0;
 			check_present_status();
+			if (vd1_drain_on && m_queued_frames.size() == vd1_queued)
+			{
+				vd1_drain += rsx::vd1_wait::clk() - vd1_t0;
+			}
+		}
+		if (vd1_drain)
+		{
+			rsx::vd1_wait::add_card(rsx::vd1_wait::cs_drain, rsx::vd1_wait::m_spin, vd1_drain);
 		}
 
 		m_flush_requests.clear_pending_flag();
@@ -2703,7 +2722,12 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 			flush_command_queue();
 
 			m_flush_requests.clear_pending_flag();
-			m_flush_requests.consumer_wait();
+			{
+				// vanillad1: X548.1 instruments: the requesting threads' readbacks (their card waits and copies), by the last fault address
+				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_card, rsx::vd1_wait::cs_flush_service, rsx::vd1_wait::m_spin,
+					rsx::vd1_wait::g_flush_addr.load(std::memory_order_relaxed));
+				m_flush_requests.consumer_wait();
+			}
 			m_flush_queue_mutex.unlock();
 		}
 	}
@@ -6774,6 +6798,7 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	const u32 tile_ea = vd1_sd_be32(P + 0x248), abort_ea = vd1_sd_be32(P + 0x24c), claim_ea = vd1_sd_be32(P + 0x254);
 	const u32 wait_ea = vd1_sd_be32(P + 0x25c);
 	m_vd1_sd.wait_ea = wait_ea;   // the stats time the SPUs' frames too
+	m_vd1_sdsm_wait_ea = wait_ea; // vanillad1: X548.1 instruments: FRAME / RSXWAIT book the FIFO's spin there as sdsm's
 	m_vd1_sd.state = 2;
 
 	// vanillad1: X527 SDPRE (live, with the SPUs doing the job: VANILLAD1_GPU_SDSM=stats): the six SPU instances read the depth
@@ -7147,6 +7172,7 @@ void VKGSRender::vd1_sdsm_retire(bool late)
 	pd.state = 0;
 
 	const u64 t0 = get_system_time();
+	rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_sdsm_retire); // vanillad1: X548.1 instruments
 	if (vk::wait_for_event(m_vd1_sd_event.get(), 2'000'000) != VK_SUCCESS)
 	{
 		c.timeouts++;

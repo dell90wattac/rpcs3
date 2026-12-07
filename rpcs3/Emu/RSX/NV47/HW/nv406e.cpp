@@ -3,6 +3,7 @@
 #include "nv47_sync.hpp"
 
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the semaphore wait (FRAME / RSXWAIT)
 #include "Emu/system_config.h"
 
 #include "context_accessors.define.h"
@@ -50,6 +51,9 @@ namespace rsx
 
 			u64 start = get_system_time();
 			u64 last_check_val = start;
+
+			// vanillad1: X548.1 instruments: the wait for the semaphore's value, by its address
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_semaphore, 0, rsx::vd1_wait::m_spin, addr);
 
 			while (sema != arg)
 			{
