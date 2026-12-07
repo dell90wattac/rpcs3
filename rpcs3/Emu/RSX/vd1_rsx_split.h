@@ -26,6 +26,7 @@ namespace rsx::vd1_split
 		u64 fifo_tsc = 0;            // run_FIFO calls that dispatched methods: entry to exit
 		u64 end_tsc = 0;             // inside NV4097_SET_BEGIN_END handlers (the draw's end(), begin)
 		u64 other_tsc_sampled = 0;   // inside every other handler, one word in 8
+		u64 b_other_tsc_sampled = 0; // vanillad1: X548.3 SPLIT AB: the part of other_tsc_sampled in the back half's handlers
 		u64 words = 0;               // method words dispatched
 		u64 sampled_words = 0;
 		u64 index_tsc = 0;           // write_index_array_data_to_buffer

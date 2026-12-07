@@ -1710,11 +1710,37 @@ namespace rsx
 			static_cast<f64>(c.acquires) / secs, static_cast<f64>(c.releases) / secs, static_cast<f64>(c.references) / secs,
 			static_cast<f64>(c.reports) / secs, static_cast<f64>(c.transfers) / secs, static_cast<f64>(c.flips) / secs, c.queue_words, c.queue_differ);
 
+		// vanillad1: X548.3 SPLIT AB: the same window as the two halves of the split would carve it (inline today)
+		{
+			const f64 b_others = ms(c.b_other_tsc_sampled) * 8.;
+			const f64 fetch = ms(c.fifo_tsc) - ms(c.end_tsc) - others;
+			rsx_log.notice("vanillad1: SPLIT AB 10s: SP41=%u, ms a second: A (fetch and parse + the front half's handlers) %.1f = %.1f + %.1f; "
+				"B (the draw's begin / end + the back half's handlers: clears, transfers, inline images, labels, reports, flips) %.1f = %.1f + %.1f",
+				vd1::live(vd1::lf::SP41), fetch + (others - b_others), fetch, others - b_others, ms(c.end_tsc) + b_others, ms(c.end_tsc), b_others);
+			c.b_other_tsc_sampled = 0;
+		}
+
 		vd1_mtime_log(secs, ms_per_tick); // vanillad1: X535 METHODTIME (SP59): empty unless SP59 was on in the window
 
 		c.fifo_tsc = c.end_tsc = c.other_tsc_sampled = c.words = c.sampled_words = c.index_tsc = c.vertex_tsc = 0;
 		c.acquires = c.releases = c.references = c.reports = c.transfers = c.flips = c.queue_words = c.queue_differ = 0;
 		c.last_log_us = now;
+	}
+
+	// vanillad1: X548.3 SPLIT AB (with SP41): a handler the split's back half runs, by split.md's order rule and its ownership:
+	// clears, transfers (NV3089, NV0039), the inline image words (NV308A), labels and reports, references, flips. In inline
+	// mode (today) A = fetch and parse + every other handler, B = the draw's begin / end + these.
+	static bool vd1_split_b_method(u32 reg)
+	{
+		switch (reg)
+		{
+		case NV4097_CLEAR_SURFACE: case NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE: case NV4097_TEXTURE_READ_SEMAPHORE_RELEASE:
+		case NV406E_SEMAPHORE_RELEASE: case NV406E_SET_REFERENCE: case NV4097_GET_REPORT: case NV4097_CLEAR_REPORT_VALUE:
+		case NV3089_IMAGE_IN: case NV0039_BUFFER_NOTIFY: case GCM_FLIP_COMMAND:
+			return true;
+		default:
+			return (reg >= NV308A_COLOR && reg < NV308A_COLOR + 0x700) || (reg >= GCM_DRIVER_QUEUE && reg < GCM_DRIVER_QUEUE + 8);
+		}
 	}
 
 	void thread::run_FIFO()
@@ -2396,6 +2422,7 @@ namespace rsx
 						{
 							c.other_tsc_sampled += d;
 							c.sampled_words++;
+							if (vd1_split_b_method(reg)) c.b_other_tsc_sampled += d; // vanillad1: X548.3 SPLIT AB
 							if (vd1_mtime_on) [[unlikely]] // vanillad1: X535 METHODTIME (SP59)
 							{
 								auto& mt = vd1_mtime();
