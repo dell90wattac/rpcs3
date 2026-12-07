@@ -2146,7 +2146,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	m_profiler.start();
 
 	const rsx::flags32_t vertex_state_mask = rsx::vertex_base_changed | rsx::vertex_arrays_changed;
-	rsx::flags32_t state_flags = (sub_index == 0) ? rsx::vertex_arrays_changed : draw_call.execute_pipeline_dependencies(m_ctx);
+	rsx::flags32_t state_flags = (sub_index == 0) ? rsx::vertex_arrays_changed : draw_call.execute_pipeline_dependencies(rsx::back_ctx()); // vanillad1: X548.3 S1
 
 	// vanillad1: vertex layout reuse (X302): half the draws leave the arrays alone; the rebase below still handles a moved base
 	if (sub_index == 0 && vd1_layout_unchanged(m_vd1_layout_key, current_vp_metadata))
@@ -2184,7 +2184,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		// Execute remainining pipeline barriers with NOP draw
 		do
 		{
-			draw_call.execute_pipeline_dependencies(m_ctx);
+			draw_call.execute_pipeline_dependencies(rsx::back_ctx()); // vanillad1: X548.3 S1
 		}
 		while (draw_call.next());
 

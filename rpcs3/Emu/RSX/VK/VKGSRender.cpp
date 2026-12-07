@@ -3082,7 +3082,7 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		// Stock's decode, its inputs as stock passes them (none is written by get_current_*_program)
 		const vk::vertex_input_assembly_state vertex_state{ topology, restart };
 		m_vd1_prec_decoded = vk::decode_rsx_state(
-			m_ctx,
+			rsx::back_ctx(), // vanillad1: X548.3 S1: the back half's context
 			vertex_state,
 			m_rtts.m_bound_depth_stencil.second,
 			backend_config,
@@ -3614,7 +3614,7 @@ bool VKGSRender::load_program()
 		// vanillad1: X536 PREC: the record step decoded this draw's state already (the same call, same inputs: nothing it
 		// reads changes between there and here); stock's compare is not made twice
 		vk::pipeline_props properties = vd1_pctx.decoded ? m_vd1_prec_decoded : vk::decode_rsx_state(
-			m_ctx,
+			rsx::back_ctx(), // vanillad1: X548.3 S1: the back half's context
 			vertex_state,
 			m_rtts.m_bound_depth_stencil.second,
 			backend_config,

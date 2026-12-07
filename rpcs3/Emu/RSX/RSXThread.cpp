@@ -1043,7 +1043,7 @@ namespace rsx
 		in_begin_end = false;
 		m_frame_stats.draw_calls++;
 
-		regs.current_draw_clause.post_execute_cleanup(m_ctx);
+		regs.current_draw_clause.post_execute_cleanup(rsx::back_ctx()); // vanillad1: X548.3 S1
 
 		m_graphics_state |= rsx::pipeline_state::framebuffer_reads_dirty;
 		m_eng_interrupt_mask |= rsx::backend_interrupt;
@@ -1066,7 +1066,7 @@ namespace rsx
 		regs.current_draw_clause.begin();
 		do
 		{
-			regs.current_draw_clause.execute_pipeline_dependencies(m_ctx);
+			regs.current_draw_clause.execute_pipeline_dependencies(rsx::back_ctx()); // vanillad1: X548.3 S1
 		}
 		while (regs.current_draw_clause.next());
 	}
@@ -2207,7 +2207,7 @@ namespace rsx
 
 			if (m_graphics_state.test(rsx::pipeline_config_dirty))
 			{
-				evaluate_programmable_blending_state(m_ctx, expected_ctrl);
+				evaluate_programmable_blending_state(rsx::back_ctx(), expected_ctrl); // vanillad1: X548.3 S1
 			}
 		}
 
