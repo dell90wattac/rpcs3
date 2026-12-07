@@ -37,6 +37,7 @@
 #include <thread>
 #include <unordered_set>
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
+#include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 
 namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
 {
@@ -447,8 +448,9 @@ namespace rsx
 		u32 _max_index = 0;
 		u32 _min_index = first;
 
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 frequencies[rsx::limits::vertex_count];
-		u32 freq_count = rsx::method_registers.current_draw_clause.command == rsx::draw_command::indexed ? 0 : u32{umax};
+		u32 freq_count = regs.current_draw_clause.command == rsx::draw_command::indexed ? 0 : u32{umax};
 		u32 max_result_by_division = 0; // Guaranteed maximum
 
 		for (const auto &attrib : locations)
@@ -511,9 +513,9 @@ namespace rsx
 
 		while (freq_count > 0 && freq_count != umax)
 		{
-			const rsx::index_array_type index_type = rsx::method_registers.current_draw_clause.is_immediate_draw ?
+			const rsx::index_array_type index_type = regs.current_draw_clause.is_immediate_draw ?
 				rsx::index_array_type::u32 :
-				rsx::method_registers.index_type();
+				regs.index_type();
 
 			const u32 index_size = index_type == rsx::index_array_type::u32 ? 4 : 2;
 
@@ -537,7 +539,7 @@ namespace rsx
 
 			const auto re_evaluate = [&] <typename T> (const std::byte* ptr, T)
 			{
-				const u64 restart = rsx::method_registers.restart_index_enabled() ? rsx::method_registers.restart_index() : u64{umax};
+				const u64 restart = regs.restart_index_enabled() ? regs.restart_index() : u64{umax};
 
 				for (u32 _index = first; _index < first + count; _index++)
 				{
@@ -570,7 +572,7 @@ namespace rsx
 				}
 				else
 				{
-					const u32 address = (0 - index_size) & get_address(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location());
+					const u32 address = (0 - index_size) & get_address(regs.index_array_address(), regs.index_array_location());
 					re_evaluate(vm::get_super_ptr<std::byte>(address), u32{});
 				}
 			}
@@ -583,7 +585,7 @@ namespace rsx
 				}
 				else
 				{
-					const u32 address = (0 - index_size) & get_address(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location());
+					const u32 address = (0 - index_size) & get_address(regs.index_array_address(), regs.index_array_location());
 					re_evaluate(vm::get_super_ptr<std::byte>(address), u16{});
 				}
 			}
@@ -927,6 +929,7 @@ namespace rsx
 	{
 		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin); // vanillad1: X548.3 S1
 
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (cond_render_ctrl.hw_cond_active)
 		{
 			if (!cond_render_ctrl.eval_pending())
@@ -961,7 +964,7 @@ namespace rsx
 		{
 			// Check for mode change between rasterized polys vs lines and points
 			// Luckily this almost never happens in real games
-			const auto current_mode = rsx::method_registers.current_draw_clause.classify_mode();
+			const auto current_mode = regs.current_draw_clause.classify_mode();
 			if (current_mode != m_current_draw_mode)
 			{
 				m_graphics_state |= (rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty);
@@ -976,6 +979,7 @@ namespace rsx
 	{
 		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end); // vanillad1: X548.3 S1
 
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (capture_current_frame)
 		{
 			capture::capture_draw_memory(this);
@@ -1011,7 +1015,7 @@ namespace rsx
 			static volatile u32 s_vd1_draw_sync_sink = 0;
 			u32 acc = 0;
 
-			for (const auto& tex : method_registers.fragment_textures)
+			for (const auto& tex : regs.fragment_textures)
 			{
 				if (!tex.enabled())
 				{
@@ -1038,7 +1042,7 @@ namespace rsx
 		in_begin_end = false;
 		m_frame_stats.draw_calls++;
 
-		method_registers.current_draw_clause.post_execute_cleanup(m_ctx);
+		regs.current_draw_clause.post_execute_cleanup(m_ctx);
 
 		m_graphics_state |= rsx::pipeline_state::framebuffer_reads_dirty;
 		m_eng_interrupt_mask |= rsx::backend_interrupt;
@@ -1050,19 +1054,20 @@ namespace rsx
 
 		if (capture_current_frame)
 		{
-			const u32 element_count = rsx::method_registers.current_draw_clause.get_elements_count();
-			capture_frame(fmt::format("Draw %s %d", rsx::method_registers.current_draw_clause.primitive, element_count));
+			const u32 element_count = regs.current_draw_clause.get_elements_count();
+			capture_frame(fmt::format("Draw %s %d", regs.current_draw_clause.primitive, element_count));
 		}
 	}
 
 	void thread::execute_nop_draw()
 	{
-		method_registers.current_draw_clause.begin();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		regs.current_draw_clause.begin();
 		do
 		{
-			method_registers.current_draw_clause.execute_pipeline_dependencies(m_ctx);
+			regs.current_draw_clause.execute_pipeline_dependencies(m_ctx);
 		}
-		while (method_registers.current_draw_clause.next());
+		while (regs.current_draw_clause.next());
 	}
 
 	void thread::cpu_task()
@@ -1483,19 +1488,20 @@ namespace rsx
 
 	std::array<u32, 4> thread::get_color_surface_addresses() const
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 offset_color[] =
 		{
-			rsx::method_registers.surface_offset(0),
-			rsx::method_registers.surface_offset(1),
-			rsx::method_registers.surface_offset(2),
-			rsx::method_registers.surface_offset(3),
+			regs.surface_offset(0),
+			regs.surface_offset(1),
+			regs.surface_offset(2),
+			regs.surface_offset(3),
 		};
 		u32 context_dma_color[] =
 		{
-			rsx::method_registers.surface_dma(0),
-			rsx::method_registers.surface_dma(1),
-			rsx::method_registers.surface_dma(2),
-			rsx::method_registers.surface_dma(3),
+			regs.surface_dma(0),
+			regs.surface_dma(1),
+			regs.surface_dma(2),
+			regs.surface_dma(3),
 		};
 		return
 		{
@@ -1508,18 +1514,20 @@ namespace rsx
 
 	u32 thread::get_zeta_surface_address() const
 	{
-		u32 m_context_dma_z = rsx::method_registers.surface_z_dma();
-		u32 offset_zeta = rsx::method_registers.surface_z_offset();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		u32 m_context_dma_z = regs.surface_z_dma();
+		u32 offset_zeta = regs.surface_z_offset();
 		return rsx::get_address(offset_zeta, m_context_dma_z);
 	}
 
 	void thread::get_framebuffer_layout(rsx::framebuffer_creation_context context, framebuffer_layout &layout)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		layout = {};
 
 		layout.ignore_change = true;
-		layout.width = rsx::method_registers.surface_clip_width();
-		layout.height = rsx::method_registers.surface_clip_height();
+		layout.width = regs.surface_clip_width();
+		layout.height = regs.surface_clip_height();
 
 		m_graphics_state.clear(rsx::rtt_config_contested | rsx::rtt_config_valid);
 		m_current_framebuffer_context = context;
@@ -1543,51 +1551,51 @@ namespace rsx
 			return;
 		}
 
-		//const u16 clip_x = rsx::method_registers.surface_clip_origin_x();
-		//const u16 clip_y = rsx::method_registers.surface_clip_origin_y();
+		//const u16 clip_x = regs.surface_clip_origin_x();
+		//const u16 clip_y = regs.surface_clip_origin_y();
 
 		layout.color_addresses = get_color_surface_addresses();
 		layout.zeta_address = get_zeta_surface_address();
-		layout.zeta_pitch = rsx::method_registers.surface_z_pitch();
+		layout.zeta_pitch = regs.surface_z_pitch();
 		layout.color_pitch =
 		{
-			rsx::method_registers.surface_pitch(0),
-			rsx::method_registers.surface_pitch(1),
-			rsx::method_registers.surface_pitch(2),
-			rsx::method_registers.surface_pitch(3),
+			regs.surface_pitch(0),
+			regs.surface_pitch(1),
+			regs.surface_pitch(2),
+			regs.surface_pitch(3),
 		};
 
-		layout.color_format = rsx::method_registers.surface_color();
-		layout.depth_format = rsx::method_registers.surface_depth_fmt();
-		layout.target = rsx::method_registers.surface_color_target();
+		layout.color_format = regs.surface_color();
+		layout.depth_format = regs.surface_depth_fmt();
+		layout.target = regs.surface_color_target();
 
 		const auto mrt_buffers = rsx::utility::get_rtt_indexes(layout.target);
-		const auto aa_mode = rsx::method_registers.surface_antialias();
+		const auto aa_mode = regs.surface_antialias();
 		const u32 aa_factor_u = (aa_mode == rsx::surface_antialiasing::center_1_sample) ? 1 : 2;
 		const u32 aa_factor_v = (aa_mode == rsx::surface_antialiasing::center_1_sample || aa_mode == rsx::surface_antialiasing::diagonal_centered_2_samples) ? 1 : 2;
 		const u8 sample_count = get_format_sample_count(aa_mode);
 
 		const auto depth_texel_size = get_format_block_size_in_bytes(layout.depth_format) * aa_factor_u;
 		const auto color_texel_size = get_format_block_size_in_bytes(layout.color_format) * aa_factor_u;
-		const bool stencil_test_enabled = is_depth_stencil_format(layout.depth_format) && rsx::method_registers.stencil_test_enabled();
-		const bool depth_test_enabled = rsx::method_registers.depth_test_enabled();
+		const bool stencil_test_enabled = is_depth_stencil_format(layout.depth_format) && regs.stencil_test_enabled();
+		const bool depth_test_enabled = regs.depth_test_enabled();
 
 		// Check write masks
-		layout.zeta_write_enabled = (depth_test_enabled && rsx::method_registers.depth_write_enabled());
+		layout.zeta_write_enabled = (depth_test_enabled && regs.depth_write_enabled());
 		if (!layout.zeta_write_enabled && stencil_test_enabled)
 		{
 			// Check if stencil data is modified
-			auto mask = rsx::method_registers.stencil_mask();
-			bool active_write_op = (rsx::method_registers.stencil_op_zpass() != rsx::stencil_op::keep ||
-				rsx::method_registers.stencil_op_fail() != rsx::stencil_op::keep ||
-				rsx::method_registers.stencil_op_zfail() != rsx::stencil_op::keep);
+			auto mask = regs.stencil_mask();
+			bool active_write_op = (regs.stencil_op_zpass() != rsx::stencil_op::keep ||
+				regs.stencil_op_fail() != rsx::stencil_op::keep ||
+				regs.stencil_op_zfail() != rsx::stencil_op::keep);
 
-			if ((!mask || !active_write_op) && rsx::method_registers.two_sided_stencil_test_enabled())
+			if ((!mask || !active_write_op) && regs.two_sided_stencil_test_enabled())
 			{
-				mask |= rsx::method_registers.back_stencil_mask();
-				active_write_op |= (rsx::method_registers.back_stencil_op_zpass() != rsx::stencil_op::keep ||
-					rsx::method_registers.back_stencil_op_fail() != rsx::stencil_op::keep ||
-					rsx::method_registers.back_stencil_op_zfail() != rsx::stencil_op::keep);
+				mask |= regs.back_stencil_mask();
+				active_write_op |= (regs.back_stencil_op_zpass() != rsx::stencil_op::keep ||
+					regs.back_stencil_op_fail() != rsx::stencil_op::keep ||
+					regs.back_stencil_op_zfail() != rsx::stencil_op::keep);
 			}
 
 			layout.zeta_write_enabled = (mask && active_write_op);
@@ -1597,7 +1605,7 @@ namespace rsx
 		bool color_write_enabled = false;
 		for (uint i = 0; i < mrt_buffers.size(); ++i)
 		{
-			if (rsx::method_registers.color_write_enabled(i))
+			if (regs.color_write_enabled(i))
 			{
 				const auto real_index = mrt_buffers[i];
 				layout.color_write_enabled[real_index] = true;
@@ -1627,10 +1635,10 @@ namespace rsx
 				{
 					depth_buffer_unused = true;
 				}
-				else if (!rsx::method_registers.depth_write_enabled())
+				else if (!regs.depth_write_enabled())
 				{
 					// Depth test is enabled but depth write is disabled
-					switch (rsx::method_registers.depth_func())
+					switch (regs.depth_func())
 					{
 					default:
 						break;
@@ -1646,8 +1654,8 @@ namespace rsx
 				{
 					// Check if depth bounds is active. Depth bounds test does NOT need depth test to be enabled to access the Z buffer
 					// Bind Z buffer in read mode for bounds check in this case
-					if (rsx::method_registers.depth_bounds_test_enabled() &&
-						(rsx::method_registers.depth_bounds_min() > 0.f || rsx::method_registers.depth_bounds_max() < 1.f))
+					if (regs.depth_bounds_test_enabled() &&
+						(regs.depth_bounds_min() > 0.f || regs.depth_bounds_max() < 1.f))
 					{
 						depth_buffer_unused = false;
 					}
@@ -1669,7 +1677,7 @@ namespace rsx
 		u32 minimum_color_pitch = 64u;
 		u32 minimum_zeta_pitch = 64u;
 
-		switch (layout.raster_type = rsx::method_registers.surface_type())
+		switch (layout.raster_type = regs.surface_type())
 		{
 		default:
 			rsx_log.error("Unknown raster mode 0x%x", static_cast<u32>(layout.raster_type));
@@ -1685,7 +1693,7 @@ namespace rsx
 		{
 			// Well, this is a write operation either way (clearing or drawing)
 			// We can deduce a minimum pitch for which this operation is guaranteed to require by checking for the lesser of scissor or clip
-			const u32 write_limit_x = std::min<u32>(layout.width, rsx::method_registers.scissor_origin_x() + rsx::method_registers.scissor_width());
+			const u32 write_limit_x = std::min<u32>(layout.width, regs.scissor_origin_x() + regs.scissor_width());
 
 			minimum_color_pitch = color_texel_size * write_limit_x;
 			minimum_zeta_pitch = depth_texel_size * write_limit_x;
@@ -1856,17 +1864,17 @@ namespace rsx
 		m_graphics_state.set(rsx::rtt_config_valid);
 
 		// Window (raster) offsets
-		const auto window_offset_x = rsx::method_registers.window_offset_x();
-		const auto window_offset_y = rsx::method_registers.window_offset_y();
-		const auto window_clip_width = rsx::method_registers.window_clip_horizontal();
-		const auto window_clip_height = rsx::method_registers.window_clip_vertical();
+		const auto window_offset_x = regs.window_offset_x();
+		const auto window_offset_y = regs.window_offset_y();
+		const auto window_clip_width = regs.window_clip_horizontal();
+		const auto window_clip_height = regs.window_clip_vertical();
 
 		if (window_offset_x || window_offset_y)
 		{
 			// Window offset is what affects the raster position!
 			// Tested with Turbo: Super stunt squad that only changes the window offset to declare new framebuffers
 			// Sampling behavior clearly indicates the addresses are expected to have changed
-			if (auto clip_type = rsx::method_registers.window_clip_type())
+			if (auto clip_type = regs.window_clip_type())
 				rsx_log.error("Unknown window clip type 0x%X", clip_type);
 
 			for (const auto &index : rsx::utility::get_rtt_indexes(layout.target))
@@ -2136,17 +2144,18 @@ namespace rsx
 
 		u16 x1, x2, y1, y2;
 
-		u16 scissor_x = rsx::method_registers.scissor_origin_x();
-		u16 scissor_w = rsx::method_registers.scissor_width();
-		u16 scissor_y = rsx::method_registers.scissor_origin_y();
-		u16 scissor_h = rsx::method_registers.scissor_height();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		u16 scissor_x = regs.scissor_origin_x();
+		u16 scissor_w = regs.scissor_width();
+		u16 scissor_y = regs.scissor_origin_y();
+		u16 scissor_h = regs.scissor_height();
 
 		if (clip_viewport)
 		{
-			u16 raster_x = rsx::method_registers.viewport_origin_x();
-			u16 raster_w = rsx::method_registers.viewport_width();
-			u16 raster_y = rsx::method_registers.viewport_origin_y();
-			u16 raster_h = rsx::method_registers.viewport_height();
+			u16 raster_x = regs.viewport_origin_x();
+			u16 raster_w = regs.viewport_width();
+			u16 raster_y = regs.viewport_origin_y();
+			u16 raster_h = regs.viewport_height();
 
 			// Get the minimum area between these two
 			x1 = std::max(scissor_x, raster_x);
@@ -2166,8 +2175,8 @@ namespace rsx
 
 		if (x2 <= x1 ||
 			y2 <= y1 ||
-			x1 >= rsx::method_registers.window_clip_horizontal() ||
-			y1 >= rsx::method_registers.window_clip_vertical())
+			x1 >= regs.window_clip_horizontal() ||
+			y1 >= regs.window_clip_vertical())
 		{
 			m_graphics_state |= rsx::pipeline_state::scissor_setup_invalid;
 			m_graphics_state.clear(rsx::rtt_config_valid);
@@ -2627,7 +2636,8 @@ namespace rsx
 		// Request for update of fragment constants if the program block is invalidated
 		m_graphics_state |= rsx::pipeline_state::fragment_constants_dirty;
 
-		const auto [program_offset, program_location] = method_registers.shader_program_address();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		const auto [program_offset, program_location] = regs.shader_program_address();
 		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
 
 		auto data_ptr = vm::base(rsx::get_address(program_offset, program_location));
@@ -2913,7 +2923,8 @@ namespace rsx
 		// Reload transform constants unconditionally for now
 		m_graphics_state |= rsx::pipeline_state::transform_constants_dirty;
 
-		const u32 transform_program_start = rsx::method_registers.transform_program_start();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		const u32 transform_program_start = regs.transform_program_start();
 
 		// vanillad1: X536 PREC: an E20 hit under SP60 swaps the entry's data and jump table in instead of copying them (the jump
 		// table is a std::set: a copy allocates every node). Before anything here touches current_vertex_program's buffers, the
@@ -2947,7 +2958,7 @@ namespace rsx
 			for (auto& e : *s_vd1_vp_cache)
 			{
 				if (e.entry == transform_program_start &&
-					std::memcmp(method_registers.transform_program.data() + (e.base_address * 4), e.raw.data(), e.raw.size() * sizeof(u32)) == 0)
+					std::memcmp(regs.transform_program.data() + (e.base_address * 4), e.raw.data(), e.raw.size() * sizeof(u32)) == 0)
 				{
 					current_vertex_program.base_address = e.base_address;
 					current_vertex_program.entry = e.entry;
@@ -2988,7 +2999,7 @@ namespace rsx
 		{
 			current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
 			(
-				method_registers.transform_program.data(),  // Input raw block
+				regs.transform_program.data(),  // Input raw block
 				transform_program_start,                    // Address of entry point
 				current_vertex_program                      // [out] Program object
 			);
@@ -2997,7 +3008,7 @@ namespace rsx
 			{
 				auto& e = (*s_vd1_vp_cache)[s_vd1_vp_next];
 				s_vd1_vp_next = (s_vd1_vp_next + 1) % ::size32(*s_vd1_vp_cache);
-				const u32* raw = method_registers.transform_program.data() + (current_vertex_program.base_address * 4);
+				const u32* raw = regs.transform_program.data() + (current_vertex_program.base_address * 4);
 				e.entry = transform_program_start;
 				e.base_address = current_vertex_program.base_address;
 				e.raw.assign(raw, raw + (current_vp_metadata.ucode_length / sizeof(u32)));
@@ -3086,10 +3097,11 @@ namespace rsx
 
 	void thread::get_current_vertex_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::vertex_textures_count>& sampler_descriptors)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (m_graphics_state.test(rsx::pipeline_state::xform_instancing_state_dirty))
 		{
 			current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			if (regs.current_draw_clause.is_trivial_instanced_draw)
 			{
 				current_vertex_program.ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
 			}
@@ -3106,10 +3118,10 @@ namespace rsx
 		}
 
 		ensure(!m_graphics_state.test(rsx::pipeline_state::vertex_program_ucode_dirty));
-		current_vertex_program.output_mask = rsx::method_registers.vertex_attrib_output_mask();
+		current_vertex_program.output_mask = regs.vertex_attrib_output_mask();
 
 		current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
-		if (rsx::method_registers.shade_mode() == rsx::shading_mode::flat &&
+		if (regs.shade_mode() == rsx::shading_mode::flat &&
 			backend_config.supports_last_provoking_vertex)
 		{
 			current_vertex_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
@@ -3119,7 +3131,7 @@ namespace rsx
 		{
 			if (!(textures_ref & 1)) continue;
 
-			const auto &tex = rsx::method_registers.vertex_textures[i];
+			const auto &tex = regs.vertex_textures[i];
 			if (tex.enabled() && (current_vp_metadata.referenced_textures_mask & (1 << i)))
 			{
 				current_vp_texture_state.clear(i);
@@ -3607,13 +3619,14 @@ namespace rsx
 	// state: not keyed, the record is not used).
 	bool thread::vd1_prec_vp_post(u32* out) const
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 ctrl = current_vertex_program.ctrl;
 		u32 out_mask = current_vertex_program.output_mask;
 		auto ts = current_vertex_program.texture_state;
 		if (m_graphics_state.load() & rsx::pipeline_state::xform_instancing_state_dirty)
 		{
 			ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			if (regs.current_draw_clause.is_trivial_instanced_draw)
 			{
 				ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
 			}
@@ -3624,9 +3637,9 @@ namespace rsx
 			{
 				return false;
 			}
-			out_mask = rsx::method_registers.vertex_attrib_output_mask();
+			out_mask = regs.vertex_attrib_output_mask();
 			ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
-			if (rsx::method_registers.shade_mode() == rsx::shading_mode::flat && backend_config.supports_last_provoking_vertex)
+			if (regs.shade_mode() == rsx::shading_mode::flat && backend_config.supports_last_provoking_vertex)
 			{
 				ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
 			}
@@ -3694,12 +3707,13 @@ namespace rsx
 
 	std::pair<u32, u32> thread::calculate_memory_requirements(const vertex_input_layout& layout, u32 first_vertex, u32 vertex_count)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 persistent_memory_size = 0;
 		u32 volatile_memory_size = 0;
 
 		volatile_memory_size += ::size32(layout.referenced_registers) * 16u;
 
-		if (rsx::method_registers.current_draw_clause.command == rsx::draw_command::inlined_array)
+		if (regs.current_draw_clause.command == rsx::draw_command::inlined_array)
 		{
 			for (const auto &block : layout.interleaved_blocks)
 			{
@@ -3710,7 +3724,7 @@ namespace rsx
 		{
 			//NOTE: Immediate commands can be index array only or both index array and vertex data
 			//Check both - but only check volatile blocks if immediate_draw flag is set
-			if (rsx::method_registers.current_draw_clause.is_immediate_draw)
+			if (regs.current_draw_clause.is_immediate_draw)
 			{
 				for (const auto &info : layout.volatile_blocks)
 				{
