@@ -26,7 +26,8 @@ namespace vd1
 	X(SP61) \
 	X(SP63) \
 	X(SP64) \
-	X(SP62) X(SP65) X(SP66) X(SP67) \n	X(SP80) X(EXPWB)
+	X(SP62) X(SP65) X(SP66) X(SP67) \
+	X(SP80) X(EXPWB)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
