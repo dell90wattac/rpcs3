@@ -322,6 +322,18 @@ namespace rsx
 		// and the next draw uploads them once (stock uploads the whole constants block for every update)
 		void vd1_execute_dangling(struct context* ctx) const;
 
+		// vanillad1: X548.3 S2.1 (SP80=1, vd1_split.h): the clause travels in a ticket as its values (B's clause is rebuilt from
+		// them; the barrier iterator and the subrange cache are B's own). vd1_pack writes vd1_pack_words() words.
+		u32 vd1_pack_words() const;
+		u32* vd1_pack(u32* out) const;
+		const u32* vd1_unpack(const u32* in);
+
+		// vanillad1: X548.3 S2.1: the command side's own file after B drew this clause on its copy (q1's "one rule": the next
+		// handlers read the replayed values). Stock's walk (execute_nop_draw's begin / execute / next, then post_execute_cleanup's
+		// dangling barrier) with the register writes only: no constant upload (a B act), and the clause left as stock's draw
+		// leaves it (range index 0, not rendering).
+		void vd1_replay_registers(struct context* ctx);
+
 		/**
 		 * Returns the first-count data for the current subdraw
 		 */
