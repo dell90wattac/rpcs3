@@ -4790,7 +4790,7 @@ namespace rsx
 
 			// Do direct upload from CPU as the last resort
 			m_texture_upload_misses_this_frame++;
-			const vd1_textime::miss_scope vd1_tt(attributes.address, attributes.width, attributes.height, attributes.gcm_format); // vanillad1: X548.1 TEXTIME (SP65)
+			const vd1_textime::miss_scope vd1_textime_scope(attributes.address, attributes.width, attributes.height, attributes.gcm_format); // vanillad1: X548.1 TEXTIME (SP65)
 			if (vd1::live(vd1::lf::UPLOADS)) vd1_upload_note(attributes.address, attributes.width, attributes.height, attributes.depth, attributes.pitch, attributes.gcm_format); // vanillad1: CPU uploads by address (X302)
 
 			const auto subresources_layout = get_subresources_layout(tex);
