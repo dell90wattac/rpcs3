@@ -1191,9 +1191,330 @@ namespace vd1_tcw
 	}
 }
 
+// vanillad1: X548.3 S2 census split (RSXWAIT, SP62=1): the game threads' faults as holders of the texture cache's exclusive lock,
+// by thread: how many, read or write, the path, the hold split into its parts (rsx::vd1_xc, texture_cache.h), the top pages. A
+// fault folds its numbers here once at its end (g_mtx, SP62=1 only); the RSX thread logs and empties the table every 10 s
+// (do_local_task): one "RSXWAIT 10s holders" line a thread. The RSX thread's own faults are not in it.
+namespace vd1_xcl
+{
+	enum path : u32 { xp_classify, xp_fast, xp_stock, xp_stock_tcw, xp_expwb, xp_other, xp_count };
+
+	struct page_t
+	{
+		u32 page;
+		u32 n;
+		u64 tsc;
+	};
+
+	struct row_t
+	{
+		char name[40];
+		u32 n;
+		u32 n_write;
+		u32 n_path[xp_count];
+		u64 hold;
+		u64 hmax;
+		u64 part[rsx::vd1_xc::p_count];
+		page_t pages[8];
+		u32 npages;
+		u64 pages_other;
+	};
+
+	static constexpr u32 k_rows = 6;
+	static std::mutex g_mtx;
+	static row_t g_rows[k_rows]{};
+	static u32 g_nrows = 0;
+	static u32 g_other_n = 0;   // faults of threads past the six rows
+	static u64 g_other_hold = 0;
+
+	// The fault's end, on its own thread (tl_on still set)
+	static void fold(u32 page, bool write, u32 path)
+	{
+		namespace xc = rsx::vd1_xc;
+		const u64 hold = xc::tl_hold;
+		const std::string name = thread_ctrl::get_name();
+
+		std::lock_guard lock(g_mtx);
+		row_t* r = nullptr;
+
+		for (u32 i = 0; i < g_nrows; i++)
+		{
+			if (std::strncmp(g_rows[i].name, name.c_str(), sizeof(g_rows[i].name) - 1) == 0)
+			{
+				r = &g_rows[i];
+				break;
+			}
+		}
+
+		if (!r)
+		{
+			if (g_nrows == k_rows)
+			{
+				g_other_n++;
+				g_other_hold += hold;
+				return;
+			}
+
+			r = &g_rows[g_nrows++];
+			*r = {};
+			const usz len = std::min<usz>(name.size(), sizeof(r->name) - 1);
+			std::memcpy(r->name, name.data(), len);
+			r->name[len] = 0;
+		}
+
+		r->n++;
+		r->n_write += write ? 1 : 0;
+		r->n_path[path < xp_count ? path : xp_other]++;
+		r->hold += hold;
+		r->hmax = std::max(r->hmax, hold);
+
+		for (u32 k = 0; k < xc::p_count; k++)
+		{
+			r->part[k] += xc::tl_part[k];
+		}
+
+		for (u32 i = 0; i < r->npages; i++)
+		{
+			if (r->pages[i].page == page)
+			{
+				r->pages[i].n++;
+				r->pages[i].tsc += hold;
+				return;
+			}
+		}
+
+		if (r->npages < 8)
+		{
+			r->pages[r->npages++] = { page, 1, hold };
+			return;
+		}
+
+		r->pages_other += hold;
+	}
+
+	static void log(u64 now_us)
+	{
+		static u64 s_last_us = 0; // RSX thread only
+
+		if (now_us - s_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		const u64 prev_us = s_last_us;
+		s_last_us = now_us;
+
+		row_t rows[k_rows];
+		u32 nrows = 0, other_n = 0;
+		u64 other_hold = 0;
+		{
+			std::lock_guard lock(g_mtx);
+			nrows = g_nrows;
+			std::copy_n(g_rows, nrows, rows);
+			other_n = g_other_n;
+			other_hold = g_other_hold;
+			g_nrows = 0;
+			g_other_n = 0;
+			g_other_hold = 0;
+		}
+
+		if (rsx::vd1_wait::mode() != 1 || !prev_us || (!nrows && !other_n))
+		{
+			return;
+		}
+
+		namespace xc = rsx::vd1_xc;
+		const u64 freq = utils::get_tsc_freq();
+		const double ms = freq ? 1000.0 / static_cast<double>(freq) : 1.0 / 3'000'000.0;
+		const double secs = static_cast<double>(now_us - prev_us) / 1'000'000.0;
+		const auto per_s = [&](u64 t) { return static_cast<double>(t) * ms / secs; };
+
+		for (u32 i = 0; i < nrows; i++)
+		{
+			row_t& r = rows[i];
+			const u64 parts = r.part[xc::p_classify] + r.part[xc::p_writeback] + r.part[xc::p_unprotect] + r.part[xc::p_protect];
+			const u64 other = r.hold > parts ? r.hold - parts : 0;
+
+			std::sort(r.pages, r.pages + r.npages, [](const page_t& a, const page_t& b) { return a.tsc > b.tsc; });
+			std::string pages;
+			u64 rest = r.pages_other;
+
+			for (u32 j = 0; j < r.npages; j++)
+			{
+				if (j < 4)
+				{
+					fmt::append(pages, " 0x%08x %.2f (%u)", r.pages[j].page, per_s(r.pages[j].tsc), r.pages[j].n);
+				}
+				else
+				{
+					rest += r.pages[j].tsc;
+				}
+			}
+
+			rsx_log.notice("vanillad1: RSXWAIT 10s holders: %s: %u faults (write %u; classify only %u, fast path %u, stock %u, stock after a TCWAIT "
+				"pre-wait %u, EXPWB %u, other %u), exclusive hold %.2f ms a second (classify %.2f, write-back %.2f, unprotect %.2f, its page "
+				"protection %.2f, other %.2f), max %.3f ms a fault; EXPWB's page protection under the reader lock %.2f; pages (ms a second):%s, "
+				"the rest %.2f",
+				static_cast<const char*>(r.name), r.n, r.n_write, r.n_path[xp_classify], r.n_path[xp_fast], r.n_path[xp_stock], r.n_path[xp_stock_tcw], r.n_path[xp_expwb],
+				r.n_path[xp_other], per_s(r.hold), per_s(r.part[xc::p_classify]), per_s(r.part[xc::p_writeback]), per_s(r.part[xc::p_unprotect]),
+				per_s(r.part[xc::p_protect]), per_s(other), static_cast<double>(r.hmax) * ms, per_s(r.part[xc::p_shared_protect]), pages, per_s(rest));
+		}
+
+		if (other_n)
+		{
+			rsx_log.notice("vanillad1: RSXWAIT 10s holders: other threads: %u faults, exclusive hold %.2f ms a second", other_n, per_s(other_hold));
+		}
+	}
+}
+
+// vanillad1: X548.3 S2 a game thread's fault as a holder of the cache lock: tl_on (rsx::vd1_xc) for the fault's length (the census
+// split with SP62=1, EXPWB's timing with EXPWB on); at its end the numbers go to vd1_xcl's table (SP62=1). on = false: nothing
+struct vd1_xc_fault_t
+{
+	bool on = false;
+	bool census = false;
+	bool write = false;
+	u32 page = 0;
+	u32 path = vd1_xcl::xp_classify;
+
+	vd1_xc_fault_t(u32 address, bool is_writing, bool wanted)
+	{
+		if (!wanted || rsx::vd1_xc::tl_on) // the RSX thread, both off, or a fault inside a fault's handling: not booked
+		{
+			return;
+		}
+
+		on = true;
+		census = rsx::vd1_wait::mode() == 1;
+		write = is_writing;
+		page = address & ~0xfffu;
+		rsx::vd1_xc::reset();
+		rsx::vd1_xc::tl_on = true;
+	}
+
+	~vd1_xc_fault_t()
+	{
+		if (!on)
+		{
+			return;
+		}
+
+		rsx::vd1_xc::released(); // a hold still open (none expected)
+
+		if (census)
+		{
+			vd1_xcl::fold(page, write, path);
+		}
+
+		rsx::vd1_xc::tl_on = false;
+	}
+
+	vd1_xc_fault_t(const vd1_xc_fault_t&) = delete;
+	vd1_xc_fault_t& operator=(const vd1_xc_fault_t&) = delete;
+};
+
+// vanillad1: X548.3 S2 EXPWB (live): the counters of vk::texture_cache::vd1_expwb_flush_all (any game thread's fault), logged by the
+// RSX thread every 10 s (do_local_task): "vanillad1: EXPWB 10s: ..." while EXPWB is on or a counter moved
+namespace vd1_expwb
+{
+	using tc = vk::texture_cache;
+
+	static std::atomic<u64> g_taken{0}, g_would{0}, g_not{0};
+	static std::atomic<u64> g_why[tc::ew_count]{};
+	static std::atomic<u64> g_x{0}, g_xmax{0}, g_p{0}, g_u{0}, g_umax{0}; // taken: exclusive (A + C), reader (B), B to C
+	static std::atomic<u64> g_fbx{0};                                     // 1, fell back: flush_all's body held
+	static std::atomic<u64> g_sx{0}, g_smax{0}, g_sp{0};                  // 2, the would-take faults: stock held, its page protection
+
+	static void put_max(std::atomic<u64>& m, u64 v)
+	{
+		u64 cur = m.load(std::memory_order_relaxed);
+		while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed))
+		{
+		}
+	}
+
+	static void note(u32 mode, const tc::vd1_expwb_out& o)
+	{
+		if (o.why == tc::ew_taken)
+		{
+			if (mode == 1)
+			{
+				g_taken++;
+				g_x += o.x_ticks;
+				put_max(g_xmax, o.x_ticks);
+				g_p += o.p_ticks;
+				g_u += o.u_ticks;
+				put_max(g_umax, o.u_ticks);
+			}
+			else
+			{
+				g_would++;
+				g_sx += o.x_ticks;
+				put_max(g_smax, o.x_ticks);
+				g_sp += o.p_ticks;
+			}
+
+			return;
+		}
+
+		g_not++;
+		g_why[o.why < tc::ew_count ? o.why : tc::ew_retag]++;
+
+		if (mode == 1)
+		{
+			g_fbx += o.x_ticks;
+		}
+	}
+
+	static void log(u64 now_us)
+	{
+		static u64 s_last_us = 0; // RSX thread only
+
+		if (now_us - s_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		const u64 prev_us = s_last_us;
+		s_last_us = now_us;
+
+		const u32 mode = vd1::live(vd1::lf::EXPWB);
+		const u64 taken = g_taken.exchange(0), would = g_would.exchange(0), n_not = g_not.exchange(0);
+		u64 why[tc::ew_count];
+
+		for (u32 i = 0; i < tc::ew_count; i++)
+		{
+			why[i] = g_why[i].exchange(0);
+		}
+
+		const u64 x = g_x.exchange(0), xmax = g_xmax.exchange(0), p = g_p.exchange(0), u = g_u.exchange(0), umax = g_umax.exchange(0);
+		const u64 fbx = g_fbx.exchange(0), sx = g_sx.exchange(0), smax = g_smax.exchange(0), sp = g_sp.exchange(0);
+
+		if ((!mode && !taken && !would && !n_not) || !prev_us)
+		{
+			return;
+		}
+
+		const u64 freq = utils::get_tsc_freq();
+		const double ms = freq ? 1000.0 / static_cast<double>(freq) : 1.0 / 3'000'000.0;
+		const double secs = static_cast<double>(now_us - prev_us) / 1'000'000.0;
+		const auto per_s = [&](u64 t) { return static_cast<double>(t) * ms / secs; };
+
+		rsx_log.notice("vanillad1: EXPWB 10s: EXPWB=%u faults taken %llu (fell back, in check mode would not, %llu: cache changed %llu, nothing "
+			"to flush %llu, a transfer to record %llu, a copy not done %llu), would take (check) %llu; taken: exclusive hold %.2f ms a second "
+			"(max %.3f ms a fault), page protection under the reader lock %.2f, back to exclusive %.2f (max %.3f ms); fell back: held %.2f; "
+			"check, the would-take faults in stock: held %.2f ms a second (max %.3f ms), of it page protection %.2f",
+			mode, taken, n_not, why[tc::ew_retag], why[tc::ew_empty], why[tc::ew_transfer], why[tc::ew_notdone], would,
+			per_s(x), static_cast<double>(xmax) * ms, per_s(p), per_s(u), static_cast<double>(umax) * ms, per_s(fbx),
+			per_s(sx), static_cast<double>(smax) * ms, per_s(sp));
+	}
+}
+
 bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
 	rsx::vd1_wait::site_tag vd1_st("fault"); // vanillad1: X548.3 build W: the texture cache lock's holder census
+	// vanillad1: X548.3 S2: a game thread's fault books its holds of the cache lock (census split SP62=1, EXPWB's timing)
+	vd1_xc_fault_t vd1_xc(address, is_writing, (rsx::vd1_wait::mode() == 1 || vd1::live(vd1::lf::EXPWB)) && !is_current_thread());
 	// vanillad1: fault stats (X300.3): VANILLAD1_FAULT_STATS (vd1_fault above), the time from here to each return
 	const bool vd1_stats = rsx::vd1_fault_stats_secs() != 0;
 	const u64 vd1_t0 = vd1_stats ? utils::get_tsc() : 0;
@@ -1245,6 +1566,8 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 	{
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
 		{
+			vd1_xc.path = vd1_xcl::xp_other; // vanillad1: X548.3 S2 census split
+
 			// The offloader thread cannot handle flush requests
 			ensure(!(m_queue_status & flush_queue_state::deadlock));
 
@@ -1333,6 +1656,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 
 				rsx::vd1_ff_stats::g_fast++;
 				vd1_scope.fast = true;
+				vd1_xc.path = vd1_xcl::xp_fast; // vanillad1: X548.3 S2 census split
 				return true;
 			}
 
@@ -1349,6 +1673,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 		// first, and a moved cache tag no longer ends the wait (keep_on_retag). 3 = the RSX thread's pre-wait only.
 		const u32 vd1_tcw_mode = vd1::live(vd1::lf::TCWAIT);
 		bool vd1_tcw_would = false;
+		vd1_xc.path = vd1_xcl::xp_stock; // vanillad1: X548.3 S2 census split
 
 		if (vd1_tcw_mode == 1 && !is_current_thread())
 		{
@@ -1356,6 +1681,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 			const u64 vd1_tw = utils::get_tsc();
 			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us, true);
 			vd1_tcw::note(vd1_r, false, utils::get_tsc() - vd1_tw);
+			vd1_xc.path = vd1_r == 1 ? vd1_xcl::xp_stock_tcw : vd1_xcl::xp_stock; // vanillad1: X548.3 S2 census split
 		}
 
 		bool has_queue_ref = false;
@@ -1413,7 +1739,29 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 		}
 
 		const u64 vd1_t2 = (vd1_stats || vd1_tcw_would) ? utils::get_tsc() : 0; // vanillad1: fault stats (X300.3): the flush from here
-		m_texture_cache.flush_all(*m_secondary_cb_list.next(), result, data_transfer_completed_callback);
+
+		// vanillad1: X548.3 S2 EXPWB (live): a game thread's fault, its flush request served above (the RSX thread's own faults stay
+		// stock). 1 = flush_all with its page protection calls under the reader lock when every section's copy is done and nothing
+		// is to be recorded (texture_cache.h vd1_expwb_flush_all), else flush_all's own body under the same lock; 2 = check mode:
+		// flush_all's body always, timed, the faults 1 would take counted. 0 (or any other value) = stock. Line: "EXPWB 10s".
+		const u32 vd1_ew = has_queue_ref ? vd1::live(vd1::lf::EXPWB) : 0;
+
+		if (vd1_ew == 1 || vd1_ew == 2)
+		{
+			vk::texture_cache::vd1_expwb_out vd1_eo{};
+			m_texture_cache.vd1_expwb_flush_all(*m_secondary_cb_list.next(), result, data_transfer_completed_callback, vd1_ew == 1, vd1_eo,
+				[](vk::cached_texture_section& section) { return section.vd1_copy_state() == 1; });
+			vd1_expwb::note(vd1_ew, vd1_eo);
+
+			if (vd1_ew == 1 && vd1_eo.why == vk::texture_cache::ew_taken)
+			{
+				vd1_xc.path = vd1_xcl::xp_expwb;
+			}
+		}
+		else
+		{
+			m_texture_cache.flush_all(*m_secondary_cb_list.next(), result, data_transfer_completed_callback);
+		}
 
 		if (vd1_tcw_would) // vanillad1: X527.14 TCWAIT check mode
 		{
@@ -2643,6 +2991,8 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 	}
 
 	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
+	vd1_xcl::log(get_system_time()); // vanillad1: X548.3 S2 census split: "RSXWAIT 10s holders" (SP62=1)
+	vd1_expwb::log(get_system_time()); // vanillad1: X548.3 S2 EXPWB: its 10-s line
 
 	// vanillad1: X527.14b HOVER (live SP2): its 10-s line (vk::vd1_hover, VKRenderTargets.h)
 	if (const u32 vd1_hv = vd1::live(vd1::lf::SP2))
