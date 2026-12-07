@@ -20,4 +20,17 @@ namespace rsx
 	{
 		return *vd1_halves::g_back_regs;
 	}
+
+	struct context;
+	namespace vd1_halves
+	{
+		// The back half's context (the lead, 2026-12-07: in S2 B owns its own rsx::context whose register_state is B's
+		// copy, a constructed rsx_state). Inline it is the thread's m_ctx (set in rsx::thread's constructor).
+		inline context* g_back_ctx = nullptr;
+	}
+
+	inline context* back_ctx()
+	{
+		return vd1_halves::g_back_ctx;
+	}
 }

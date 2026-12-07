@@ -1,6 +1,7 @@
 #include "Emu/RSX/VK/vkutils/descriptors.h"
 #include "Emu/vd1_live.h"
 #include "stdafx.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1: rsx::back_ctx()
 #include "../Overlays/overlay_compile_notification.h"
 #include "../Overlays/Shaders/shader_loading_dialog_native.h"
 
@@ -3946,7 +3947,7 @@ void VKGSRender::load_program_env()
 		fmt::throw_exception("Unreachable right now");
 	}
 
-	const auto& ctx = REGS(m_ctx);
+	const auto& ctx = REGS(rsx::back_ctx());
 	const auto& gpu_limits = m_device->gpu().get_limits();
 
 	const u32 fragment_constants_size = current_fp_metadata.program_constants_buffer_length;
@@ -4511,9 +4512,9 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 		{
 			// TODO: This should be cached aggressively.
 			u32 blend_config[7];
-			blend_config[0] = REGS(m_ctx)->registers[NV4097_SET_BLEND_EQUATION];
-			blend_config[1] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_SFACTOR];
-			blend_config[2] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_DFACTOR];
+			blend_config[0] = REGS(rsx::back_ctx())->registers[NV4097_SET_BLEND_EQUATION];
+			blend_config[1] = REGS(rsx::back_ctx())->registers[NV4097_SET_BLEND_FUNC_SFACTOR];
+			blend_config[2] = REGS(rsx::back_ctx())->registers[NV4097_SET_BLEND_FUNC_DFACTOR];
 
 			const auto blend_colors = rsx::get_constant_blend_colors();
 			blend_config[3] = std::bit_cast<u32>(blend_colors[0]);
@@ -4559,7 +4560,7 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 
 	const auto vd1_is_immediate = [&]()
 	{
-		const auto& clause = REGS(m_ctx)->current_draw_clause;
+		const auto& clause = REGS(rsx::back_ctx())->current_draw_clause;
 		return clause.is_immediate_draw || clause.command == rsx::draw_command::inlined_array;
 	};
 
