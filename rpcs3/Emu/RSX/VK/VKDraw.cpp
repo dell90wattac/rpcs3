@@ -7,6 +7,7 @@
 #include "../Common/BufferUtils.h"
 #include "../Program/GLSLCommon.h"
 #include "../rsx_methods.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1 G1: rsx::back_regs()
 #include "../vd1_offscreen.h" // vanillad1: X527.21 OFFSCREEN (SP48)
 
 #include "VKAsyncScheduler.h"
@@ -447,14 +448,15 @@ void VKGSRender::invalidate_render_pass()
 
 void VKGSRender::update_draw_state()
 {
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	m_profiler.start();
 
 	// Update conditional dynamic state
-	if (rsx::method_registers.current_draw_clause.primitive >= rsx::primitive_type::points &&   // AMD/AMDVLK driver does not like it if you render points without setting line width for some reason
-		rsx::method_registers.current_draw_clause.primitive <= rsx::primitive_type::line_strip)
+	if (regs.current_draw_clause.primitive >= rsx::primitive_type::points &&   // AMD/AMDVLK driver does not like it if you render points without setting line width for some reason
+		regs.current_draw_clause.primitive <= rsx::primitive_type::line_strip)
 	{
 		const float actual_line_width =
-			m_device->get_wide_lines_support() ? rsx::method_registers.line_width() * resolution_scaling_config.scale_factor() : 1.f;
+			m_device->get_wide_lines_support() ? regs.line_width() * resolution_scaling_config.scale_factor() : 1.f;
 		vkCmdSetLineWidth(*m_current_command_buffer, actual_line_width);
 	}
 
@@ -469,7 +471,7 @@ void VKGSRender::update_draw_state()
 		vd1_dyn.blend_valid = false;
 	}
 
-	if (rsx::method_registers.blend_enabled_mask())
+	if (regs.blend_enabled_mask())
 	{
 		// Update blend constants
 		auto blend_colors = rsx::get_constant_blend_colors();
@@ -481,33 +483,33 @@ void VKGSRender::update_draw_state()
 		}
 	}
 
-	if (rsx::method_registers.stencil_test_enabled())
+	if (regs.stencil_test_enabled())
 	{
-		const bool two_sided_stencil = rsx::method_registers.two_sided_stencil_test_enabled();
+		const bool two_sided_stencil = regs.two_sided_stencil_test_enabled();
 		VkStencilFaceFlags face_flag = (two_sided_stencil) ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FRONT_AND_BACK;
 
 		// One-sided calls set both faces, so the six values below are the state either way
 		const u32 vd1_stencil[6] =
 		{
-			rsx::method_registers.stencil_mask(),
-			rsx::method_registers.stencil_func_mask(),
-			rsx::method_registers.stencil_func_ref(),
-			two_sided_stencil ? rsx::method_registers.back_stencil_mask() : rsx::method_registers.stencil_mask(),
-			two_sided_stencil ? rsx::method_registers.back_stencil_func_mask() : rsx::method_registers.stencil_func_mask(),
-			two_sided_stencil ? rsx::method_registers.back_stencil_func_ref() : rsx::method_registers.stencil_func_ref(),
+			regs.stencil_mask(),
+			regs.stencil_func_mask(),
+			regs.stencil_func_ref(),
+			two_sided_stencil ? regs.back_stencil_mask() : regs.stencil_mask(),
+			two_sided_stencil ? regs.back_stencil_func_mask() : regs.stencil_func_mask(),
+			two_sided_stencil ? regs.back_stencil_func_ref() : regs.stencil_func_ref(),
 		};
 
 		if (!vd1_dyn.stencil_valid || std::memcmp(vd1_dyn.stencil, vd1_stencil, sizeof(vd1_stencil)) != 0)
 		{
-			vkCmdSetStencilWriteMask(*m_current_command_buffer, face_flag, rsx::method_registers.stencil_mask());
-			vkCmdSetStencilCompareMask(*m_current_command_buffer, face_flag, rsx::method_registers.stencil_func_mask());
-			vkCmdSetStencilReference(*m_current_command_buffer, face_flag, rsx::method_registers.stencil_func_ref());
+			vkCmdSetStencilWriteMask(*m_current_command_buffer, face_flag, regs.stencil_mask());
+			vkCmdSetStencilCompareMask(*m_current_command_buffer, face_flag, regs.stencil_func_mask());
+			vkCmdSetStencilReference(*m_current_command_buffer, face_flag, regs.stencil_func_ref());
 
 			if (two_sided_stencil)
 			{
-				vkCmdSetStencilWriteMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, rsx::method_registers.back_stencil_mask());
-				vkCmdSetStencilCompareMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, rsx::method_registers.back_stencil_func_mask());
-				vkCmdSetStencilReference(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, rsx::method_registers.back_stencil_func_ref());
+				vkCmdSetStencilWriteMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, regs.back_stencil_mask());
+				vkCmdSetStencilCompareMask(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, regs.back_stencil_func_mask());
+				vkCmdSetStencilReference(*m_current_command_buffer, VK_STENCIL_FACE_BACK_BIT, regs.back_stencil_func_ref());
 			}
 
 			std::memcpy(vd1_dyn.stencil, vd1_stencil, sizeof(vd1_stencil));
@@ -523,15 +525,15 @@ void VKGSRender::update_draw_state()
 		return;
 	}
 
-	if (rsx::method_registers.poly_offset_fill_enabled())
+	if (regs.poly_offset_fill_enabled())
 	{
 		// offset_bias is the constant factor, multiplied by the implementation factor R
 		// offst_scale is the slope factor, multiplied by the triangle slope factor M
 		// R is implementation dependent and has to be derived empirically for supported implementations.
 		// Lucky for us, only NVIDIA currently supports fixed-point 24-bit depth buffers.
 
-		const auto polygon_offset_scale = rsx::method_registers.poly_offset_scale();
-		auto polygon_offset_bias = rsx::method_registers.poly_offset_bias();
+		const auto polygon_offset_scale = regs.poly_offset_scale();
+		auto polygon_offset_bias = regs.poly_offset_bias();
 
 		if (m_draw_fbo->depth_format() == VK_FORMAT_D24_UNORM_S8_UINT && is_NVIDIA(vk::get_chip_family()))
 		{
@@ -553,17 +555,17 @@ void VKGSRender::update_draw_state()
 	if (m_device->get_depth_bounds_support())
 	{
 		f32 bounds_min, bounds_max;
-		if (rsx::method_registers.depth_bounds_test_enabled())
+		if (regs.depth_bounds_test_enabled())
 		{
 			// Update depth bounds min/max
-			bounds_min = rsx::method_registers.depth_bounds_min();
-			bounds_max = rsx::method_registers.depth_bounds_max();
+			bounds_min = regs.depth_bounds_min();
+			bounds_max = regs.depth_bounds_max();
 		}
 		else
 		{
 			// Avoid special case where min=max and depth bounds (incorrectly) fails
-			bounds_min = std::min(0.f, rsx::method_registers.clip_min());
-			bounds_max = std::max(1.f, rsx::method_registers.clip_max());
+			bounds_min = std::min(0.f, regs.clip_min());
+			bounds_max = std::max(1.f, regs.clip_max());
 		}
 
 		if (!m_device->get_unrestricted_depth_range_support())
@@ -705,6 +707,7 @@ namespace vd1_rung_in
 
 void VKGSRender::load_texture_env()
 {
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	const u32 vd1_rung_tex = vd1_rung_in::s_tex; // vanillad1: X536 LADDER (0, 31 or 32)
 
 	if (vd1::live(vd1::lf::SP31)) // vanillad1: X527.14e TEXU
@@ -816,7 +819,7 @@ void VKGSRender::load_texture_env()
 	// vanillad1: X467.3: with VANILLAD1_AF_WORLD=2 a sampler depends on the draw's depth test: a flip rebuilds them
 	const u32 vd1_af_mode = vd1_af_world_mode();
 	const bool vd1_af_on = vd1_af_mode && !g_cfg.video.strict_rendering_mode && g_cfg.video.anisotropic_level_override > 0;
-	const bool vd1_depth_on = rsx::method_registers.depth_test_enabled();
+	const bool vd1_depth_on = regs.depth_test_enabled();
 	if (vd1_af_on && vd1_af_mode >= 2 && vd1_depth_on != s_vd1_af_last_depth)
 	{
 		s_vd1_af_last_depth = vd1_depth_on;
@@ -837,7 +840,7 @@ void VKGSRender::load_texture_env()
 		}
 
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
-		const auto& tex = rsx::method_registers.fragment_textures[i];
+		const auto& tex = regs.fragment_textures[i];
 		const auto previous_format_class = fs_sampler_state[i]->format_class;
 		const bool vd1_cyc_before = sampler_state->is_cyclic_reference; // vanillad1: X536 merge (the skip test's own change, below)
 
@@ -950,8 +953,8 @@ void VKGSRender::load_texture_env()
 		bool vd1_rm_pre_ok = false; // under 8,192 texels and storable by its bytes (or by its tags, at 4 KiB or more)
 		if (vd1_rm_mode >= 2)
 		{
-			std::memcpy(r9, &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
-			r9[8] = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
+			std::memcpy(r9, &regs.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
+			r9[8] = regs.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
 			// X527.14j: + the fragment program's bx2 read of this unit: stock's sRGB / SNORM view swap (and format_ex) is skipped
 			// when the program expands the unit's reads itself, so the same registers end on another view in another program
 			const u32 flags = (vd1_af_on ? 1u : 0u) | (vd1_af_mode << 1) | (vd1_depth_on ? 0x100u : 0u) |
@@ -1245,8 +1248,8 @@ void VKGSRender::load_texture_env()
 		u32 vd1_regs[9]{};
 		if (vd1_memo_on)
 		{
-			std::memcpy(vd1_regs, &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
-			vd1_regs[8] = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
+			std::memcpy(vd1_regs, &regs.registers[NV4097_SET_TEXTURE_OFFSET + (i * 8)], 8 * sizeof(u32));
+			vd1_regs[8] = regs.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
 			auto& slot = vd1_memo[i];
 			for (u32 n = 0; n < slot.used; n++)
 			{
@@ -1620,7 +1623,7 @@ void VKGSRender::load_texture_env()
 		}
 
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(vs_sampler_state[i].get());
-		const auto& tex = rsx::method_registers.vertex_textures[i];
+		const auto& tex = regs.vertex_textures[i];
 		const auto previous_format_class = sampler_state->format_class;
 
 		if (!(m_samplers_dirty || vd1_blit_sd) && // vanillad1: X536 build 2 texture (SP61): as in the fragment loop
@@ -1633,7 +1636,7 @@ void VKGSRender::load_texture_env()
 		const bool is_sampler_dirty = m_vertex_textures_dirty[i];
 		m_vertex_textures_dirty[i] = false;
 
-		if (!rsx::method_registers.vertex_textures[i].enabled())
+		if (!regs.vertex_textures[i].enabled())
 		{
 			*sampler_state = {};
 			continue;
@@ -1767,6 +1770,7 @@ void VKGSRender::load_texture_env()
 
 bool VKGSRender::bind_texture_env()
 {
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	bool out_of_memory = false;
 
 	for (u32 textures_ref = current_fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
@@ -1786,7 +1790,7 @@ bool VKGSRender::bind_texture_env()
 		vk::image_view* view = nullptr;
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
 
-		if (rsx::method_registers.fragment_textures[i].enabled() &&
+		if (regs.fragment_textures[i].enabled() &&
 			sampler_state->validate())
 		{
 			if (view = sampler_state->image_handle; !view)
@@ -1862,7 +1866,7 @@ bool VKGSRender::bind_texture_env()
 			break;
 		}
 
-		if (!rsx::method_registers.vertex_textures[i].enabled())
+		if (!regs.vertex_textures[i].enabled())
 		{
 			const auto view_type = vk::get_view_type(current_vertex_program.get_texture_dimension(i));
 			m_program->bind_uniform({ *vk::null_image_view(*m_current_command_buffer, view_type), vk::null_sampler() },
@@ -1927,6 +1931,7 @@ bool VKGSRender::bind_texture_env()
 
 bool VKGSRender::bind_interpreter_texture_env()
 {
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	if (current_fp_metadata.referenced_textures_mask == 0)
 	{
 		// Nothing to do
@@ -2031,7 +2036,7 @@ bool VKGSRender::bind_interpreter_texture_env()
 		vk::image_view* view = nullptr;
 		auto sampler_state = static_cast<vk::texture_cache::sampled_image_descriptor*>(fs_sampler_state[i].get());
 
-		auto& tex = rsx::method_registers.fragment_textures[i];
+		auto& tex = regs.fragment_textures[i];
 		if (tex.enabled() && sampler_state->validate())
 		{
 			if (view = sampler_state->image_handle; !view)
@@ -2096,7 +2101,7 @@ bool VKGSRender::bind_interpreter_texture_env()
 template <typename key_type, typename metadata_type>
 static bool vd1_layout_unchanged(key_type& key, const metadata_type& vp_metadata)
 {
-	const auto& regs = rsx::method_registers;
+	const auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	const auto& clause = regs.current_draw_clause;
 
 	if (!vd1::live(vd1::lf::E7) || clause.is_immediate_draw || clause.command == rsx::draw_command::inlined_array)
@@ -2136,7 +2141,8 @@ static bool vd1_layout_unchanged(key_type& key, const metadata_type& vp_metadata
 
 void VKGSRender::emit_geometry(u32 sub_index)
 {
-	auto &draw_call = rsx::method_registers.current_draw_clause;
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
+	auto &draw_call = regs.current_draw_clause;
 	m_profiler.start();
 
 	const rsx::flags32_t vertex_state_mask = rsx::vertex_base_changed | rsx::vertex_arrays_changed;
@@ -2159,7 +2165,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		for (auto& info : m_vertex_layout.interleaved_blocks)
 		{
 			info->vertex_range.second = 0;
-			const auto vertex_base_offset = rsx::method_registers.vertex_data_base_offset();
+			const auto vertex_base_offset = regs.vertex_data_base_offset();
 			info->real_offset_address = rsx::get_address(rsx::get_vertex_offset_from_base(vertex_base_offset, info->base_offset), info->memory_location);
 		}
 	}
@@ -2303,7 +2309,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		else
 		{
 			// Allocate stream layout memory for this batch
-			const u64 alloc_size = rsx::method_registers.current_draw_clause.pass_count() * 168;
+			const u64 alloc_size = regs.current_draw_clause.pass_count() * 168;
 			m_vertex_layout_dynamic_offset = m_vertex_layout_ring_info.alloc<8>(alloc_size);
 		}
 	}
@@ -2483,7 +2489,7 @@ void VKGSRender::emit_geometry(u32 sub_index)
 			if (rsx::FIFO::vd1_flatten_log()) { static u32 s_n = 0; if (s_n++ < 300) rsx_log.notice("vanillad1 inst: passes=%u elements=%u", draw_call.pass_count(), upload_info.vertex_draw_count); } // vanillad1: flatten repeat draws (P8)
 			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, draw_call.pass_count(), 0, 0, first_instance);
 		}
-		else if (rsx::method_registers.current_draw_clause.is_single_draw())
+		else if (regs.current_draw_clause.is_single_draw())
 		{
 			vkCmdDrawIndexed(*m_current_command_buffer, upload_info.vertex_draw_count, 1, 0, 0, first_instance);
 		}
@@ -2563,6 +2569,7 @@ void VKGSRender::begin()
 
 void VKGSRender::end()
 {
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	if (skip_current_frame || !m_graphics_state.test(rsx::rtt_config_valid) || swapchain_unavailable || cond_render_ctrl.disable_rendering())
 	{
 		execute_nop_draw();
@@ -2703,7 +2710,7 @@ void VKGSRender::end()
 			}
 		}
 
-		const auto& r = rsx::method_registers;
+		const auto& r = regs;
 		u32 vd1_gate = rsx::vd1_off::g_none;
 		if (capture_current_frame)
 		{
@@ -2983,7 +2990,7 @@ void VKGSRender::end()
 	// here: a "full" draw is a candidate for a dead hand-over, not a proof.
 	if (vd1::live(vd1::lf::SP2) || vd1::live(vd1::lf::SP3)) [[unlikely]]
 	{
-		const auto& r = rsx::method_registers;
+		const auto& r = regs;
 		const bool vd1_full = m_draw_fbo && !r.blend_enabled() && !r.alpha_test_enabled() && !(r.shader_control() & 0x80u) && /* RSX_SHADER_CONTROL_USES_KIL */
 			!r.depth_test_enabled() && !r.stencil_test_enabled() &&
 			r.color_mask_r(0) && r.color_mask_g(0) && r.color_mask_b(0) && r.color_mask_a(0) &&
@@ -3145,7 +3152,7 @@ void VKGSRender::end()
 	// stock's, so each pass's pipeline dependencies are applied once, in order)
 	vd1_rung_in::s_geo = (vd1_rung >= 61 && vd1_rung <= 64) ? vd1_rung : 0;
 
-	auto& draw_call = rsx::method_registers.current_draw_clause;
+	auto& draw_call = regs.current_draw_clause;
 	draw_call.begin();
 	do
 	{
