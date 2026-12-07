@@ -37,7 +37,7 @@ namespace vd1
 	// the engine's job queue kernel between jobs, 4 in another workload); SP72 = the busy wait before that sleep in us (0 =
 	// at once); SP73 = RSXIDLE, the RSX thread with an empty command stream (RSX/vd1_rsxidle.h: 1 count, N >= 2 also a
 	// timed wait of N us after 32 empty polls; the line "RSXIDLE 10s")
-	// (SP62 is not used here: build 2's texture part 2 was not built; 138 of the 160 flags used)
+	// (SP62 is not used here: build 2's texture part 2 was not built; 139 of the 160 flags used: SP70-SP73 are 135-138)
 
 	enum class lf : u32
 	{
