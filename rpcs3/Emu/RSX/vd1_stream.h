@@ -115,6 +115,15 @@ namespace rsx::vd1_stream
 		u64 tsc_replay = 0;
 		u64 by_kind[32]{};     // tickets by vd1_ticket::event
 		u64 t_last_us = 0;
+
+		// vanillad1: X548.3 s2b: A's building by parts, one ticket in 16 timed (scaled by tickets / timed in the line): the
+		// measure, the ring's reservation (with a back-pressure drain), the registers, the constants, the program and vertex
+		// info, the clause, the marks' clearing and the commit
+		enum part : u32 { pt_measure, pt_reserve, pt_regs, pt_consts, pt_prog, pt_clause, pt_clear, pt_count };
+		u64 sample = 0;        // tickets seen by the sampler (every 16th timed)
+		u64 timed = 0;         // tickets timed by parts
+		u64 tsc_part[pt_count]{};
+		u64 fresh = 0;         // begin tickets whose clause went as the two fresh words
 	};
 
 	inline ring_t g_ring;

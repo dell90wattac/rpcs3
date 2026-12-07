@@ -8,7 +8,7 @@
 //   1 = copy on one thread: at every sync point (a command-side call into back-half code) the marks since the last one become
 //       a ticket with their VALUES (vd1_ticket.h build), put into the stream (vd1_stream.h) and taken at once by B on the same
 //       thread (vd1_ticket.h apply into vd1_halves::g_b_regs). Every back-half read goes to B's copy. The draw's clause rides
-//       the begin and end tickets; B draws and walks its own clause; the command side then replays the clause's barriers
+//       the end ticket (the begin carries the fresh clause as two words, s2b); B draws and walks its own clause; the command side then replays the clause's barriers
 //       into its own file (after_draw), so the global stays what stock has. SP66=2 compares B's file with the global at
 //       every ticket (1: at the flip); SP67 / mode 1: the lines "TICKET 10s" and "STREAM 10s".
 // Switching: 0 -> 1 = a full copy of the global into B's file (registers, program, constants, vertex info, the clause) as
@@ -61,9 +61,13 @@ namespace rsx::vd1_s2
 
 		const rsx_state& live = rsx::method_registers;
 		const u64 t0 = utils::get_tsc();
-		const vd1_ticket::shape_t s = vd1_ticket::measure(live, clause);
+		const vd1_ticket::shape_t s = vd1_ticket::measure(live, clause, kind);
 		auto& ring = vd1_stream::g_ring;
 		u64 t1 = 0;
+
+		// vanillad1: X548.3 s2b: one ticket in 16 timed by parts (the STREAM line's "A's parts")
+		const bool timed = (sc.sample++ & 15) == 0;
+		u64 st[6]{}; // the measure's end, the reservation's end, then build's four stamps
 
 		if (s.total > vd1_stream::ring_words / 2) [[unlikely]]
 		{
@@ -79,6 +83,7 @@ namespace rsx::vd1_s2
 		}
 		else
 		{
+			if (timed) st[0] = utils::get_tsc();
 			u32* out = ring.begin_write(s.total);
 			if (!out) [[unlikely]]
 			{
@@ -87,13 +92,27 @@ namespace rsx::vd1_s2
 				drain();
 				out = ensure(ring.begin_write(s.total));
 			}
+			if (timed) st[1] = utils::get_tsc();
 
-			vd1_ticket::build(out, s, live, kind);
+			vd1_ticket::build(out, s, live, kind, timed ? st + 2 : nullptr);
 			vd1_ticket::clear_marks();
 			ring.commit();
 			sc.high_water = std::max<u64>(sc.high_water, ring.used());
 			t1 = utils::get_tsc();
 			drain();
+
+			if (timed)
+			{
+				using vd1_stream::counters_t;
+				sc.timed++;
+				sc.tsc_part[counters_t::pt_measure] += st[0] - t0;
+				sc.tsc_part[counters_t::pt_reserve] += st[1] - st[0];
+				sc.tsc_part[counters_t::pt_regs] += st[2] - st[1];
+				sc.tsc_part[counters_t::pt_consts] += st[3] - st[2];
+				sc.tsc_part[counters_t::pt_prog] += st[4] - st[3];
+				sc.tsc_part[counters_t::pt_clause] += st[5] - st[4];
+				sc.tsc_part[counters_t::pt_clear] += t1 - st[5];
+			}
 		}
 
 		const u64 t2 = utils::get_tsc();
@@ -102,7 +121,8 @@ namespace rsx::vd1_s2
 		sc.tickets++;
 		sc.words += s.total;
 		sc.words_max = std::max<u64>(sc.words_max, s.total);
-		sc.clauses += s.clause != 0;
+		sc.clauses += s.clause != 0 && !s.fresh;
+		sc.fresh += s.fresh;
 		sc.fulls += s.full;
 		sc.by_kind[static_cast<u32>(kind)]++;
 
@@ -169,11 +189,20 @@ namespace rsx::vd1_s2
 			}
 		}
 
-		rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; tickets %.0f a second (%.1f KB a second, max %llu B; with the clause %llu, full copies %llu, "
-			"oversize %llu); the ring's high water %llu B of %u B; ms a second: A building %.2f + B applying %.2f = %.2f (the mark: under 40), "
-			"A's replay after a draw %.2f (%llu), the check %.2f; stops: ring full %llu; syncs with nothing to carry %llu; tickets by kind:%s",
-			vd1_halves::g_mode, static_cast<f64>(sc.tickets) / secs, static_cast<f64>(sc.words) * 4. / 1024. / secs, sc.words_max * 4, sc.clauses, sc.fulls,
-			sc.oversize, sc.high_water * 4, vd1_stream::ring_words * 4, ms(sc.tsc_build), ms(sc.tsc_apply), ms(sc.tsc_build + sc.tsc_apply),
+		// vanillad1: X548.3 s2b: A's parts, from the timed tickets scaled to all of them
+		using vd1_stream::counters_t;
+		const f64 scale = sc.timed ? static_cast<f64>(sc.tickets) / static_cast<f64>(sc.timed) : 0.;
+		const auto pms = [&](u32 k) { return ms(sc.tsc_part[k]) * scale; };
+
+		rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; tickets %.0f a second (%.1f KB a second, max %llu B; with the whole clause %llu, the begin's "
+			"fresh clause %llu, full copies %llu, oversize %llu); the ring's high water %llu B of %u B; ms a second: A building %.2f + B applying %.2f = "
+			"%.2f (the mark: under 40); A's parts (%llu tickets timed, scaled): measure %.2f, reserve %.2f, registers %.2f, constants %.2f, program and "
+			"vertex info %.2f, clause %.2f, clear and commit %.2f; A's replay after a draw %.2f (%llu), the check %.2f; stops: ring full %llu; syncs "
+			"with nothing to carry %llu; tickets by kind:%s",
+			vd1_halves::g_mode, static_cast<f64>(sc.tickets) / secs, static_cast<f64>(sc.words) * 4. / 1024. / secs, sc.words_max * 4, sc.clauses, sc.fresh,
+			sc.fulls, sc.oversize, sc.high_water * 4, vd1_stream::ring_words * 4, ms(sc.tsc_build), ms(sc.tsc_apply), ms(sc.tsc_build + sc.tsc_apply),
+			sc.timed, pms(counters_t::pt_measure), pms(counters_t::pt_reserve), pms(counters_t::pt_regs), pms(counters_t::pt_consts),
+			pms(counters_t::pt_prog), pms(counters_t::pt_clause), pms(counters_t::pt_clear),
 			ms(sc.tsc_replay), sc.replays, ms(sc.tsc_compare), sc.stop_full, sc.empty_syncs, kinds);
 
 		sc = {};

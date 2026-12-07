@@ -13,7 +13,7 @@
 // vanillad1: X548.3 S2.1 (re/notes/X548.3/s2a_brief.md): with SP80=1 (vd1_split.h, mode 1 "copy on one thread") the marks
 // become real tickets: at each sync point build() writes the marked parts' VALUES (register / value pairs, 16-byte constant
 // slots, the program word range, the vertex-info entries, or the whole file for a full copy; the draw clause for the draw's
-// begin and end) into the stream (vd1_stream.h), and apply() writes them into B's own file. SP66 then compares B's file (not
+// end, the begin's fresh clause as two words since s2b) into the stream (vd1_stream.h), and apply() writes them into B's own file. SP66 then compares B's file (not
 // a shadow) with the live global: 2 at every ticket, 1 at the flip. S1's on_event (the shadow) runs in mode 0 only.
 
 #include "Emu/RSX/rsx_methods.h"
@@ -21,6 +21,7 @@
 #include "Emu/Cell/timers.hpp"
 #include "Emu/vd1_live.h"
 #include "util/logs.hpp"
+#include "util/tsc.hpp"
 #include "util/types.hpp"
 
 #include <algorithm>
@@ -34,10 +35,16 @@ namespace rsx::vd1_ticket
 {
 	inline constexpr u32 reg_count = 0x10000 / 4;
 
+	// vanillad1: X548.3 s2b: the marked registers and constant slots are also kept as lists in marking order (each once: the
+	// bitmaps are the "already listed" test), so a ticket walks what was marked, never the 256-word bitmap; clearing resets
+	// only the bitmap words the lists name. Every bit set in words / slots is in word_list / slot_list.
 	struct marks_t
 	{
 		std::array<u64, reg_count / 64> words{};
 		std::array<u64, 512 / 64> slots{};
+		std::array<u16, reg_count> word_list{}; // the marked registers, first mark first
+		std::array<u16, 512> slot_list{};       // the marked constant slots, first mark first
+		u32 word_n = 0, slot_n = 0;
 		u32 prog_lo = umax, prog_hi = 0; // transform_program words [lo, hi)
 		u32 vinfo = 0;                   // register_vertex_info attributes
 		bool full = false;               // reset / init / load: the whole state
@@ -107,23 +114,53 @@ namespace rsx::vd1_ticket
 		vd1_halves::g_pending.store(true, std::memory_order_relaxed);
 	}
 
+	// vanillad1: X548.3 s2b: only the bitmap words the lists name are reset (a whole bitmap word: all its set bits are listed)
 	inline void clear_marks()
 	{
-		g_marks = {};
+		auto& m = g_marks;
+		for (u32 i = 0; i < m.word_n; ++i)
+		{
+			m.words[m.word_list[i] >> 6] = 0;
+		}
+		for (u32 i = 0; i < m.slot_n; ++i)
+		{
+			m.slots[m.slot_list[i] >> 6] = 0;
+		}
+		m.word_n = 0;
+		m.slot_n = 0;
+		m.prog_lo = umax;
+		m.prog_hi = 0;
+		m.vinfo = 0;
+		m.full = false;
 		vd1_halves::g_pending.store(false, std::memory_order_relaxed);
 	}
 
 	inline void mark_word(u32 reg)
 	{
-		g_marks.words[(reg >> 6) & (reg_count / 64 - 1)] |= 1ull << (reg & 63);
+		auto& m = g_marks;
+		const u32 r = reg & (reg_count - 1); // the same word and bit as S1's (reg >> 6) & 255, reg & 63
+		u64& w = m.words[r >> 6];
+		const u64 bit = 1ull << (r & 63);
+		if (!(w & bit))
+		{
+			w |= bit;
+			m.word_list[m.word_n++] = static_cast<u16>(r);
+		}
 		note_pending();
 	}
 
 	inline void mark_slots(u32 first, u32 count)
 	{
+		auto& m = g_marks;
 		for (u32 s = first, e = std::min<u32>(first + count, 512); s < e; ++s)
 		{
-			g_marks.slots[s >> 6] |= 1ull << (s & 63);
+			u64& w = m.slots[s >> 6];
+			const u64 bit = 1ull << (s & 63);
+			if (!(w & bit))
+			{
+				w |= bit;
+				m.slot_list[m.slot_n++] = static_cast<u16>(s);
+			}
 		}
 		note_pending();
 	}
@@ -269,9 +306,7 @@ namespace rsx::vd1_ticket
 		c.events++;
 		(kind == event::begin ? c.ev_begin : kind == event::end ? c.ev_end : c.ev_flip)++;
 
-		u64 words = 0, slots = 0;
-		for (u64 w : m.words) words += std::popcount(w);
-		for (u64 s : m.slots) slots += std::popcount(s);
+		const u64 words = m.word_n, slots = m.slot_n; // vanillad1: X548.3 s2b: the lists (S1 counted the bitmaps' bits: the same)
 		const u64 progw = m.prog_hi > m.prog_lo ? m.prog_hi - m.prog_lo : 0;
 		const u64 vinfo = std::popcount(m.vinfo);
 		const u64 bytes = m.full ? sizeof(shadow_t) : 24 + words * 8 + slots * 16 + progw * 4 + vinfo * sizeof(register_vertex_data_info);
@@ -287,21 +322,15 @@ namespace rsx::vd1_ticket
 			else
 			{
 				// The ticket applied: only what the marks name moves from the live state into the shadow
-				for (u32 i = 0; i < reg_count / 64; ++i)
+				for (u32 i = 0; i < m.word_n; ++i)
 				{
-					for (u64 w = m.words[i]; w; w &= w - 1)
-					{
-						const u32 r = i * 64 + std::countr_zero(w);
-						g_shadow.registers[r] = live.registers[r];
-					}
+					const u32 r = m.word_list[i];
+					g_shadow.registers[r] = live.registers[r];
 				}
-				for (u32 i = 0; i < 512 / 64; ++i)
+				for (u32 i = 0; i < m.slot_n; ++i)
 				{
-					for (u64 w = m.slots[i]; w; w &= w - 1)
-					{
-						const u32 s = i * 64 + std::countr_zero(w);
-						std::memcpy(g_shadow.transform_constants[s], live.transform_constants[s], 16);
-					}
+					const u32 s = m.slot_list[i];
+					std::memcpy(g_shadow.transform_constants[s], live.transform_constants[s], 16);
 				}
 				if (progw)
 				{
@@ -341,19 +370,24 @@ namespace rsx::vd1_ticket
 	//   full: registers (16,384 words), transform_program (2,176), transform_constants (2,048), 16 vertex-info entries
 	//   marked: (register, value) pairs, (slot, 4 words) per slot, the program words [offset, offset + n), the vertex-info
 	//   entries in attribute order; the clause: draw_clause::vd1_pack.
+	// vanillad1: X548.3 s2b: the pairs and slots in marking order (the lists; each once, so the order changes nothing). The
+	// begin ticket's clause is the fresh one reset() left (flag 4: two words, draw_clause::vd1_pack_fresh: the primitive and
+	// the two flags reset() keeps; B runs the same reset()); the whole clause only rides the end, abort and full-copy tickets
+	// (or a begin whose clause is not fresh, never seen: vd1_fresh() decides).
 	inline constexpr u32 hdr_words = 8;
 	inline constexpr u32 vinfo_words = static_cast<u32>((sizeof(register_vertex_data_info) + 3) / 4);
 	inline constexpr u32 prog_words = max_vertex_program_instructions * 4;
-	inline constexpr u32 flag_full = 1, flag_clause = 2;
+	inline constexpr u32 flag_full = 1, flag_clause = 2, flag_fresh = 4;
 
 	struct shape_t
 	{
 		u32 regs = 0, slots = 0, prog_lo = 0, prog_n = 0, vinfo_mask = 0, vinfo = 0, clause = 0, total = 0;
 		bool full = false;
+		bool fresh = false; // the clause section is the begin's two words
 	};
 
 	// The ticket the current marks make (its size known before a word is written)
-	inline shape_t measure(const rsx_state& live, bool with_clause)
+	inline shape_t measure(const rsx_state& live, bool with_clause, event kind)
 	{
 		const auto& m = g_marks;
 		shape_t s{};
@@ -366,8 +400,8 @@ namespace rsx::vd1_ticket
 		}
 		else
 		{
-			for (u64 w : m.words) s.regs += static_cast<u32>(std::popcount(w));
-			for (u64 w : m.slots) s.slots += static_cast<u32>(std::popcount(w));
+			s.regs = m.word_n;
+			s.slots = m.slot_n;
 			if (m.prog_hi > m.prog_lo)
 			{
 				s.prog_lo = m.prog_lo;
@@ -379,18 +413,21 @@ namespace rsx::vd1_ticket
 		}
 		if (with_clause)
 		{
-			s.clause = live.current_draw_clause.vd1_pack_words();
+			s.fresh = kind == event::begin && live.current_draw_clause.vd1_fresh();
+			s.clause = s.fresh ? draw_clause::vd1_fresh_words : live.current_draw_clause.vd1_pack_words();
 			s.total += s.clause;
 		}
 		return s;
 	}
 
 	// The values, read from the live file now (the ticket never reads the live file again)
-	inline void build(u32* out, const shape_t& s, const rsx_state& live, event kind)
+	// vanillad1: X548.3 s2b: stamps (null = none): the TSC after the registers, the constants, the program and vertex info,
+	// and the clause (vd1_split.h times one ticket in 16 by parts)
+	inline void build(u32* out, const shape_t& s, const rsx_state& live, event kind, u64* stamps = nullptr)
 	{
 		const auto& m = g_marks;
 		out[0] = s.total;
-		out[1] = static_cast<u32>(kind) | (((s.full ? flag_full : 0u) | (s.clause ? flag_clause : 0u)) << 16);
+		out[1] = static_cast<u32>(kind) | (((s.full ? flag_full : 0u) | (s.clause ? flag_clause : 0u) | (s.fresh ? flag_fresh : 0u)) << 16);
 		out[2] = s.regs;
 		out[3] = s.slots;
 		out[4] = s.prog_lo;
@@ -403,6 +440,7 @@ namespace rsx::vd1_ticket
 		{
 			std::memcpy(p, live.registers.data(), reg_count * 4);
 			p += reg_count;
+			if (stamps) stamps[0] = utils::get_tsc();
 			std::memcpy(p, live.transform_program.data(), prog_words * 4);
 			p += prog_words;
 			std::memcpy(p, live.transform_constants.data(), 512 * 16);
@@ -412,28 +450,28 @@ namespace rsx::vd1_ticket
 				std::memcpy(p, &live.register_vertex_info[a], sizeof(register_vertex_data_info));
 				p += vinfo_words;
 			}
+			if (stamps) stamps[1] = stamps[2] = utils::get_tsc(); // a full copy (the switch only): the rest booked as constants
 		}
 		else
 		{
-			for (u32 i = 0; i < reg_count / 64; ++i)
+			const u16* const wl = m.word_list.data();
+			for (u32 i = 0; i < s.regs; ++i)
 			{
-				for (u64 w = m.words[i]; w; w &= w - 1)
-				{
-					const u32 r = i * 64 + std::countr_zero(w);
-					*p++ = r;
-					*p++ = live.registers[r];
-				}
+				const u32 r = wl[i];
+				p[0] = r;
+				p[1] = live.registers[r];
+				p += 2;
 			}
-			for (u32 i = 0; i < 512 / 64; ++i)
+			if (stamps) stamps[0] = utils::get_tsc();
+			const u16* const sll = m.slot_list.data();
+			for (u32 i = 0; i < s.slots; ++i)
 			{
-				for (u64 w = m.slots[i]; w; w &= w - 1)
-				{
-					const u32 sl = i * 64 + std::countr_zero(w);
-					*p++ = sl;
-					std::memcpy(p, live.transform_constants[sl], 16);
-					p += 4;
-				}
+				const u32 sl = sll[i];
+				*p++ = sl;
+				std::memcpy(p, live.transform_constants[sl], 16);
+				p += 4;
 			}
+			if (stamps) stamps[1] = utils::get_tsc();
 			if (s.prog_n)
 			{
 				std::memcpy(p, &live.transform_program[s.prog_lo], s.prog_n * 4);
@@ -444,12 +482,14 @@ namespace rsx::vd1_ticket
 				std::memcpy(p, &live.register_vertex_info[std::countr_zero(v)], sizeof(register_vertex_data_info));
 				p += vinfo_words;
 			}
+			if (stamps) stamps[2] = utils::get_tsc();
 		}
 
 		if (s.clause)
 		{
-			p = live.current_draw_clause.vd1_pack(p);
+			p = s.fresh ? live.current_draw_clause.vd1_pack_fresh(p) : live.current_draw_clause.vd1_pack(p);
 		}
+		if (stamps) stamps[3] = utils::get_tsc();
 
 		ensure(p == out + s.total);
 	}
@@ -499,7 +539,7 @@ namespace rsx::vd1_ticket
 
 		if (flags & flag_clause)
 		{
-			p = dst.current_draw_clause.vd1_unpack(p);
+			p = (flags & flag_fresh) ? dst.current_draw_clause.vd1_unpack_fresh(p) : dst.current_draw_clause.vd1_unpack(p);
 		}
 
 		ensure(p == t + t[0]);

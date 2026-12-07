@@ -285,6 +285,31 @@ namespace rsx
 		return in;
 	}
 
+	// vanillad1: X548.3 s2b: the begin ticket's clause (draw_call.hpp)
+	bool draw_clause::vd1_fresh() const
+	{
+		return draw_command_ranges.empty() && draw_command_barriers.empty() && inline_vertex_array.empty() && vd1_constant_store.empty() &&
+			current_range_index == ~0u && last_execution_barrier_index == 0 && draw_command_barrier_mask == 0 &&
+			command == draw_command::none && !primitive_barrier_enable && !is_trivial_instanced_draw && !vd1_dmerge &&
+			is_disjoint_primitive == is_primitive_disjointed(primitive);
+	}
+
+	u32* draw_clause::vd1_pack_fresh(u32* out) const
+	{
+		out[0] = static_cast<u32>(primitive);
+		out[1] = u32{is_immediate_draw} | (u32{is_rendering} << 1);
+		return out + vd1_fresh_words;
+	}
+
+	const u32* draw_clause::vd1_unpack_fresh(const u32* in)
+	{
+		reset(static_cast<primitive_type>(in[0]));
+		is_immediate_draw = (in[1] & 1) != 0;
+		is_rendering = (in[1] & 2) != 0;
+		current_barrier_it = draw_command_barriers.begin(); // as vd1_unpack (reset() leaves the iterator alone)
+		return in + vd1_fresh_words;
+	}
+
 	void draw_clause::vd1_replay_registers(context* ctx)
 	{
 		// An instance config makes batch_decode write the register file only (its notify returns true: no

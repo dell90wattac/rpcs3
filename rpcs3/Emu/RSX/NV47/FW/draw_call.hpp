@@ -328,6 +328,15 @@ namespace rsx
 		u32* vd1_pack(u32* out) const;
 		const u32* vd1_unpack(const u32* in);
 
+		// vanillad1: X548.3 s2b: the begin ticket's clause. vd1_fresh(): the clause is as reset() just left it (no range, barrier,
+		// inline word or constant copy; every field reset() sets at its reset value); then two words carry it: the primitive and
+		// the two flags reset() leaves alone (is_immediate_draw, is_rendering). vd1_unpack_fresh runs the same reset() on B's
+		// clause, sets those two flags and B's barrier iterator, as vd1_unpack did with the whole (empty) clause.
+		static constexpr u32 vd1_fresh_words = 2;
+		bool vd1_fresh() const;
+		u32* vd1_pack_fresh(u32* out) const;
+		const u32* vd1_unpack_fresh(const u32* in);
+
 		// vanillad1: X548.3 S2.1: the command side's own file after B drew this clause on its copy (q1's "one rule": the next
 		// handlers read the replayed values). Stock's walk (execute_nop_draw's begin / execute / next, then post_execute_cleanup's
 		// dangling barrier) with the register writes only: no constant upload (a B act), and the clause left as stock's draw
