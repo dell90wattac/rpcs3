@@ -4485,8 +4485,12 @@ namespace vd1_jq
 	constexpr u32 out_cells = static_cast<u32>(op_count) * static_cast<u32>(oh_count);
 	static atomic_t<u64> s_out_n[out_cells]{}, s_out_t[out_cells]{};
 	static atomic_t<u64> s_out_wid[out_wids]{}, s_out_gap[2]{}, s_out_slp[2]{}, s_out_w[ow_count]{};
-	static atomic_t<u32> s_out_laddr[out_glines]{}, s_out_lpc[out_glines]{}, s_out_lplace[out_glines]{};
+	// The busy lines: a slot's key is (window generation << 32) | line, so each window ranks its own lines and a slot of an
+	// older window is free to take (a flush racing the print can misplace at most its own 20 ms); the last slot is "the rest"
+	static atomic_t<u64> s_out_lkey[out_glines]{};
+	static atomic_t<u32> s_out_lpc[out_glines]{}, s_out_lplace[out_glines]{};
 	static atomic_t<u64> s_out_lt[out_glines]{};
+	static atomic_t<u32> s_out_lgen{1};
 	static atomic_t<u64> s_out_last_us{0}, s_out_active_us{0};
 	static atomic_t<u32> s_out_window{1}, s_out_threads{0};
 
@@ -4763,13 +4767,15 @@ namespace vd1_jq
 		{
 			if (!t_o.l_t[i]) continue;
 
+			const u64 gen = s_out_lgen.load();
+			const u64 key = gen << 32 | t_o.l_addr[i];
 			u32 k = 0;
 
 			for (; k < out_glines - 1; k++)
 			{
-				const u32 have = s_out_laddr[k].load();
+				const u64 have = s_out_lkey[k].load();
 
-				if (have == t_o.l_addr[i] || (!have && (s_out_laddr[k].compare_and_swap_test(0, t_o.l_addr[i]) || s_out_laddr[k].load() == t_o.l_addr[i])))
+				if (have == key || ((have >> 32) != gen && (s_out_lkey[k].compare_and_swap_test(have, key) || s_out_lkey[k].load() == key)))
 				{
 					break;
 				}
@@ -4793,7 +4799,7 @@ namespace vd1_jq
 			for (auto& v : s_out_slp) v.release(0);
 			for (auto& v : s_out_w) v.release(0);
 			for (auto& v : s_out_lt) v.release(0);
-			for (auto& v : s_out_laddr) v.release(0);
+			s_out_lgen++;
 			s_out_threads.release(0);
 			s_out_window++;
 			s_out_last_us.release(now_us);
@@ -4880,13 +4886,18 @@ namespace vd1_jq
 			u64 t;
 		};
 
-		// The slots keep their lines from window to window (clearing them here raced with the threads' flushes: a slot
-		// kept its time and lost its address); only the 2-s reset above empties them. The last slot is "the rest".
+		// This window's slots (their key carries its generation); a slot of an older window only drops what reached it late.
+		// Clearing the addresses here instead raced with the threads' flushes (a slot kept its time and lost its address);
+		// keeping them across windows filled the slots for good (the job code spins on more than 31 lines in a session).
+		const u64 lgen = s_out_lgen.fetch_add(1);
 		line_row rows[out_glines]{};
 
 		for (u32 k = 0; k < out_glines; k++)
 		{
-			rows[k] = {k, s_out_laddr[k].load(), s_out_lpc[k].load(), s_out_lplace[k].load(), s_out_lt[k].exchange(0)};
+			const u64 key = s_out_lkey[k].load();
+			const u64 t = s_out_lt[k].exchange(0);
+			const bool mine = k == out_glines - 1 || (key >> 32) == lgen;
+			rows[k] = {k, static_cast<u32>(key), s_out_lpc[k].load(), s_out_lplace[k].load(), mine ? t : 0};
 		}
 
 		std::sort(rows, rows + out_glines, [](const line_row& a, const line_row& b) { return a.t > b.t; });
