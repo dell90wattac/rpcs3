@@ -4,6 +4,7 @@
 #include "VKGSRender.h"
 #include "../Common/BufferUtils.h"
 #include "../rsx_methods.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1 G1: rsx::back_regs()
 #include "../vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 #include "../vd1_offscreen.h" // vanillad1: X527.21 OFFSCREEN (SP48)
 #include "vkutils/buffer_object.h"
@@ -377,9 +378,10 @@ namespace
 
 		vertex_input_state operator()(const rsx::draw_array_command& /*command*/)
 		{
-			const auto [prims, primitives_emulated] = vk::get_appropriate_topology(rsx::method_registers.current_draw_clause.primitive);
-			const u32 vertex_count = rsx::method_registers.current_draw_clause.get_elements_count();
-			const u32 min_index = rsx::method_registers.current_draw_clause.min_index();
+			auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
+			const auto [prims, primitives_emulated] = vk::get_appropriate_topology(regs.current_draw_clause.primitive);
+			const u32 vertex_count = regs.current_draw_clause.get_elements_count();
+			const u32 min_index = regs.current_draw_clause.min_index();
 			const u32 max_index = (min_index + vertex_count) - 1;
 
 			if (primitives_emulated)
@@ -388,7 +390,7 @@ namespace
 				std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info;
 
 				std::tie(index_count, index_info) =
-					generate_emulating_index_buffer(rsx::method_registers.current_draw_clause,
+					generate_emulating_index_buffer(regs.current_draw_clause,
 						vertex_count, m_index_buffer_ring_info);
 
 				return{ prims, false, min_index, max_index, index_count, 0, index_info };
@@ -399,35 +401,36 @@ namespace
 
 		vertex_input_state operator()(const rsx::draw_indexed_array_command& command)
 		{
-			auto primitive = rsx::method_registers.current_draw_clause.primitive;
+			auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
+			auto primitive = regs.current_draw_clause.primitive;
 			const auto [prims, primitives_emulated] = vk::get_appropriate_topology(primitive);
-			const bool emulate_restart = rsx::method_registers.restart_index_enabled() && vk::emulate_primitive_restart(primitive);
+			const bool emulate_restart = regs.restart_index_enabled() && vk::emulate_primitive_restart(primitive);
 
-			rsx::index_array_type index_type = rsx::method_registers.current_draw_clause.is_immediate_draw ?
+			rsx::index_array_type index_type = regs.current_draw_clause.is_immediate_draw ?
 				rsx::index_array_type::u32 :
-				rsx::method_registers.index_type();
+				regs.index_type();
 
 			u32 type_size = get_index_type_size(index_type);
 
-			u32 index_count = rsx::method_registers.current_draw_clause.get_elements_count();
+			u32 index_count = regs.current_draw_clause.get_elements_count();
 			if (primitives_emulated)
-				index_count = get_index_count(rsx::method_registers.current_draw_clause.primitive, index_count);
+				index_count = get_index_count(regs.current_draw_clause.primitive, index_count);
 			u32 upload_size = index_count * type_size;
 
 			if (emulate_restart) upload_size *= 2;
 
 			// vanillad1: X527.15 SP23=3/4: an unchanged index array's converted list from the slot buffer (=3), or the check (=4)
 			vd1_ix_state vd1_ix{};
-			if (!rsx::method_registers.current_draw_clause.is_immediate_draw && command.raw_index_buffer.size() >= 8)
+			if (!regs.current_draw_clause.is_immediate_draw && command.raw_index_buffer.size() >= 8)
 			{
 				u64 vd1_off = 0;
 				u32 vd1_min = 0, vd1_max = 0, vd1_count = 0;
 				vd1_ix.type_size = type_size;
-				if (vd1_ix_begin(vd1_ix, command.raw_index_buffer, index_type, primitive, rsx::method_registers.restart_index_enabled(), emulate_restart,
-					rsx::method_registers.restart_index(), vd1_off, vd1_min, vd1_max, vd1_count))
+				if (vd1_ix_begin(vd1_ix, command.raw_index_buffer, index_type, primitive, regs.restart_index_enabled(), emulate_restart,
+					regs.restart_index(), vd1_off, vd1_min, vd1_max, vd1_count))
 				{
 					vd1_off_index_note(command.raw_index_buffer, vd1_min, vd1_max); // vanillad1: X527.21 OFFSCREEN
-					return {prims, true, vd1_min, vd1_max, vd1_count, rsx::method_registers.vertex_data_base_index(),
+					return {prims, true, vd1_min, vd1_max, vd1_count, regs.vertex_data_base_index(),
 						std::make_tuple(VkDeviceSize{vd1_off}, vk::get_index_type(index_type))};
 				}
 
@@ -452,7 +455,7 @@ namespace
 						{
 							const rsx::vd1_split::scoped_tsc vd1_split_t(rsx::vd1_split::field_if_on(rsx::vd1_split::ctr().index_tsc)); // vanillad1: X527.18 SPLIT
 							std::tie(mn, mx, cnt) = write_index_array_data_to_buffer(vd1_dst, command.raw_index_buffer, index_type, primitive,
-								rsx::method_registers.restart_index_enabled(), rsx::method_registers.restart_index(),
+								regs.restart_index_enabled(), regs.restart_index(),
 								[](auto prim) { return !vk::is_primitive_native(prim); });
 						}
 
@@ -471,7 +474,7 @@ namespace
 
 						vd1_off_index_note(command.raw_index_buffer, mn, mx); // vanillad1: X527.21 OFFSCREEN
 						const u64 off = vd1_ix_finish(vd1_ix, mn, mx, cnt);
-						return {prims, true, mn, mx, cnt, rsx::method_registers.vertex_data_base_index(),
+						return {prims, true, mn, mx, cnt, regs.vertex_data_base_index(),
 							std::make_tuple(VkDeviceSize{off}, vk::get_index_type(index_type))};
 					}
 				}
@@ -480,11 +483,11 @@ namespace
 			// vanillad1: index cache (X302)
 			const auto& vd1_src = command.raw_index_buffer;
 			const bool vd1_ixc = vd1::live(vd1::lf::IXC) != 0; // X301 p24
-			const bool vd1_cacheable = (vd1::live(vd1::lf::E9) || vd1_ixc) && vd1_src.size() >= 8 && !rsx::method_registers.current_draw_clause.is_immediate_draw;
+			const bool vd1_cacheable = (vd1::live(vd1::lf::E9) || vd1_ixc) && vd1_src.size() >= 8 && !regs.current_draw_clause.is_immediate_draw;
 			u64 vd1_hash = 0;
 			const u32 vd1_key_bits = static_cast<u32>(index_type) | (static_cast<u32>(primitive) << 8) |
-				(rsx::method_registers.restart_index_enabled() ? (1u << 16) : 0u) | (emulate_restart ? (1u << 17) : 0u);
-			const u32 vd1_restart_index = rsx::method_registers.restart_index();
+				(regs.restart_index_enabled() ? (1u << 16) : 0u) | (emulate_restart ? (1u << 17) : 0u);
+			const u32 vd1_restart_index = regs.restart_index();
 			const u64 vd1_key = (reinterpret_cast<u64>(vd1_src.data()) * 0x9E3779B97F4A7C15ull) ^ (u64{upload_size} << 32) ^ vd1_key_bits;
 			u64 vd1_first8 = 0, vd1_last8 = 0;
 
@@ -511,7 +514,7 @@ namespace
 						if (vd1::live(vd1::lf::SP22)) g_vd1_vx.idx_draws++, g_vd1_vx.idx_hits++; // vanillad1: X527.15 SP22
 						std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info =
 							std::make_tuple(e.offset, vk::get_index_type(index_type));
-						return {prims, true, e.min_index, e.max_index, e.index_count, rsx::method_registers.vertex_data_base_index(), index_info};
+						return {prims, true, e.min_index, e.max_index, e.index_count, regs.vertex_data_base_index(), index_info};
 					}
 				}
 			}
@@ -544,9 +547,9 @@ namespace
 			std::tie(min_index, max_index, index_count) = write_index_array_data_to_buffer(
 				dst,
 				command.raw_index_buffer, index_type,
-				rsx::method_registers.current_draw_clause.primitive,
-				rsx::method_registers.restart_index_enabled(),
-				rsx::method_registers.restart_index(),
+				regs.current_draw_clause.primitive,
+				regs.restart_index_enabled(),
+				regs.restart_index(),
 				[](auto prim) { return !vk::is_primitive_native(prim); });
 			}
 			if (vd1_cnt)
@@ -593,21 +596,22 @@ namespace
 			std::optional<std::tuple<VkDeviceSize, VkIndexType>> index_info =
 				std::make_tuple(offset_in_index_buffer, vk::get_index_type(index_type));
 
-			if (!rsx::method_registers.current_draw_clause.is_immediate_draw)
+			if (!regs.current_draw_clause.is_immediate_draw)
 			{
 				vd1_off_index_note(command.raw_index_buffer, min_index, max_index); // vanillad1: X527.21 OFFSCREEN
 			}
 
-			const auto index_offset = rsx::method_registers.vertex_data_base_index();
+			const auto index_offset = regs.vertex_data_base_index();
 			return {prims, true, min_index, max_index, index_count, index_offset, index_info};
 		}
 
 		vertex_input_state operator()(const rsx::draw_inlined_array& /*command*/)
 		{
-			auto &draw_clause = rsx::method_registers.current_draw_clause;
+			auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
+			auto &draw_clause = regs.current_draw_clause;
 			const auto [prims, primitives_emulated] = vk::get_appropriate_topology(draw_clause.primitive);
 
-			const auto stream_length = rsx::method_registers.current_draw_clause.inline_vertex_array.size();
+			const auto stream_length = regs.current_draw_clause.inline_vertex_array.size();
 			const u32 vertex_count = u32(stream_length * sizeof(u32)) / m_vertex_layout.interleaved_blocks[0]->attribute_stride;
 
 			if (!primitives_emulated)
@@ -1746,7 +1750,7 @@ bool vd1_off_draw(u32 mode, u32 gate, bool depth_only, vk::texture_cache& tc, co
 	st.draws++;
 	g_vd1_off_ix_pending.valid = false;
 
-	const auto& regs = rsx::method_registers;
+	const auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	const auto& prog = rsx::vd1_off::current_program(regs.transform_program.data(), regs.transform_program_start());
 	st.by_verdict[prog.verdict]++;
 	if (prog.verdict != rsx::vd1_off::v_proven)
@@ -2077,6 +2081,7 @@ void vd1_purge_upload_caches()
 
 vk::vertex_upload_info VKGSRender::upload_vertex_data()
 {
+	auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G1: the back half's register file
 	// vanillad1: X301 p24: a changed heap moves every ring offset the caches hold (X302's per-frame ones too): none survives
 	if (vk::test_status_interrupt(vk::heap_changed))
 	{
@@ -2100,7 +2105,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	g_vd1_ix_bind = false;
 
 	draw_command_visitor visitor(m_index_buffer_ring_info, m_vertex_layout);
-	auto result = std::visit(visitor, m_draw_processor.get_draw_command(rsx::method_registers));
+	auto result = std::visit(visitor, m_draw_processor.get_draw_command(regs));
 
 	m_vd1_ix_buffer = (g_vd1_ix_bind && g_vd1_vx_buf) ? g_vd1_vx_buf->value : VK_NULL_HANDLE;
 	g_vd1_ix_bind = false;
@@ -2111,7 +2116,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 
 	if (result.index_rebase)
 	{
-		vertex_base = rsx::get_index_from_base(vertex_base, rsx::method_registers.vertex_data_base_index());
+		vertex_base = rsx::get_index_from_base(vertex_base, regs.vertex_data_base_index());
 		index_base = result.min_index;
 	}
 
@@ -2123,8 +2128,8 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 	// vanillad1: X527.15 SP24: an unchanged block's bytes from our slot buffer (=1), or the check beside the stock copy (=2)
 	m_vd1_vx_bind = nullptr;
 	if (const u32 vd1_vx_mode = vd1::live(vd1::lf::SP24); vd1_vx_mode && required.first > 0 &&
-		rsx::method_registers.current_draw_clause.command != rsx::draw_command::inlined_array &&
-		!rsx::method_registers.current_draw_clause.is_immediate_draw)
+		regs.current_draw_clause.command != rsx::draw_command::inlined_array &&
+		!regs.current_draw_clause.is_immediate_draw)
 	{
 		if (const u32 vd1_slot = vd1_vx_draw(vd1_vx_mode, m_texture_cache, m_draw_processor, *m_device, m_texbuffer_view_size,
 				m_vertex_layout, vertex_base, vertex_count, required.first);
@@ -2161,7 +2166,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		}
 
 		if (!vd1_vxc && m_vertex_layout.interleaved_blocks.size() == 1 &&
-			rsx::method_registers.current_draw_clause.command != rsx::draw_command::inlined_array)
+			regs.current_draw_clause.command != rsx::draw_command::inlined_array)
 		{
 			const auto data_offset = (vertex_base * m_vertex_layout.interleaved_blocks[0]->attribute_stride);
 			storage_address = m_vertex_layout.interleaved_blocks[0]->real_offset_address + data_offset;
@@ -2180,7 +2185,7 @@ vk::vertex_upload_info VKGSRender::upload_vertex_data()
 		}
 		else if (const usz vd1_blocks = m_vertex_layout.interleaved_blocks.size();
 			(vd1::live(vd1::lf::E10) || vd1_vxc) && vd1_blocks > (vd1_vxc ? 0u : 1u) && vd1_blocks <= 4 && required.first >= 8 &&
-			rsx::method_registers.current_draw_clause.command != rsx::draw_command::inlined_array)
+			regs.current_draw_clause.command != rsx::draw_command::inlined_array)
 		{
 			vd1_entry.count = static_cast<u32>(vd1_blocks);
 			vd1_entry.length = required.first;
