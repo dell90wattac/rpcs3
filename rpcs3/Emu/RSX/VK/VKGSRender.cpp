@@ -4838,10 +4838,21 @@ void VKGSRender::vd1_subn_on_submit()
 	if (!s.last_ms) { s.last_ms = now; return; }
 	if (now - s.last_ms < 10000) return;
 	auto& pm = m_prog_buffer->m_vd1_pmemo_stats; // vanillad1: X527 PMEMO
-	rsx_log.notice("vanillad1: LBLSUB 10s: SP69=%u early submits %u, skipped (under 32 draws pending) %u, frames with a label %u, "
-		"the label at draw %u of its frame (the last frame's)", vd1::live(vd1::lf::SP69), m_vd1_lbl_by_label, m_vd1_lbl_small,
-		m_vd1_lbl_frames, m_vd1_lbl_draws); // vanillad1: X548.3 build W
-	m_vd1_lbl_by_label = m_vd1_lbl_small = m_vd1_lbl_frames = 0;
+	{
+		// vanillad1: X548.3 build W: the label's draw index frame to frame: min / p50 / p90 / max of |change| and how often it
+		// moved by more than K (the prediction would miss)
+		const u32 n = m_vd1_lbl_diff_n, k = vd1::live(vd1::lf::SP69);
+		std::sort(m_vd1_lbl_diff.begin(), m_vd1_lbl_diff.begin() + n);
+		u32 over_k = 0;
+		for (u32 i = 0; i < n; i++) over_k += m_vd1_lbl_diff[i] > k ? 1u : 0u;
+		const auto q = [&](u32 pct) { return n ? m_vd1_lbl_diff[std::min(n - 1, n * pct / 100)] : 0u; };
+		rsx_log.notice("vanillad1: LBLSUB 10s: SP69=%u early submits %u, skipped (under 32 draws pending) %u, frames with a label %u, "
+			"the label at draw %u of its frame (the last frame's); its change frame to frame (%u frames): min %u p50 %u p90 %u max %u, "
+			"over K %u", k, m_vd1_lbl_by_label, m_vd1_lbl_small, m_vd1_lbl_frames, m_vd1_lbl_draws, n, n ? m_vd1_lbl_diff[0] : 0u,
+			q(50), q(90), n ? m_vd1_lbl_diff[n - 1] : 0u, over_k);
+		m_vd1_lbl_by_label = m_vd1_lbl_small = m_vd1_lbl_frames = 0;
+		m_vd1_lbl_diff_n = 0;
+	}
 	rsx_log.notice("vanillad1: subn 10s: SUBN=%u primary submits %u (by SUBN %u, empty %u), draws %llu, max %u a submit; "
 		"submits with 1-15 draws %u, 16-63 %u, 64-255 %u, 256-1023 %u, 1024+ %u; PMEMO=%u hits %u misses %u bad %u; CFDROP=%u commit flushes %u dropped %u",
 		vd1::live(vd1::lf::SUBN), s.submits, s.by_subn, s.empty, s.draws, s.max_draws, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.hist[4],

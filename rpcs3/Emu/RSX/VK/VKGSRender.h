@@ -536,6 +536,9 @@ protected:
 	u32 m_vd1_frame_draws = 0, m_vd1_lbl_draws_now = 0, m_vd1_lbl_draws = 0;
 	bool m_vd1_lbl_seen = false, m_vd1_lbl_early_done = false;
 	u32 m_vd1_lbl_by_label = 0, m_vd1_lbl_small = 0, m_vd1_lbl_frames = 0;
+	// vanillad1: X548.3 build W (the lead): how steady the label's draw index is frame to frame (|this - the last frame's|)
+	std::array<u32, 1024> m_vd1_lbl_diff{};
+	u32 m_vd1_lbl_diff_n = 0;
 	bool m_vd1_cfdrop_clear = false; // vanillad1: X527 CFDROP: this init_buffers comes from a full-surface depth clear
 	u64 m_vd1_last_submit_us = 0;
 	void vd1_subn_on_submit();

@@ -557,6 +557,10 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 void VKGSRender::flip(const rsx::display_flip_info_t& info)
 {
 	// vanillad1: X548.3 build W SP69: the label's draw count carried to the next frame; the frame's counts reset
+	if (m_vd1_lbl_seen && m_vd1_lbl_draws && m_vd1_lbl_diff_n < m_vd1_lbl_diff.size()) // vanillad1: X548.3 build W
+	{
+		m_vd1_lbl_diff[m_vd1_lbl_diff_n++] = m_vd1_lbl_draws_now > m_vd1_lbl_draws ? m_vd1_lbl_draws_now - m_vd1_lbl_draws : m_vd1_lbl_draws - m_vd1_lbl_draws_now;
+	}
 	m_vd1_lbl_draws = m_vd1_lbl_seen ? m_vd1_lbl_draws_now : 0;
 	m_vd1_lbl_frames += m_vd1_lbl_seen ? 1u : 0u;
 	m_vd1_lbl_seen = false;
