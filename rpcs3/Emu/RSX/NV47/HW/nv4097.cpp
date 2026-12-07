@@ -380,7 +380,7 @@ namespace rsx
 				RSX(ctx)->GRAPH_frontend().append_array_element(arg);
 		}
 
-		void draw_arrays(context* /*rsx*/, u32 /*reg*/, u32 arg)
+		void draw_arrays(context* ctx, u32 /*reg*/, u32 arg) // vanillad1: X548.3 S1 step 0: REGS(ctx) is the context's file now
 		{
 			REGS(ctx)->current_draw_clause.command = rsx::draw_command::array;
 			rsx::registers_decoder<NV4097_DRAW_ARRAYS>::decoded_type v(arg);
@@ -388,7 +388,7 @@ namespace rsx
 			REGS(ctx)->current_draw_clause.append(v.start(), v.count());
 		}
 
-		void draw_index_array(context* /*rsx*/, u32 /*reg*/, u32 arg)
+		void draw_index_array(context* ctx, u32 /*reg*/, u32 arg) // vanillad1: X548.3 S1 step 0: REGS(ctx) is the context's file now
 		{
 			REGS(ctx)->current_draw_clause.command = rsx::draw_command::indexed;
 			rsx::registers_decoder<NV4097_DRAW_INDEX_ARRAY>::decoded_type v(arg);
@@ -396,7 +396,7 @@ namespace rsx
 			REGS(ctx)->current_draw_clause.append(v.start(), v.count());
 		}
 
-		void draw_inline_array(context* /*rsx*/, u32 /*reg*/, u32 arg)
+		void draw_inline_array(context* ctx, u32 /*reg*/, u32 arg) // vanillad1: X548.3 S1 step 0: REGS(ctx) is the context's file now
 		{
 			arg = std::bit_cast<u32, be_t<u32>>(arg);
 			REGS(ctx)->current_draw_clause.command = rsx::draw_command::inlined_array;
