@@ -4828,6 +4828,7 @@ void VKGSRender::vd1_subn_on_submit()
 	m_vd1_last_submit_us = get_system_time();
 	s.submits++;
 	if (m_vd1_flush_why == 'S') s.by_subn++;
+	if (m_vd1_flush_why == 'L') m_vd1_lbl_by_label++; // vanillad1: X548.3 build W SP69
 	s.draws += d;
 	s.max_draws = std::max(s.max_draws, d);
 	if (!d) s.empty++;
@@ -4836,6 +4837,10 @@ void VKGSRender::vd1_subn_on_submit()
 	if (!s.last_ms) { s.last_ms = now; return; }
 	if (now - s.last_ms < 10000) return;
 	auto& pm = m_prog_buffer->m_vd1_pmemo_stats; // vanillad1: X527 PMEMO
+	rsx_log.notice("vanillad1: LBLSUB 10s: SP69=%u early submits %u, skipped (under 32 draws pending) %u, frames with a label %u, "
+		"the label at draw %u of its frame (the last frame's)", vd1::live(vd1::lf::SP69), m_vd1_lbl_by_label, m_vd1_lbl_small,
+		m_vd1_lbl_frames, m_vd1_lbl_draws); // vanillad1: X548.3 build W
+	m_vd1_lbl_by_label = m_vd1_lbl_small = m_vd1_lbl_frames = 0;
 	rsx_log.notice("vanillad1: subn 10s: SUBN=%u primary submits %u (by SUBN %u, empty %u), draws %llu, max %u a submit; "
 		"submits with 1-15 draws %u, 16-63 %u, 64-255 %u, 256-1023 %u, 1024+ %u; PMEMO=%u hits %u misses %u bad %u; CFDROP=%u commit flushes %u dropped %u",
 		vd1::live(vd1::lf::SUBN), s.submits, s.by_subn, s.empty, s.draws, s.max_draws, s.hist[0], s.hist[1], s.hist[2], s.hist[3], s.hist[4],
@@ -6812,6 +6817,11 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	if ((mode != sd_on || vd1::live(vd1::lf::SDSMSPU)) && vd1::live(vd1::lf::SDPRE))
 	{
 		const u64 t_pre = get_system_time();
+		if (!m_vd1_lbl_seen) // vanillad1: X548.3 build W SP69: the frame's draw count at its first label flush
+		{
+			m_vd1_lbl_seen = true;
+			m_vd1_lbl_draws_now = m_vd1_frame_draws;
+		}
 		c.pre_pending += m_vd1_draws_in_cb;
 		c.pre_pending_max = std::max(c.pre_pending_max, m_vd1_draws_in_cb);
 		c.pre_since_us += m_vd1_last_submit_us ? t_pre - std::min(t_pre, m_vd1_last_submit_us) : 0;

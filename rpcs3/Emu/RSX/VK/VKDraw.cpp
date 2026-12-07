@@ -2557,6 +2557,27 @@ void VKGSRender::begin()
 		flush_command_queue();
 	}
 
+	// vanillad1: X548.3 build W, SP69=<K> (live; the lead, 2026-12-07): the label-aware submit. At sdsm's label the RSX thread
+	// runs SDPRE's flush of the depth copy and spins until the card has done every draw still in the open command buffer (up to
+	// SUBN's 512): 1.6 ms a frame in the fight's view (re/notes/X548.3/STATE.md, the SUBN ladder). Here, K draws before the
+	// label's draw count of the last frame, ONE submit by SUBN's path, once a frame, if 32 or more draws are pending: the card
+	// starts on the depth pass earlier without SUBN's cost on every batch. A label earlier than predicted loses nothing (its
+	// own flush is as today). 0 = off.
+	if (const u32 vd1_k = vd1::live(vd1::lf::SP69); vd1_k && !m_vd1_lbl_early_done && m_vd1_lbl_draws > vd1_k &&
+		m_vd1_frame_draws + vd1_k >= m_vd1_lbl_draws) [[unlikely]]
+	{
+		m_vd1_lbl_early_done = true;
+		if (m_vd1_draws_in_cb >= 32)
+		{
+			m_vd1_flush_why = 'L';
+			flush_command_queue();
+		}
+		else
+		{
+			m_vd1_lbl_small++;
+		}
+	}
+
 	init_buffers(rsx::framebuffer_creation_context::context_draw);
 
 	if (m_graphics_state & rsx::pipeline_state::invalidate_pipeline_bits)
@@ -3185,6 +3206,7 @@ void VKGSRender::end()
 	m_rtts.on_write(m_framebuffer_layout.color_write_enabled, m_framebuffer_layout.zeta_write_enabled);
 
 	m_vd1_draws_in_cb++; // vanillad1: X527 SUBN (counted always: the 10-s line shows draws per submit with SUBN off too)
+	m_vd1_frame_draws++; // vanillad1: X548.3 build W SP69: draws since the flip
 
 	rsx::thread::end();
 }

@@ -531,6 +531,11 @@ protected:
 	u64 m_vd1_sd_spin_t0 = 0, m_vd1_sd_spin_last = 0;
 	// vanillad1: X527 SUBN (live, VKDraw.cpp begin): draws recorded into the open primary command buffer since its last submit
 	u32 m_vd1_draws_in_cb = 0;
+	// vanillad1: X548.3 build W, SP69 (the label-aware submit): draws since the flip; the draw count at the frame's first
+	// SDPRE flush (sdsm's label), this frame's and the last frame's; the one early submit done this frame
+	u32 m_vd1_frame_draws = 0, m_vd1_lbl_draws_now = 0, m_vd1_lbl_draws = 0;
+	bool m_vd1_lbl_seen = false, m_vd1_lbl_early_done = false;
+	u32 m_vd1_lbl_by_label = 0, m_vd1_lbl_small = 0, m_vd1_lbl_frames = 0;
 	bool m_vd1_cfdrop_clear = false; // vanillad1: X527 CFDROP: this init_buffers comes from a full-surface depth clear
 	u64 m_vd1_last_submit_us = 0;
 	void vd1_subn_on_submit();

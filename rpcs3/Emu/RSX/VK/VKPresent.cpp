@@ -556,6 +556,13 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 
 void VKGSRender::flip(const rsx::display_flip_info_t& info)
 {
+	// vanillad1: X548.3 build W SP69: the label's draw count carried to the next frame; the frame's counts reset
+	m_vd1_lbl_draws = m_vd1_lbl_seen ? m_vd1_lbl_draws_now : 0;
+	m_vd1_lbl_frames += m_vd1_lbl_seen ? 1u : 0u;
+	m_vd1_lbl_seen = false;
+	m_vd1_lbl_early_done = false;
+	m_vd1_frame_draws = 0;
+
 	// vanillad1: X542: the game's flip is asynchronous (cellGcmSetFlipImmediate from its vblank handler) and is serviced
 	// wherever the RSX thread is, also inside a ZPASS bracket. Counted always (10 s, logged when any): flips that found the
 	// bracket's host query open (the present pass would be counted into it) or armed and not begun (the swap drops the arm).

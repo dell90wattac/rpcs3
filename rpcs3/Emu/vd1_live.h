@@ -26,7 +26,7 @@ namespace vd1
 	X(SP61) \
 	X(SP63) \
 	X(SP64) \
-	X(SP62) X(SP65) X(SP66) X(SP67)
+	X(SP62) X(SP65) X(SP66) X(SP67) X(SP69)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -34,6 +34,8 @@ namespace vd1
 	// (SP62 is not used: build 2's texture part 2 was not built; 134 of the 160 flags used)
 	// vanillad1: X548.3 S1 / X548.1 instruments (appended, the others keep their places): SP62 = RSXWAIT, SP65 = TEXTIME,
 	// SP66 = the draw ticket's check (RSX/vd1_ticket.h: 1 a frame, 2 every event), SP67 = the ticket's counters
+	// vanillad1: X548.3 build W: SP69 = the label-aware submit: K draws before the frame's sdsm label (last frame's count), one
+	// submit by SUBN's path, once a frame, when 32 or more draws are pending (VKDraw.cpp); 0 = off. SP68 is the card ladder's.
 
 	enum class lf : u32
 	{
