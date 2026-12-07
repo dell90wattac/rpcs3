@@ -4536,7 +4536,7 @@ namespace vd1_jq
 	static u32 out_wid(const spu_thread& spu)
 	{
 		const u32 id = spu._ref<u32>(0x1dc);
-		return id < 16 ? id : id == 0x20 ? 16 : 17;
+		return id < 16u ? id : id == 0x20u ? 16u : 17u;
 	}
 
 	// SP71 (X549.2): this SPU holds no job and sits where the mask says (1 the SPURS kernel or its idle, 2 the job queue
