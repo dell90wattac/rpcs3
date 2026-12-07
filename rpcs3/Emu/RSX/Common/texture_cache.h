@@ -977,11 +977,16 @@ namespace rsx
 		 */
 
 		// vanillad1: X548.3 build W: the lock notes its exclusive holder for RSXWAIT's census (SP62=1 only; shared holders not)
-		struct vd1_census_mutex : shared_mutex
+		struct vd1_census_mutex // shared_mutex is final: held, not derived
 		{
-			void lock() { shared_mutex::lock(); if (rsx::vd1_wait::mode() == 1) [[unlikely]] rsx::vd1_wait::note_holder(); }
-			bool try_lock() { if (!shared_mutex::try_lock()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] rsx::vd1_wait::note_holder(); return true; }
-			void unlock() { if (rsx::vd1_wait::g_cache_holder.name[0]) [[unlikely]] rsx::vd1_wait::clear_holder(); shared_mutex::unlock(); }
+			shared_mutex m;
+			void lock() { m.lock(); if (rsx::vd1_wait::mode() == 1) [[unlikely]] rsx::vd1_wait::note_holder(); }
+			bool try_lock() { if (!m.try_lock()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] rsx::vd1_wait::note_holder(); return true; }
+			void unlock() { if (rsx::vd1_wait::g_cache_holder.name[0]) [[unlikely]] rsx::vd1_wait::clear_holder(); m.unlock(); }
+			void lock_shared() { m.lock_shared(); }
+			bool try_lock_shared() { return m.try_lock_shared(); }
+			void unlock_shared() { m.unlock_shared(); }
+			operator shared_mutex&() { return m; } // reader_lock (shared: not noted)
 		};
 		vd1_census_mutex m_cache_mutex;
 
