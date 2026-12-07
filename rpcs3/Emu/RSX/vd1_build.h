@@ -6,5 +6,5 @@
 // SP66, SP67 and SP80 then do nothing), so the exe reads as the plain control with everything else of this branch kept.
 // The build tool has no define option: the branch p41-x548-s2b-nosplit changes only the default below to 1.
 #ifndef VD1_NOSPLIT
-#define VD1_NOSPLIT 0
+#define VD1_NOSPLIT 1
 #endif
