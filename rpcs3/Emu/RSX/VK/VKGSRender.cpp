@@ -1514,7 +1514,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
 	rsx::vd1_wait::site_tag vd1_st("fault"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 	// vanillad1: X548.3 S2: a game thread's fault books its holds of the cache lock (census split SP62=1, EXPWB's timing)
-	vd1_xc_fault_t vd1_xc(address, is_writing, (rsx::vd1_wait::mode() == 1 || vd1::live(vd1::lf::EXPWB)) && !is_current_thread());
+	vd1_xc_fault_t vd1_xc(address, is_writing, rsx::vd1_wait::g_xc_on.load(std::memory_order_relaxed) && !is_current_thread()); // s2b: the gate (SP62=1 or EXPWB, at the flip)
 	// vanillad1: fault stats (X300.3): VANILLAD1_FAULT_STATS (vd1_fault above), the time from here to each return
 	const bool vd1_stats = rsx::vd1_fault_stats_secs() != 0;
 	const u64 vd1_t0 = vd1_stats ? utils::get_tsc() : 0;
@@ -2990,9 +2990,10 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 		}
 	}
 
-	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
-	vd1_xcl::log(get_system_time()); // vanillad1: X548.3 S2 census split: "RSXWAIT 10s holders" (SP62=1)
-	vd1_expwb::log(get_system_time()); // vanillad1: X548.3 S2 EXPWB: its 10-s line
+	const u64 vd1_now_us = get_system_time(); // vanillad1: X548.3 s2b: one clock read for the three 10-s lines (S2 added two)
+	vd1_tcw::log(vd1_now_us); // vanillad1: X527.14 TCWAIT: its 10-s line
+	vd1_xcl::log(vd1_now_us); // vanillad1: X548.3 S2 census split: "RSXWAIT 10s holders" (SP62=1)
+	vd1_expwb::log(vd1_now_us); // vanillad1: X548.3 S2 EXPWB: its 10-s line
 
 	// vanillad1: X527.14b HOVER (live SP2): its 10-s line (vk::vd1_hover, VKRenderTargets.h)
 	if (const u32 vd1_hv = vd1::live(vd1::lf::SP2))

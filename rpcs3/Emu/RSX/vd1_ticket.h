@@ -13,7 +13,8 @@
 // vanillad1: X548.3 S2.1 (re/notes/X548.3/s2a_brief.md): with SP80=1 (vd1_split.h, mode 1 "copy on one thread") the marks
 // become real tickets: at each sync point build() writes the marked parts' VALUES (register / value pairs, 16-byte constant
 // slots, the program word range, the vertex-info entries, or the whole file for a full copy; the draw clause for the draw's
-// end, the begin's fresh clause as two words since s2b) into the stream (vd1_stream.h), and apply() writes them into B's own file. SP66 then compares B's file (not
+// end, the begin's fresh clause as two words since s2b) into the stream (vd1_stream.h), and apply() writes them into B's
+// own file. SP66 then compares B's file (not
 // a shadow) with the live global: 2 at every ticket, 1 at the flip. S1's on_event (the shadow) runs in mode 0 only.
 
 #include "Emu/RSX/rsx_methods.h"
@@ -254,7 +255,7 @@ namespace rsx::vd1_ticket
 		if (const u64 foreign = g_missed_foreign.exchange(0); vd1_halves::g_mode || c.missed || foreign)
 		{
 			auto f = [&](u32 i) { return c.missed_file[i] ? c.missed_file[i] : "-"; };
-			rsx_log.notice("vanillad1: TICKET 10s: SP80 mode %u; missed syncs %llu (repaired; on other threads, not repaired, %llu; since boot %llu); "
+			rsx_log.notice("vanillad1: TICKET 10s: SP80 mode %u; missed syncs %llu (mode 1 repaired, mode 0 SP66's net named only; on other threads, not repaired, %llu; since boot %llu); "
 				"first at %s:%u (reg 0x%x), %s:%u (0x%x), %s:%u (0x%x), %s:%u (0x%x)",
 				vd1_halves::g_mode, c.missed, foreign, g_missed_total, f(0), c.missed_line[0], c.missed_reg[0], f(1), c.missed_line[1],
 				c.missed_reg[1], f(2), c.missed_line[2], c.missed_reg[2], f(3), c.missed_line[3], c.missed_reg[3]);

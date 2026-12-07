@@ -10,9 +10,13 @@
 //   0 = inline (the default, what is played): back_regs() is the global, back_ctx() the thread's m_ctx; nothing else runs.
 //   1 = copy on one thread: the command side's writes travel as tickets (vd1_ticket.h) through the stream (vd1_stream.h)
 //       into B's own file g_b_regs, and back_regs() / back_ctx() name B's file and B's context g_b_ctx. Still one thread.
-// The safety net (mode 1 only): back_regs() / back_ctx() reached while the command side holds marks no ticket carried yet
-// is a missed sync point: counted with its site (TICKET 10s), and repaired on the RSX thread by a ticket of kind "missed".
-// Its cost with SP80=0: the pointer this function loads anyway compared with B's address, one branch never taken.
+// The safety net: back_regs() / back_ctx() reached while the command side holds marks no ticket carried yet is a missed sync
+// point: counted with its site (TICKET 10s), and in mode 1 repaired on the RSX thread by a ticket of kind "missed".
+// vanillad1: X548.3 s2b (s2b_brief.md part b): the net runs only behind one global bool, g_net (SP80's mode 1, or SP66 on:
+// set at the flip where SP80 is read and once a FIFO run where SP66 is read, vd1_split.h). rsx::back_regs() / rsx::back_ctx()
+// are macros (below) so the call site's std::source_location is taken only when g_net is set; with it clear a read is the
+// bool's test and one pointer load (no compare with B's address, no source_location argument). Mode 0 with SP66 on: the net
+// names back-half reads with command-side writes since the last sync point (the sites mode 1 would repair), nothing repaired.
 
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/NV47/HW/context.h"
@@ -35,44 +39,47 @@ namespace rsx
 		// The split's active mode (0 inline, 1 copy on one thread): changed only by vd1_s2::switch_mode at the flip
 		inline u32 g_mode = 0;
 
-		// Mode 1: the command side holds marks no ticket has carried yet (set by vd1_ticket's marks, cleared by a ticket)
+		// vanillad1: X548.3 s2b: the safety net's gate (mode 1, or SP66 on); RSX thread writes it (vd1_s2::set_net)
+		inline bool g_net = false;
+
+		// The command side holds marks no sync point has carried yet (set by vd1_ticket's marks; cleared by a ticket, by S1's
+		// events, and in mode 0 with the net on by every sync point)
 		inline std::atomic<bool> g_pending{ false };
 
-		// Mode 1: a back-half read with marks pending (RSXThread.cpp): counted, its site kept, repaired on the RSX thread
+		// A back-half read with marks pending (RSXThread.cpp): counted, its site kept, repaired on the RSX thread in mode 1
 		void missed_sync(const std::source_location& where, bool via_ctx);
-	}
 
-	inline rsx_state& back_regs(const std::source_location where = std::source_location::current())
-	{
-		rsx_state* const r = vd1_halves::g_back_regs;
-		if (r == &vd1_halves::g_b_regs) [[unlikely]] // vanillad1: X548.3 S2.1: mode 1's safety net
-		{
-			if (vd1_halves::g_pending.load(std::memory_order_relaxed))
-			{
-				vd1_halves::missed_sync(where, false);
-			}
-		}
-		return *r;
-	}
-
-	namespace vd1_halves
-	{
 		// The back half's context (the lead, 2026-12-07: in S2 B owns its own rsx::context whose register_state is B's
 		// copy, a constructed rsx_state). Inline it is the thread's m_ctx (set in rsx::thread's constructor, kept in g_a_ctx).
 		inline context* g_back_ctx = nullptr;
 		inline context* g_a_ctx = nullptr; // vanillad1: X548.3 S2.1: the thread's m_ctx (the command side's), for the way back to mode 0
+
+		// vanillad1: X548.3 s2b: the reads with the net on (g_net set): the check, then the same pointer
+		inline rsx_state& net_regs(const std::source_location& where)
+		{
+			if (g_pending.load(std::memory_order_relaxed))
+			{
+				missed_sync(where, false);
+			}
+			return *g_back_regs;
+		}
+
+		inline context* net_ctx(const std::source_location& where)
+		{
+			if (g_pending.load(std::memory_order_relaxed))
+			{
+				missed_sync(where, true);
+			}
+			return g_back_ctx;
+		}
 	}
 
-	inline context* back_ctx(const std::source_location where = std::source_location::current())
-	{
-		context* const c = vd1_halves::g_back_ctx;
-		if (c == &vd1_halves::g_b_ctx) [[unlikely]] // vanillad1: X548.3 S2.1: mode 1's safety net
-		{
-			if (vd1_halves::g_pending.load(std::memory_order_relaxed))
-			{
-				vd1_halves::missed_sync(where, true);
-			}
-		}
-		return c;
-	}
+	// vanillad1: X548.3 s2b: the macros' carriers (an identity, so "rsx::back_regs()" still names a function in rsx)
+	inline rsx_state& vd1_back_regs_of(rsx_state& r) { return r; }
+	inline context* vd1_back_ctx_of(context* c) { return c; }
 }
+
+// vanillad1: X548.3 s2b: rsx::back_regs() / rsx::back_ctx(): with g_net clear, the bool's test and one pointer load; with it
+// set, the net with this call site's file, line and function. Callers write rsx::back_regs() / rsx::back_ctx() as before.
+#define back_regs() vd1_back_regs_of(::rsx::vd1_halves::g_net ? ::rsx::vd1_halves::net_regs(std::source_location::current()) : *::rsx::vd1_halves::g_back_regs)
+#define back_ctx() vd1_back_ctx_of(::rsx::vd1_halves::g_net ? ::rsx::vd1_halves::net_ctx(std::source_location::current()) : ::rsx::vd1_halves::g_back_ctx)

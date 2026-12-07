@@ -325,6 +325,17 @@ namespace rsx::vd1_wait
 		return vd1::live(vd1::lf::SP62);
 	}
 
+	// vanillad1: X548.3 s2b: the census split's gate (texture_cache.h vd1_xc::part_scope; VKGSRender.cpp's fault): a game
+	// thread's fault books its parts only with SP62=1 (the census) or EXPWB on (its timing). Set at each flip on the RSX thread
+	// (refresh_xc, thread::flip), so the texture cache's hot functions test this one global and nothing thread-local while
+	// it is off. Atomic only for the other threads' reads (a relaxed load is a plain load).
+	inline std::atomic<bool> g_xc_on{ false };
+
+	inline void refresh_xc()
+	{
+		g_xc_on.store(mode() == 1 || vd1::live(vd1::lf::EXPWB) != 0, std::memory_order_relaxed);
+	}
+
 	inline u64 clk()
 	{
 		g_state.f_reads++;

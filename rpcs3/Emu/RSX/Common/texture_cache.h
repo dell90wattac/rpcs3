@@ -266,7 +266,8 @@ namespace rsx
 
 			explicit part_scope(u32 kind) : k(kind)
 			{
-				if (tl_on) [[unlikely]]
+				// vanillad1: X548.3 s2b: the global gate first (SP62=1 or EXPWB on): off, no thread-local test
+				if (rsx::vd1_wait::g_xc_on.load(std::memory_order_relaxed) && tl_on) [[unlikely]]
 				{
 					t0 = utils::get_tsc();
 					saved = tl_inner;

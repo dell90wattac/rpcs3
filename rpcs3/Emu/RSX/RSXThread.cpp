@@ -1080,6 +1080,9 @@ namespace rsx
 	// marks no ticket carried = a sync point missed: counted with its site (TICKET 10s; the first 32 also logged one by one) and,
 	// on the RSX thread, repaired by a ticket of kind "missed" (B's copy then reads what a sync point here would have given it).
 	// On another thread it is only counted (the marks are the RSX thread's).
+	// vanillad1: X548.3 s2b: reached only with the net's bool set (mode 1, or SP66 on). In mode 0 the reads are named, not
+	// repaired: an upper bound (B's own in-draw barrier replays mark the global in mode 0, so a read after one inside the same
+	// draw counts too; q1: ~0 in play); mode 1's count is the exact one.
 	void vd1_halves::missed_sync(const std::source_location& where, bool via_ctx)
 	{
 		const auto thr = get_current_renderer();
@@ -1114,12 +1117,14 @@ namespace rsx
 
 		if (vd1_ticket::g_missed_total <= 32)
 		{
-			rsx_log.warning("vanillad1: X548.3 S2: missed sync: %s read with marks pending at %s:%u (%s); first marked register 0x%x%s",
-				via_ctx ? "back_ctx()" : "back_regs()", file, static_cast<u32>(where.line()), where.function_name(), reg,
-				vd1_ticket::g_marks.full ? " (a full copy pending)" : "");
+			rsx_log.warning("vanillad1: X548.3 S2: missed sync (mode %u%s): %s read with marks pending at %s:%u (%s); first marked register 0x%x%s",
+				vd1_halves::g_mode, vd1_halves::g_mode ? ", repaired" : ", SP66's net: named, not repaired", via_ctx ? "back_ctx()" : "back_regs()",
+				file, static_cast<u32>(where.line()), where.function_name(), reg, vd1_ticket::g_marks.full ? " (a full copy pending)" : "");
 		}
 
-		vd1_s2::sync_slow(vd1_ticket::event::missed, false);
+		// vanillad1: X548.3 s2b: mode 0 (the net on by SP66): B is the global, nothing to carry; the flag only, so a run of reads
+		// counts once
+		vd1_s2::sync_net(vd1_ticket::event::missed, false);
 	}
 
 	void thread::cpu_task()
@@ -3570,6 +3575,7 @@ namespace rsx
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
 		const u32 marks = m_vd1_prec_unit_marks;
 		m_vd1_prec_unit_marks = static_cast<u16>(marks & ~ref); // the units read here; unread units keep their marks
+		const rsx_state* const vd1_r = REGS(rsx::back_ctx()); // vanillad1: X548.3 s2b: taken once (was once a unit)
 		for (u32 i = 0; i < 16; i++)
 		{
 			if (!(ref & (1u << i)))
@@ -3592,7 +3598,7 @@ namespace rsx
 			// FILTER: min / mag filter). OFFSET, IMAGE_RECT, BORDER_COLOR and CONTROL3 stay 0: nothing the record keys or stores reads
 			// them (what the texture's address and size change reaches the function through the descriptor, below). An identity
 			// per sampling set-up, not per texture.
-			std::memcpy(&in.regs[1], &REGS(rsx::back_ctx())->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
+			std::memcpy(&in.regs[1], &vd1_r->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
 			in.unit = i;
 			if (const auto* d = fs_sampler_state[i].get())
 			{
@@ -3673,10 +3679,11 @@ namespace rsx
 	u16 thread::vd1_prec_fp_written_mask() const
 	{
 		u16 mask = 0;
+		const rsx_state* const vd1_r = REGS(rsx::back_ctx()); // vanillad1: X548.3 s2b: taken once (was once a unit)
 		for (u32 ref = current_fp_metadata.referenced_textures_mask, i = 0; ref; ref >>= 1, ++i)
 		{
 			if (!(ref & 1)) continue;
-			if (!REGS(rsx::back_ctx())->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
+			if (!vd1_r->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
 			mask |= static_cast<u16>(1u << i);
 		}
 		return mask;
@@ -3925,6 +3932,7 @@ namespace rsx
 	{
 		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::flip); // vanillad1: X548.3 S1
 		vd1_s2::on_flip(in_begin_end); // vanillad1: X548.3 S2.1: SP80's switch (a live read a flip) and mode 1's flip work
+		rsx::vd1_wait::refresh_xc(); // vanillad1: X548.3 s2b: the census split's gate (SP62=1 or EXPWB), two live reads a flip
 
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
 

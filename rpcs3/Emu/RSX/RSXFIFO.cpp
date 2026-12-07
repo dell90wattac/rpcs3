@@ -1761,8 +1761,8 @@ namespace rsx
 		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
 		const bool vd1_mtime_on = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X535 METHODTIME (with SP41)
 		const bool vd1_tcdrop = vd1::live(vd1::lf::SP58) != 0;    // vanillad1: X535 the constant uploads dropped
-		// vanillad1: X548.3 S1 the draw ticket; S2.1: the split's mode 1 (bit 2) needs the marks too
-		vd1_ticket::g_on = vd1::live(vd1::lf::SP66) | vd1::live(vd1::lf::SP67) | (vd1_halves::g_mode << 2);
+		// vanillad1: X548.3 S1 the draw ticket; S2.1: the split's mode 1 (bit 2) needs the marks too; s2b: and the net's bool
+		vd1_s2::on_fifo_run();
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.

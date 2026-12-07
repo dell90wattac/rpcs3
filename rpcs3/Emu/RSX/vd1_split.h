@@ -4,7 +4,7 @@
 // on one thread. The live switch SP80, read at the flip (the quiet point where the mode changes; never inside a draw):
 //   0 = inline (the default, what is played): B's file is the global, back_ctx() the thread's m_ctx, no ticket is built and
 //       no stream is touched. What it costs: one branch at each sync point below (a back-half event), one live read a flip,
-//       and the safety net's compare in back_regs() / back_ctx() (vd1_halves.h).
+//       and the net's bool test in back_regs() / back_ctx() (vd1_halves.h; s2b: no compare, no source_location).
 //   1 = copy on one thread: at every sync point (a command-side call into back-half code) the marks since the last one become
 //       a ticket with their VALUES (vd1_ticket.h build), put into the stream (vd1_stream.h) and taken at once by B on the same
 //       thread (vd1_ticket.h apply into vd1_halves::g_b_regs). Every back-half read goes to B's copy. The draw's clause rides
@@ -153,13 +153,50 @@ namespace rsx::vd1_s2
 		}
 	}
 
-	// A sync point on the command side: before code that reads the back half's state is called (one branch with SP80=0)
-	inline void sync(event kind, bool clause = false)
+	// vanillad1: X548.3 s2b: a sync point with the net on: mode 1's ticket, or in mode 0 (SP66 on) only the net's flag (S1's
+	// marks stay for its begin / end / flip events; B is the global, nothing to carry)
+	inline void sync_net(event kind, bool clause)
 	{
-		if (vd1_halves::g_mode) [[unlikely]]
+		if (vd1_halves::g_mode)
 		{
 			sync_slow(kind, clause);
 		}
+		else
+		{
+			vd1_halves::g_pending.store(false, std::memory_order_relaxed);
+		}
+	}
+
+	// A sync point on the command side: before code that reads the back half's state is called (one branch with SP80=0 and
+	// SP66=0: the net's bool, set in mode 1 and with SP66 on)
+	inline void sync(event kind, bool clause = false)
+	{
+		if (vd1_halves::g_net) [[unlikely]]
+		{
+			sync_net(kind, clause);
+		}
+	}
+
+	// vanillad1: X548.3 s2b: the net's bool (mode 1, or SP66 on). Turned on: no earlier mark counts as missed.
+	inline void set_net(bool sp66)
+	{
+		const bool on = vd1_halves::g_mode != 0 || sp66;
+		if (on != vd1_halves::g_net) [[unlikely]]
+		{
+			if (on)
+			{
+				vd1_halves::g_pending.store(false, std::memory_order_relaxed);
+			}
+			vd1_halves::g_net = on;
+		}
+	}
+
+	// vanillad1: X548.3 s2b: each FIFO run (RSXFIFO.cpp run_FIFO): S1's g_on (SP66 | SP67 | the mode's bit 2) and the net's bool
+	inline void on_fifo_run()
+	{
+		const u32 chk = vd1::live(vd1::lf::SP66);
+		vd1_ticket::g_on = chk | vd1::live(vd1::lf::SP67) | (vd1_halves::g_mode << 2);
+		set_net(chk != 0);
 	}
 
 	// The command side after B drew a clause on its copy (mode 1): the clause's barriers replayed into the command side's own
@@ -239,6 +276,7 @@ namespace rsx::vd1_s2
 			g_back_ctx = &g_b_ctx;
 			g_mode = 1;
 			vd1_ticket::g_on |= 4u;
+			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: on (mode 1)
 			vd1_stream::g_ctr.t_last_us = get_system_time();
 		}
 		else
@@ -250,6 +288,7 @@ namespace rsx::vd1_s2
 			g_back_ctx = g_a_ctx;
 			g_mode = 0;
 			vd1_ticket::g_on &= ~4u;
+			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: off unless SP66 is on
 		}
 
 		rsx_log.notice("vanillad1: X548.3 S2: the split's mode %u -> %u (SP80): %s", want ? 0u : 1u, want,
