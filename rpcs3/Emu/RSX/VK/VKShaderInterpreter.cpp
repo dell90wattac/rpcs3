@@ -10,6 +10,7 @@
 #include "Emu/RSX/Program/GLSLCommon.h"
 #include "Emu/RSX/Program/ShaderInterpreter.h"
 #include "Emu/RSX/rsx_methods.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 #include "Emu/localized_string.h"
 
 #include <thread>
@@ -544,13 +545,14 @@ namespace vk
 		u32 vp_ctrl,
 		u32 fp_ctrl)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		pipeline_key key;
 		key.compiler_opt = 0;
 		key.properties = properties;
 
-		if (rsx::method_registers.alpha_test_enabled()) [[unlikely]]
+		if (regs.alpha_test_enabled()) [[unlikely]]
 		{
-			switch (rsx::method_registers.alpha_func())
+			switch (regs.alpha_func())
 			{
 			case rsx::comparison_function::always:
 				break;
@@ -584,7 +586,7 @@ namespace vk
 		if (fp_metadata.referenced_textures_mask) key.compiler_opt |= COMPILER_OPT_ENABLE_TEXTURES;
 		if (fp_metadata.has_branch_instructions) key.compiler_opt |= COMPILER_OPT_ENABLE_FLOW_CTRL;
 		if (fp_metadata.has_pack_instructions) key.compiler_opt |= COMPILER_OPT_ENABLE_PACKING;
-		if (rsx::method_registers.polygon_stipple_enabled()) key.compiler_opt |= COMPILER_OPT_ENABLE_STIPPLING;
+		if (regs.polygon_stipple_enabled()) key.compiler_opt |= COMPILER_OPT_ENABLE_STIPPLING;
 		if (vp_ctrl & RSX_SHADER_CONTROL_INSTANCED_CONSTANTS) key.compiler_opt |= COMPILER_OPT_ENABLE_INSTANCING;
 		if (vp_metadata.referenced_textures_mask) key.compiler_opt |= COMPILER_OPT_ENABLE_VTX_TEXTURES;
 
