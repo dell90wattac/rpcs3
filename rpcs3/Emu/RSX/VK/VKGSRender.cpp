@@ -1220,11 +1220,11 @@ namespace vd1_xcl
 		u64 pages_other;
 	};
 
-	static constexpr u32 k_rows = 6;
+	static constexpr u32 k_rows = 12; // vanillad1: X548.3 s2b: 12 (the six SPU kernel threads filled six, the PPU job threads fell into "other")
 	static std::mutex g_mtx;
 	static row_t g_rows[k_rows]{};
 	static u32 g_nrows = 0;
-	static u32 g_other_n = 0;   // faults of threads past the six rows
+	static u32 g_other_n = 0;   // faults of threads past the k_rows rows
 	static u64 g_other_hold = 0;
 
 	// The fault's end, on its own thread (tl_on still set)
