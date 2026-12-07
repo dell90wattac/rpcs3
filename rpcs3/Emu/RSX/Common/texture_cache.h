@@ -976,14 +976,22 @@ namespace rsx
 		 * Variable declarations
 		 */
 
-		shared_mutex m_cache_mutex;
+		// vanillad1: X548.3 build W: the lock notes its exclusive holder for RSXWAIT's census (SP62=1 only; shared holders not)
+		struct vd1_census_mutex : shared_mutex
+		{
+			void lock() { shared_mutex::lock(); if (rsx::vd1_wait::mode() == 1) [[unlikely]] rsx::vd1_wait::note_holder(); }
+			bool try_lock() { if (!shared_mutex::try_lock()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] rsx::vd1_wait::note_holder(); return true; }
+			void unlock() { if (rsx::vd1_wait::g_cache_holder.name[0]) [[unlikely]] rsx::vd1_wait::clear_holder(); shared_mutex::unlock(); }
+		};
+		vd1_census_mutex m_cache_mutex;
 
 		// vanillad1: RSX timers (P3): time the RSX thread blocked on m_cache_mutex (debug overlay only). A pre-wait:
 		// try the lock; only when it is taken, a timed lock / unlock, then the site locks as usual.
 		// vanillad1: X548.1 instruments: also with RSXWAIT (live SP62=1), booked there as a lock wait (an OS wait after a short spin)
 		void vd1_wait_cache_mutex(bool exclusive)
 		{
-			const bool vd1_rw = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() == 1;
+			// vanillad1: X548.3 build W: timed whenever FRAME runs (SP62 != 2), so FRAME 5s carries the lock in play (was SP62=1 only)
+			const bool vd1_rw = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() != 2;
 			auto* rsxthr = rsx::get_current_renderer();
 			if (!rsxthr || !(rsxthr->profiling_enabled() || vd1_rw) || !rsxthr->is_current_thread()) [[likely]]
 			{
@@ -997,6 +1005,9 @@ namespace rsx
 			}
 
 			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_texcache, rsx::vd1_wait::m_sleep);
+			const bool vd1_census = rsx::vd1_wait::mode() == 1; // vanillad1: X548.3 build W: who holds it, as noted now
+			const rsx::vd1_wait::holder_snap vd1_h = vd1_census ? rsx::vd1_wait::snap_holder() : rsx::vd1_wait::holder_snap{};
+			const u64 vd1_c0 = vd1_census ? utils::get_tsc() : 0;
 			const u64 t0 = get_system_time();
 			if (exclusive)
 			{
@@ -1008,6 +1019,7 @@ namespace rsx
 				m_cache_mutex.lock_shared();
 				m_cache_mutex.unlock_shared();
 			}
+			if (vd1_census) rsx::vd1_wait::count_holder(vd1_h, utils::get_tsc() - vd1_c0); // vanillad1: X548.3 build W
 			if (rsxthr->profiling_enabled()) rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0); // vanillad1: X548.1: the profiler's own
 		}
 		ranged_storage m_storage;
@@ -2816,7 +2828,7 @@ namespace rsx
 
 			// X301: live switch FFTRY: the write-back is opportunistic, so a cache lock held elsewhere (an SPU's fault fast
 			// path waiting on the GPU) skips this round instead of parking the RSX thread behind it
-			std::unique_lock<shared_mutex> lock(m_cache_mutex, std::defer_lock);
+			std::unique_lock lock(m_cache_mutex, std::defer_lock); // vanillad1: X548.3 build W: the census mutex's own lock()
 			if (vd1::live(vd1::lf::FFTRY))
 			{
 				if (!lock.try_lock())
@@ -2926,7 +2938,7 @@ namespace rsx
 				return false;
 			}
 
-			std::unique_lock<shared_mutex> lock(m_cache_mutex, std::defer_lock);
+			std::unique_lock lock(m_cache_mutex, std::defer_lock); // vanillad1: X548.3 build W: the census mutex's own lock()
 			if (!lock.try_lock())
 			{
 				return false;

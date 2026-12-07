@@ -1193,6 +1193,7 @@ namespace vd1_tcw
 
 bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
+	rsx::vd1_wait::site_tag vd1_st("fault"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 	// vanillad1: fault stats (X300.3): VANILLAD1_FAULT_STATS (vd1_fault above), the time from here to each return
 	const bool vd1_stats = rsx::vd1_fault_stats_secs() != 0;
 	const u64 vd1_t0 = vd1_stats ? utils::get_tsc() : 0;

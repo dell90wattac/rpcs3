@@ -27,10 +27,12 @@
 #include "util/sysinfo.hpp"
 #include "util/logs.hpp"
 #include "Utilities/StrFmt.h"
+#include "Utilities/Thread.h" // vanillad1: X548.3 build W: the lock holder's name
 #include "Emu/vd1_live.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <string>
 
 namespace rsx::vd1_wait
@@ -110,6 +112,99 @@ namespace rsx::vd1_wait
 
 	// The fault address the last thread that posted a flush request faulted on (VKGSRender::on_access_violation)
 	inline std::atomic<u32> g_flush_addr{0};
+
+	// vanillad1: X548.3 build W (the lead): who HOLDS the texture cache's lock while the RSX thread waits for it (RSXWAIT,
+	// SP62=1). The lock notes its exclusive holder when taken (texture_cache.h vd1_census_mutex): the thread's name and a coarse
+	// site tag (site_tag: the fault path, map, unmap). Shared holders (reader_lock) are not noted: "shared or untracked".
+	inline thread_local const char* tl_lock_site = nullptr;
+	struct site_tag
+	{
+		const char* prev;
+		explicit site_tag(const char* s) : prev(tl_lock_site) { tl_lock_site = s; }
+		~site_tag() { tl_lock_site = prev; }
+		site_tag(const site_tag&) = delete;
+		site_tag& operator=(const site_tag&) = delete;
+	};
+	struct holder_t { std::atomic<u32> seq{0}; char name[40]{}; const char* site = nullptr; };
+	inline holder_t g_cache_holder;
+	struct holder_snap { char name[40]{}; const char* site = nullptr; bool known = false; };
+	struct holder_row { char name[40]; const char* site; u32 n; u64 tsc; };
+	inline holder_row g_holder_rows[8]{};
+	inline u32 g_holder_rows_n = 0, g_holder_other_n = 0, g_holder_shared_n = 0;
+	inline u64 g_holder_other_tsc = 0, g_holder_shared_tsc = 0;
+
+	inline void note_holder()
+	{
+		auto& h = g_cache_holder;
+		const std::string n = thread_ctrl::get_name();
+		h.seq.fetch_add(1, std::memory_order_acq_rel);
+		const usz len = std::min<usz>(n.size(), sizeof(h.name) - 1);
+		std::memcpy(h.name, n.data(), len);
+		h.name[len] = 0;
+		h.site = tl_lock_site;
+		h.seq.fetch_add(1, std::memory_order_release);
+	}
+
+	inline void clear_holder()
+	{
+		auto& h = g_cache_holder;
+		h.seq.fetch_add(1, std::memory_order_acq_rel);
+		h.name[0] = 0;
+		h.site = nullptr;
+		h.seq.fetch_add(1, std::memory_order_release);
+	}
+
+	// The RSX thread, its try-lock refused: the holder as noted now (a census: racy by design, a torn read retried)
+	inline holder_snap snap_holder()
+	{
+		holder_snap r{};
+		auto& h = g_cache_holder;
+		for (int i = 0; i < 3; i++)
+		{
+			const u32 a = h.seq.load(std::memory_order_acquire);
+			if (a & 1) continue;
+			std::memcpy(r.name, h.name, sizeof(r.name));
+			r.name[sizeof(r.name) - 1] = 0;
+			r.site = h.site;
+			if (h.seq.load(std::memory_order_acquire) == a)
+			{
+				r.known = r.name[0] != 0;
+				return r;
+			}
+		}
+		return holder_snap{};
+	}
+
+	inline void count_holder(const holder_snap& r, u64 tsc)
+	{
+		if (!r.known)
+		{
+			g_holder_shared_tsc += tsc;
+			g_holder_shared_n++;
+			return;
+		}
+		for (u32 i = 0; i < g_holder_rows_n; i++)
+		{
+			auto& w = g_holder_rows[i];
+			if (w.site == r.site && std::strncmp(w.name, r.name, sizeof(w.name)) == 0)
+			{
+				w.n++;
+				w.tsc += tsc;
+				return;
+			}
+		}
+		if (g_holder_rows_n < 8)
+		{
+			auto& w = g_holder_rows[g_holder_rows_n++];
+			std::memcpy(w.name, r.name, sizeof(w.name));
+			w.site = r.site;
+			w.n = 1;
+			w.tsc = tsc;
+			return;
+		}
+		g_holder_other_tsc += tsc;
+		g_holder_other_n++;
+	}
 
 	// Up to 64 addresses with their time; the rest summed
 	struct addr_table
@@ -208,6 +303,7 @@ namespace rsx::vd1_wait
 		sums f;
 		u64 f_reads = 0;          // this header's own TSC reads in the window
 		u32 f_overflow = 0;       // pushes refused (the stack full): not booked
+		u64 f_readback = 0, f_texlock = 0; // vanillad1: X548.3 build W: of the card the read-back here; of the lock the texture cache's
 
 		// RSXWAIT (10 s, SP62=1); a window starts again when SP62 becomes 1 and is dropped when it leaves 1, so a line covers
 		// 10 s with the switch on throughout
@@ -243,6 +339,8 @@ namespace rsx::vd1_wait
 		s.f.tsc[k] += excl;
 		s.f.n[k] += count ? 1u : 0u;
 		s.f.max[k] = std::max(s.f.max[k], excl);
+		if (k == k_card && e.site == cs_readback) s.f_readback += excl; // vanillad1: X548.3 build W
+		if (k == k_lock && e.site == ls_texcache) s.f_texlock += excl;
 
 		if (mode() != 1)
 		{
@@ -486,6 +584,14 @@ namespace rsx::vd1_wait
 			fmt::append(places, " %s %.2f ms/s (%u, max %.2f ms)", lock_site_name(i), ms(s.w_lock_tsc[i]), s.w_lock_n[i], mx(s.w_lock_max[i]));
 		}
 		if (!any) places += " none";
+		places += " | the texture cache lock's holder while waited for (exclusive, as noted):"; // vanillad1: X548.3 build W
+		for (u32 i = 0; i < g_holder_rows_n; i++)
+		{
+			const auto& r = g_holder_rows[i];
+			fmt::append(places, " %s / %s %.2f ms/s (%u)", r.name, r.site ? r.site : "-", ms(r.tsc), r.n);
+		}
+		fmt::append(places, "; other holders %.2f ms/s (%u); shared or untracked %.2f ms/s (%u)", ms(g_holder_other_tsc), g_holder_other_n,
+			ms(g_holder_shared_tsc), g_holder_shared_n);
 		rsx_log.notice("vanillad1: RSXWAIT 10s places: %s", places);
 	}
 
@@ -499,6 +605,8 @@ namespace rsx::vd1_wait
 		s.w_readback = {};
 		s.w_sema = {};
 		s.w_jump = {};
+		g_holder_rows_n = g_holder_other_n = g_holder_shared_n = 0; // vanillad1: X548.3 build W
+		g_holder_other_tsc = g_holder_shared_tsc = 0;
 		s.w_t0 = now;
 	}
 
@@ -528,6 +636,7 @@ namespace rsx::vd1_wait
 			s.f_t0 = now;
 			s.f_last_flip = now;
 			s.f = {};
+			s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
 			s.f_flips = s.f_over18 = s.f_over25 = 0;
 			s.f_worst = 0;
 			s.f_reads = s.f_overflow = 0;
@@ -591,15 +700,16 @@ namespace rsx::vd1_wait
 		const u64 window = now - s.f_t0;
 
 		rsx_log.notice("vanillad1: FRAME 5s: %.2f s, flips %u (%.2f a second), flip to flip over 18 ms %u, over 25 ms %u, worst %.2f ms; "
-			"ms a second of the RSX thread: work %.1f (the rest: not in the waits below), card %.1f, empty list %.1f, sdsm self-jump %.1f, "
-			"other self-jumps %.1f, semaphore %.1f, lock %.1f; own clock reads %.3f ms a second (%llu, %.1f ns each, timed here)%s",
+			"ms a second of the RSX thread: work %.1f (the rest: not in the waits below), card %.1f (of it the read-back here %.1f), "
+			"empty list %.1f, sdsm self-jump %.1f, other self-jumps %.1f, semaphore %.1f, lock %.1f (of it the texture cache lock %.1f); own clock reads %.3f ms a second (%llu, %.1f ns each, timed here)%s",
 			secs, s.f_flips, s.f_flips / secs, s.f_over18, s.f_over25, static_cast<f64>(s.f_worst) * ms_per_tick,
-			ms(window - std::min(window, waits)), ms(f.tsc[k_card]), ms(f.tsc[k_empty]), ms(f.tsc[k_sdsm]), ms(f.tsc[k_selfjump]),
-			ms(f.tsc[k_semaphore]), ms(f.tsc[k_lock]), static_cast<f64>(s.f_reads) * ns_per_read / 1e6 / secs, s.f_reads, ns_per_read,
+			ms(window - std::min(window, waits)), ms(f.tsc[k_card]), ms(s.f_readback), ms(f.tsc[k_empty]), ms(f.tsc[k_sdsm]),
+			ms(f.tsc[k_selfjump]), ms(f.tsc[k_semaphore]), ms(f.tsc[k_lock]), ms(s.f_texlock), static_cast<f64>(s.f_reads) * ns_per_read / 1e6 / secs, s.f_reads, ns_per_read,
 			s.f_overflow ? fmt::format("; %u waits not timed (the stack full)", s.f_overflow) : std::string());
 
 		s.f_t0 = now;
 		s.f = {};
+		s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
 		s.f_flips = s.f_over18 = s.f_over25 = 0;
 		s.f_worst = 0;
 		s.f_reads = 0;

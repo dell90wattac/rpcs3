@@ -4327,6 +4327,7 @@ namespace rsx
 
 	void thread::on_notify_memory_mapped(u32 address, u32 size)
 	{
+		rsx::vd1_wait::site_tag vd1_st("map"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 		// In the case where an unmap is followed shortly after by a remap of the same address space
 		// we must block until RSX has invalidated the memory
 		// or lock m_mtx_task and do it ourselves
@@ -4350,6 +4351,7 @@ namespace rsx
 
 	void thread::on_notify_pre_memory_unmapped(u32 address, u32 size, std::vector<std::pair<u64, u64>>& event_data)
 	{
+		rsx::vd1_wait::site_tag vd1_st("unmap"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 		// Always flush MM if memory mapping is going to change.
 		rsx::mm_flush();
 
