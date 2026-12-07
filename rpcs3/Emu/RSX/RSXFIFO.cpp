@@ -21,6 +21,7 @@
 #include <cstring>
 #include <vector>
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
+#include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80) and its sync points
 
 using spu_rdata_t = std::byte[128];
 
@@ -376,6 +377,7 @@ namespace rsx
 						// vanillad1: sdsm on the GPU (X301.2): the backend times sdsm's self-jump and may finish the job here (it zeroes the block)
 						if (m_thread->m_vd1_sdsm_on)
 						{
+							vd1_s2::sync(vd1_ticket::event::selfjump); // vanillad1: X548.3 S2.1: the hook is back-half work (mode 1 only)
 							m_thread->vd1_sdsm_selfjump(addr, vm::read32(addr) == m_memwatch_cmp);
 						}
 
@@ -1742,6 +1744,10 @@ namespace rsx
 		case NV4097_CLEAR_SURFACE: case NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE: case NV4097_TEXTURE_READ_SEMAPHORE_RELEASE:
 		case NV406E_SEMAPHORE_RELEASE: case NV406E_SET_REFERENCE: case NV4097_GET_REPORT: case NV4097_CLEAR_REPORT_VALUE:
 		case NV3089_IMAGE_IN: case NV0039_BUFFER_NOTIFY: case GCM_FLIP_COMMAND:
+		// vanillad1: X548.3 S2.2: what q2 found missing (q2_waits.md section 4)
+		case NV4097_NOTIFY: case NV4097_WAIT_FOR_IDLE: case NV4097_SET_RENDER_ENABLE: case NV4097_SET_ZCULL_EN:
+		case NV4097_SET_ZCULL_STATS_ENABLE: case NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE: case GCM_SET_USER_COMMAND:
+		case GCM_FLIP_HEAD: case GCM_FLIP_HEAD + 1:
 			return true;
 		default:
 			return (reg >= NV308A_COLOR && reg < NV308A_COLOR + 0x700) || (reg >= GCM_DRIVER_QUEUE && reg < GCM_DRIVER_QUEUE + 8);
@@ -1755,7 +1761,8 @@ namespace rsx
 		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
 		const bool vd1_mtime_on = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X535 METHODTIME (with SP41)
 		const bool vd1_tcdrop = vd1::live(vd1::lf::SP58) != 0;    // vanillad1: X535 the constant uploads dropped
-		vd1_ticket::g_on = vd1::live(vd1::lf::SP66) | vd1::live(vd1::lf::SP67); // vanillad1: X548.3 S1 the draw ticket
+		// vanillad1: X548.3 S1 the draw ticket; S2.1: the split's mode 1 (bit 2) needs the marks too
+		vd1_ticket::g_on = vd1::live(vd1::lf::SP66) | vd1::live(vd1::lf::SP67) | (vd1_halves::g_mode << 2);
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -1903,7 +1910,7 @@ namespace rsx
 		if (cmd & (0xffff0000 | RSX_METHOD_NON_METHOD_CMD_MASK)) [[unlikely]]
 		{
 			// vanillad1: label batching (P9): the FIFO ran dry (FIFO_EMPTY, also the jump-to-self spin; not the game's NOP padding, FIFO_NOP): the guest may be waiting for a label
-			if (m_vd1_label_open && cmd == FIFO::FIFO_EMPTY) { m_vd1_flush_why = 'E'; vd1_label_flush(); } // vanillad1: label safety (X421): why
+			if (m_vd1_label_open && cmd == FIFO::FIFO_EMPTY) { vd1_s2::sync(vd1_ticket::event::position); m_vd1_flush_why = 'E'; vd1_label_flush(); } // vanillad1: label safety (X421): why; X548.3 S2.1: a position marker
 			// Check for special FIFO commands
 			switch (cmd)
 			{
@@ -1964,6 +1971,7 @@ namespace rsx
 			// vanillad1: label safety (X421): bit 32 writes an open batch at a jump, call or return; the trace notes them
 			if (m_vd1_label_open && (m_vd1_label_safe & 32)) [[unlikely]]
 			{
+				vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the batch is B's (mode 1 only)
 				m_vd1_flush_why = 'J';
 				vd1_label_flush();
 			}
@@ -2339,6 +2347,7 @@ namespace rsx
 				reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
 				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE))) [[unlikely]]
 			{
+				vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the batch is B's (mode 1 only)
 				m_vd1_flush_why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
 				vd1_label_flush();
 			}
@@ -2458,6 +2467,8 @@ namespace rsx
 				if (state & cpu_flag::again)
 				{
 					m_ctx->register_state->decode(reg, m_ctx->register_state->latch);
+					// vanillad1: X548.3 S2.1: a sync point inside the handler may have carried the word's first mark already
+					if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_word(reg);
 					break;
 				}
 			}

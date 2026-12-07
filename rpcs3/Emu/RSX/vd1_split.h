@@ -1,0 +1,274 @@
+#pragma once
+
+// vanillad1: X548.3 S2.1 + S2.2 (re/notes/X548.3/s2a_brief.md, s2_plan.md; the lead's order A, three modes): the split's mode
+// on one thread. The live switch SP80, read at the flip (the quiet point where the mode changes; never inside a draw):
+//   0 = inline (the default, what is played): B's file is the global, back_ctx() the thread's m_ctx, no ticket is built and
+//       no stream is touched. What it costs: one branch at each sync point below (a back-half event), one live read a flip,
+//       and the safety net's compare in back_regs() / back_ctx() (vd1_halves.h).
+//   1 = copy on one thread: at every sync point (a command-side call into back-half code) the marks since the last one become
+//       a ticket with their VALUES (vd1_ticket.h build), put into the stream (vd1_stream.h) and taken at once by B on the same
+//       thread (vd1_ticket.h apply into vd1_halves::g_b_regs). Every back-half read goes to B's copy. The draw's clause rides
+//       the begin and end tickets; B draws and walks its own clause; the command side then replays the clause's barriers
+//       into its own file (after_draw), so the global stays what stock has. SP66=2 compares B's file with the global at
+//       every ticket (1: at the flip); SP67 / mode 1: the lines "TICKET 10s" and "STREAM 10s".
+// Switching: 0 -> 1 = a full copy of the global into B's file (registers, program, constants, vertex info, the clause) as
+// one ticket of kind full_copy; 1 -> 0 = back to the global and m_ctx (the global is always complete). RSX thread only.
+
+#include "Emu/RSX/vd1_halves.h"
+#include "Emu/RSX/vd1_ticket.h"
+#include "Emu/RSX/vd1_stream.h"
+#include "Emu/vd1_live.h"
+#include "util/logs.hpp"
+#include "util/sysinfo.hpp"
+#include "util/tsc.hpp"
+
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace rsx::vd1_s2
+{
+	using vd1_ticket::event;
+	static_assert(static_cast<u32>(event::count) <= sizeof(vd1_stream::counters_t::by_kind) / sizeof(u64));
+
+	// B: every ticket in the stream, in order, into B's file
+	inline void drain()
+	{
+		auto& ring = vd1_stream::g_ring;
+		while (const u32* t = ring.peek())
+		{
+			vd1_ticket::apply(t, vd1_halves::g_b_regs);
+			ring.pop(t[0]);
+		}
+	}
+
+	// B's file made the global again (the check found a difference: a write the marks missed; logged by the TICKET line)
+	inline void resync_b()
+	{
+		vd1_halves::g_b_regs = rsx::method_registers; // rsx_state::operator=: registers, program, constants, vertex info
+	}
+
+	// A sync point, mode 1: the marks (and the clause when asked) as one ticket in the stream; B, the same thread, takes it
+	// at once. A sync with nothing to carry builds nothing.
+	inline void sync_slow(event kind, bool clause)
+	{
+		auto& sc = vd1_stream::g_ctr;
+		if (!vd1_halves::g_pending.load(std::memory_order_relaxed) && !clause)
+		{
+			sc.empty_syncs++;
+			return;
+		}
+
+		const rsx_state& live = rsx::method_registers;
+		const u64 t0 = utils::get_tsc();
+		const vd1_ticket::shape_t s = vd1_ticket::measure(live, clause);
+		auto& ring = vd1_stream::g_ring;
+		u64 t1 = 0;
+
+		if (s.total > vd1_stream::ring_words / 2) [[unlikely]]
+		{
+			// More than the ring takes in one piece (only a huge inline-array clause can be): built aside, applied after the
+			// tickets before it
+			std::vector<u32> big(s.total);
+			vd1_ticket::build(big.data(), s, live, kind);
+			vd1_ticket::clear_marks();
+			t1 = utils::get_tsc();
+			drain();
+			vd1_ticket::apply(big.data(), vd1_halves::g_b_regs);
+			sc.oversize++;
+		}
+		else
+		{
+			u32* out = ring.begin_write(s.total);
+			if (!out) [[unlikely]]
+			{
+				// Back-pressure: on one thread the producer lets the consumer run first
+				sc.stop_full++;
+				drain();
+				out = ensure(ring.begin_write(s.total));
+			}
+
+			vd1_ticket::build(out, s, live, kind);
+			vd1_ticket::clear_marks();
+			ring.commit();
+			sc.high_water = std::max<u64>(sc.high_water, ring.used());
+			t1 = utils::get_tsc();
+			drain();
+		}
+
+		const u64 t2 = utils::get_tsc();
+		sc.tsc_build += t1 - t0;
+		sc.tsc_apply += t2 - t1;
+		sc.tickets++;
+		sc.words += s.total;
+		sc.words_max = std::max<u64>(sc.words_max, s.total);
+		sc.clauses += s.clause != 0;
+		sc.fulls += s.full;
+		sc.by_kind[static_cast<u32>(kind)]++;
+
+		// S1's TICKET counters, the same meaning in both modes
+		auto& c = vd1_ticket::g_ctr;
+		c.events++;
+		if (kind == event::begin) c.ev_begin++;
+		else if (kind == event::end) c.ev_end++;
+		c.words += s.regs;
+		c.slots += s.slots;
+		c.progw += s.prog_n;
+		c.vinfo += s.vinfo;
+		c.bytes += u64{s.total} * 4;
+		c.bytes_max = std::max<u64>(c.bytes_max, u64{s.total} * 4);
+		c.full += s.full;
+
+		// The check (SP66=2): B's file against the live global after every ticket
+		if (vd1_ticket::check_mode() >= 2) [[unlikely]]
+		{
+			c.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, live))
+			{
+				c.diff_events++;
+				c.diff_words += d;
+				resync_b();
+			}
+			sc.tsc_compare += utils::get_tsc() - t2;
+		}
+	}
+
+	// A sync point on the command side: before code that reads the back half's state is called (one branch with SP80=0)
+	inline void sync(event kind, bool clause = false)
+	{
+		if (vd1_halves::g_mode) [[unlikely]]
+		{
+			sync_slow(kind, clause);
+		}
+	}
+
+	// The command side after B drew a clause on its copy (mode 1): the clause's barriers replayed into the command side's own
+	// file (ctx = the handlers' context, the global), as stock's draw left the global. Called only if the draw began in mode 1.
+	inline void after_draw(context* ctx)
+	{
+		const u64 t0 = utils::get_tsc();
+		ctx->register_state->current_draw_clause.vd1_replay_registers(ctx);
+		auto& sc = vd1_stream::g_ctr;
+		sc.replays++;
+		sc.tsc_replay += utils::get_tsc() - t0;
+	}
+
+	inline void log_10s(u64 now_us)
+	{
+		auto& sc = vd1_stream::g_ctr;
+		const f64 secs = static_cast<f64>(now_us - sc.t_last_us) / 1e6;
+		const f64 ms_tick = 1000. / static_cast<f64>(utils::get_tsc_freq());
+		const auto ms = [&](u64 t) { return static_cast<f64>(t) * ms_tick / secs; };
+
+		std::string kinds;
+		for (u32 k = 0; k < static_cast<u32>(event::count); ++k)
+		{
+			if (sc.by_kind[k])
+			{
+				fmt::append(kinds, " %s %llu", vd1_ticket::event_names[k], sc.by_kind[k]);
+			}
+		}
+
+		rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; tickets %.0f a second (%.1f KB a second, max %llu B; with the clause %llu, full copies %llu, "
+			"oversize %llu); the ring's high water %llu B of %u B; ms a second: A building %.2f + B applying %.2f = %.2f (the mark: under 40), "
+			"A's replay after a draw %.2f (%llu), the check %.2f; stops: ring full %llu; syncs with nothing to carry %llu; tickets by kind:%s",
+			vd1_halves::g_mode, static_cast<f64>(sc.tickets) / secs, static_cast<f64>(sc.words) * 4. / 1024. / secs, sc.words_max * 4, sc.clauses, sc.fulls,
+			sc.oversize, sc.high_water * 4, vd1_stream::ring_words * 4, ms(sc.tsc_build), ms(sc.tsc_apply), ms(sc.tsc_build + sc.tsc_apply),
+			ms(sc.tsc_replay), sc.replays, ms(sc.tsc_compare), sc.stop_full, sc.empty_syncs, kinds);
+
+		sc = {};
+		sc.t_last_us = now_us;
+	}
+
+	// The way between the modes (at the flip, never inside a draw)
+	inline void switch_mode(u32 want)
+	{
+		using namespace vd1_halves;
+		if (want == g_mode)
+		{
+			return;
+		}
+
+		vd1_ticket::g_shadow.valid = false; // S1's shadow (mode 0) starts again from a full copy
+
+		if (want)
+		{
+			vd1_stream::g_ring.init();
+
+			// B's file = the global: one ticket of the whole state with the clause, taken at once
+			vd1_ticket::clear_marks();
+			vd1_ticket::mark_full();
+			sync_slow(event::full_copy, true);
+			ensure(g_b_regs.vd1_views_bound_here()); // G2: B's views read B's own words
+
+			if (g_a_ctx)
+			{
+				g_b_ctx.rsxthr = g_a_ctx->rsxthr;
+			}
+
+			g_back_regs = &g_b_regs;
+			g_back_ctx = &g_b_ctx;
+			g_mode = 1;
+			vd1_ticket::g_on |= 4u;
+			vd1_stream::g_ctr.t_last_us = get_system_time();
+		}
+		else
+		{
+			// The global is always complete (A writes it; A replays the draws' barriers into it): B's copy is let go
+			drain();
+			vd1_ticket::clear_marks();
+			g_back_regs = &method_registers;
+			g_back_ctx = g_a_ctx;
+			g_mode = 0;
+			vd1_ticket::g_on &= ~4u;
+		}
+
+		rsx_log.notice("vanillad1: X548.3 S2: the split's mode %u -> %u (SP80): %s", want ? 0u : 1u, want,
+			want ? "copy on one thread (tickets through the stream into B's own file)" : "inline (B reads the global)");
+	}
+
+	// The flip (rsx::thread::flip, after the frame is presented): the mode switch when SP80 changed, and mode 1's flip work
+	// (the check at the flip, the 10-s lines). in_draw: a flip inside a draw's begin / end never switches.
+	inline void on_flip(bool in_draw)
+	{
+		const u32 want = vd1::live(vd1::lf::SP80) != 0 ? 1u : 0u;
+		if (want != vd1_halves::g_mode && !in_draw) [[unlikely]]
+		{
+			switch_mode(want);
+		}
+
+		if (!vd1_halves::g_mode) [[likely]]
+		{
+			return;
+		}
+
+		// Anything the command side wrote since the last sync point goes now, so the check sees B complete
+		sync_slow(event::flip, false);
+
+		auto& c = vd1_ticket::g_ctr;
+		c.ev_flip++;
+		if (vd1_ticket::check_mode() == 1)
+		{
+			c.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
+			{
+				c.diff_events++;
+				c.diff_words += d;
+				resync_b();
+			}
+		}
+
+		vd1_ticket::tick_10s();
+
+		const u64 now = get_system_time();
+		auto& sc = vd1_stream::g_ctr;
+		if (!sc.t_last_us)
+		{
+			sc.t_last_us = now;
+		}
+		else if (now - sc.t_last_us >= 10'000'000)
+		{
+			log_10s(now);
+		}
+	}
+}

@@ -6,6 +6,7 @@
 #include "Emu/RSX/Common/tiled_dma_copy.hpp"
 #include "Emu/RSX/Host/MM.h"
 #include "Emu/RSX/Utils/image_utils.hpp"
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 
 #include "context_accessors.define.h"
 
@@ -571,6 +572,7 @@ namespace rsx
 
 		void image_in(context* ctx, u32 /*reg*/, u32 /*arg*/)
 		{
+			vd1_s2::sync(vd1_ticket::event::transfer_3089); // vanillad1: X548.3 S2.1: a sync point
 			auto [success, src, dst] = decode_transfer_registers(ctx);
 			if (!success)
 			{
