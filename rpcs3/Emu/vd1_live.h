@@ -25,12 +25,19 @@ namespace vd1
 	X(SP60) \
 	X(SP61) \
 	X(SP63) \
-	X(SP64)
+	X(SP64) \
+	X(SP70) X(SP71) X(SP72) X(SP73)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
 	// vanillad1: X537: SP64 = the audio link counters (lv2/vd1_links.h: 1 count; the lines "links 10s" and "lwm 10s")
-	// (SP62 is not used: build 2's texture part 2 was not built; 134 of the 160 flags used)
+	// vanillad1: X549.2 (the Deck's build 1; SP62 and SP65-SP69 are X548's on its p41 branches, so these start at 70):
+	// SP70 = SPUOUT, the SPU threads' time by place and host state (SPUThread.cpp vd1_jq, the line "SPUOUT 10s"; 1 count);
+	// SP71 = an SPU holding no job waits in the OS instead of busy-waiting (a mask: 1 in the SPURS kernel or its idle, 2 in
+	// the engine's job queue kernel between jobs, 4 in another workload); SP72 = the busy wait before that sleep in us (0 =
+	// at once); SP73 = RSXIDLE, the RSX thread with an empty command stream (RSX/vd1_rsxidle.h: 1 count, N >= 2 also a
+	// timed wait of N us after 32 empty polls; the line "RSXIDLE 10s")
+	// (SP62 is not used here: build 2's texture part 2 was not built; 138 of the 160 flags used)
 
 	enum class lf : u32
 	{

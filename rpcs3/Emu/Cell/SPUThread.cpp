@@ -524,6 +524,10 @@ waitpkg_func static void __tpause(u32 cycles, u32 cstate)
 namespace vm
 {
 	std::array<atomic_t<reservation_waiter_t, 128>, 1024> g_resrv_waiters_count{};
+
+	// vanillad1 (X549.2, SPUOUT = SP70): the TSC of the last notification of each waiter variable (written by
+	// reservation_notifier_notify only while SP70 is on), so an SPU's OS wait can tell how late it ran after the change
+	u64 g_vd1_notify_tsc[1024]{};
 }
 
 void do_cell_atomic_128_store(u32 addr, const void* to_write);
@@ -4426,6 +4430,491 @@ namespace vd1_jq
 	static atomic_t<u64> s_cen_n[census_kinds]{}, s_cen_us[census_kinds]{}, s_cen_push[census_kinds]{};
 	static atomic_t<u64> s_cen_last_us{0};
 
+	// X549.2: the census's stale idle figure. A stretch is booked when it ends (the next take, or every 4096 zero reads), so
+	// one that began before a load (the threads stopped, no count read) was booked whole into the first line after it: the
+	// Deck's part 3 read millions of ms there. Each booked stretch is now cut at the start of the line's window.
+	static u64 census_span(u64 from, u64 to)
+	{
+		const u64 w = s_cen_last_us.load();
+		const u64 start = std::max(from, w);
+		return to > start ? to - start : 0;
+	}
+
+	// SP70 = SPUOUT (X549.2, the Deck's build 1): where a SPURS thread's time goes, above all while it holds no job. The
+	// Deck's census books 1.8-2.4 SPUs as "kernel between jobs" and about 1.2 hardware threads run SPU threads with no job.
+	// Every SPURS thread's wall time is split two ways at once, per 10 s:
+	//   by place: in a job (the census's open job with SP49=1; with SP49 off: pc at or above LS 0x4000 with the job queue
+	//   kernel resident); in the engine's job queue kernel (resident at LS 0xA00, no job); in the SPURS kernel or its idle
+	//   (pc below 0xA00); in another workload (pc at or above 0xA00 with another module loaded: the audio's);
+	//   by host state: guest code running (and any wait not listed); the GETLLAR busy wait (mwaitx / tpause / busy_wait);
+	//   the OS wait after it; the event-status busy spin; its OS wait; the SP55 idle sleep; another wait (an event wait
+	//   with no LR event, or the stock 200 us sleep that leaves the host to other threads).
+	// The place is read at every mark (a wait's start, a job's take and end) and holds for the guest code up to the next
+	// mark; a stretch of 0.5-2 s with no mark is booked apart as a gap (the thread was stopped: a load, a pause), a longer
+	// one is dropped. Also: the time outside jobs per workload id (wklCurrentId, LS 0x1DC of the SPURS kernel context);
+	// the OS waits' wakes (told of a change: how late the SPU ran after the notification; timed out: whether its line
+	// changed meanwhile, a missed wake); the top three GETLLAR lines of the busy wait by time; SP71's forced sleeps.
+	// Counting only: no wait, no store to guest memory. Threads of a "...CellSpursKernelGroup" only.
+	// 10-s line "vanillad1: SPUOUT 10s".
+	enum out_place : u32 { op_job, op_jq, op_spurs, op_other, op_count };
+	enum out_host : u32 { oh_run, oh_gbusy, oh_gwait, oh_ebusy, oh_ewait, oh_sleep, oh_owait, oh_count };
+	enum out_wake : u32 { ow_told, ow_told_t, ow_told_max, ow_timeout, ow_missed, ow_missed_t, ow_other, ow_count };
+	constexpr const char* out_place_names[op_count]{"job", "jq kernel", "SPURS kernel", "other workload"};
+	constexpr const char* out_host_names[oh_count]{"run", "getllar busy", "getllar os", "event busy", "event os", "sp55 sleep", "other wait"};
+	constexpr u32 out_wids = 18;   // 0-15, 16 = 0x20 (the system service), 17 = any other value
+	constexpr u32 out_lines = 8;   // per thread: the GETLLAR lines of the busy wait
+	constexpr u32 out_glines = 32; // shared (the last slot collects what does not fit)
+
+	struct out_state
+	{
+		u8 eligible;     // 0 not known yet, 1 a SPURS thread, 2 not
+		bool on;         // last is valid
+		u32 place, wid, open; // the place and workload id read at the last mark; the open wait (oh_run = none)
+		u64 last, t0, flushed;
+		u32 window;      // the window this thread last flushed into
+		u64 n[op_count][oh_count], t[op_count][oh_count];
+		u64 wid_t[out_wids];
+		u64 gap_n, gap_t, slp[2]; // gaps; SP71's forced sleeps (GETLLAR, event)
+		u64 w[ow_count];
+		u32 l_addr[out_lines], l_pc[out_lines], l_place[out_lines];
+		u64 l_t[out_lines];
+	};
+
+	static thread_local out_state t_o{};
+	static thread_local u64 t_slp_since = 0; // SP72: the TSC when this GETLLAR spin was first recognised
+	static atomic_t<u64> s_out_n[op_count * oh_count]{}, s_out_t[op_count * oh_count]{};
+	static atomic_t<u64> s_out_wid[out_wids]{}, s_out_gap[2]{}, s_out_slp[2]{}, s_out_w[ow_count]{};
+	static atomic_t<u32> s_out_laddr[out_glines]{}, s_out_lpc[out_glines]{}, s_out_lplace[out_glines]{};
+	static atomic_t<u64> s_out_lt[out_glines]{};
+	static atomic_t<u64> s_out_last_us{0}, s_out_active_us{0};
+	static atomic_t<u32> s_out_window{1}, s_out_threads{0};
+
+	// Ticks: the TSC when its rate is known, else microseconds
+	static u64 out_freq()
+	{
+		static const u64 s_freq = utils::get_tsc_freq() ? utils::get_tsc_freq() : 1'000'000;
+		return s_freq;
+	}
+
+	static u64 out_now()
+	{
+		return utils::get_tsc_freq() ? utils::get_tsc() : get_system_time();
+	}
+
+	static bool out_eligible(const spu_thread& spu)
+	{
+		if (!t_o.eligible) [[unlikely]]
+		{
+			t_o.eligible = spu.group && spu.group->name.ends_with("CellSpursKernelGroup") ? 1 : 2;
+		}
+
+		return t_o.eligible == 1;
+	}
+
+	static u32 out_classify(const spu_thread& spu)
+	{
+		if (t_c.t_take && vd1::live(vd1::lf::SP49))
+		{
+			return op_job;
+		}
+
+		const u32 pc = spu.pc;
+
+		if (pc < ls_kernel)
+		{
+			return op_spurs;
+		}
+
+		if (kernel_resident(spu))
+		{
+			return pc >= ls_job && !vd1::live(vd1::lf::SP49) ? op_job : op_jq;
+		}
+
+		return op_other;
+	}
+
+	static u32 out_wid(const spu_thread& spu)
+	{
+		const u32 id = spu._ref<u32>(0x1dc);
+		return id < 16 ? id : id == 0x20 ? 16 : 17;
+	}
+
+	// SP71 (X549.2): this SPU holds no job and sits where the mask says (1 the SPURS kernel or its idle, 2 the job queue
+	// kernel, 4 another workload): its busy waits may end in the existing OS wait sooner
+	static bool slp_wanted(const spu_thread& spu, u32 mask)
+	{
+		const u32 p = out_classify(spu);
+		return (p == op_spurs && (mask & 1)) || (p == op_jq && (mask & 2)) || (p == op_other && (mask & 4));
+	}
+
+	// SP72 in TSC ticks (0 = at once)
+	static u64 slp_ticks()
+	{
+		const u64 us = vd1::live(vd1::lf::SP72);
+		return utils::get_tsc_freq() ? us * (utils::get_tsc_freq() / 1'000'000) : 0;
+	}
+
+	static void out_book(u64 d, u32 host)
+	{
+		const u64 f = out_freq();
+
+		if (host == oh_run && d > f / 2)
+		{
+			t_o.gap_n++;
+			t_o.gap_t += d;
+			return;
+		}
+
+		t_o.n[t_o.place][host]++;
+		t_o.t[t_o.place][host] += d;
+
+		if (t_o.place != op_job)
+		{
+			t_o.wid_t[t_o.wid] += d;
+		}
+	}
+
+	static void out_flush(u64 now);
+
+	// The guest code since the last mark is booked to the place read then; a stretch over 2 s is dropped (SP70 was off)
+	static void out_book_run(u64 now)
+	{
+		if (t_o.on && now - t_o.last <= out_freq() * 2)
+		{
+			out_book(now - t_o.last, oh_run);
+		}
+
+		t_o.on = true;
+	}
+
+	static void out_begin(spu_thread& spu, u32 host)
+	{
+		if (!out_eligible(spu))
+		{
+			return;
+		}
+
+		const u64 now = out_now();
+		out_book_run(now);
+		t_o.place = out_classify(spu);
+		t_o.wid = out_wid(spu);
+		t_o.t0 = now;
+		t_o.open = host;
+	}
+
+	// The open wait ends. waiter: the reservation waiter variable it slept on (umax = none); changed: its line holds other
+	// data or another time now; timeout_us: the wait's bound
+	static u64 out_end(u32 waiter = umax, bool changed = false, u64 timeout_us = 0)
+	{
+		if (t_o.open == oh_run)
+		{
+			return 0;
+		}
+
+		const u64 now = out_now();
+		const u64 d = now - t_o.t0;
+		out_book(d, t_o.open);
+
+		if (waiter < 1024 && utils::get_tsc_freq())
+		{
+			const u64 told = vm::g_vd1_notify_tsc[waiter];
+
+			if (told >= t_o.t0 && told <= now)
+			{
+				t_o.w[ow_told]++;
+				t_o.w[ow_told_t] += now - told;
+				t_o.w[ow_told_max] = std::max(t_o.w[ow_told_max], now - told);
+			}
+			else if (timeout_us && d >= timeout_us * (out_freq() / 1'000'000) * 9 / 10)
+			{
+				t_o.w[ow_timeout]++;
+
+				if (changed)
+				{
+					t_o.w[ow_missed]++;
+					t_o.w[ow_missed_t] += d;
+				}
+			}
+			else
+			{
+				t_o.w[ow_other]++;
+			}
+		}
+
+		t_o.last = now;
+		t_o.open = oh_run;
+		out_flush(now);
+		return d;
+	}
+
+	// The census moved this SPU into or out of a job (SP49): the guest code so far is the old place's
+	static void out_place(u32 place)
+	{
+		if (!vd1::live(vd1::lf::SP70) || t_o.eligible != 1 || t_o.open != oh_run)
+		{
+			return;
+		}
+
+		const u64 now = out_now();
+		out_book_run(now);
+		t_o.place = place;
+		t_o.last = now;
+	}
+
+	// The GETLLAR busy wait's line (after out_end)
+	static void out_line(u32 addr, u32 pc, u64 d)
+	{
+		if (!d)
+		{
+			return;
+		}
+
+		u32 i = 0;
+
+		while (i < out_lines - 1 && t_o.l_addr[i] != addr && t_o.l_addr[i])
+		{
+			i++;
+		}
+
+		t_o.l_addr[i] = i == out_lines - 1 ? 0xffffffffu : addr;
+		t_o.l_pc[i] = pc;
+		t_o.l_place[i] = t_o.place;
+		t_o.l_t[i] += d;
+	}
+
+	struct out_scope
+	{
+		bool on;
+
+		out_scope(spu_thread& spu, u32 host)
+			: on(vd1::live(vd1::lf::SP70) != 0)
+		{
+			if (on) [[unlikely]]
+			{
+				out_begin(spu, host);
+			}
+		}
+
+		~out_scope()
+		{
+			if (on) [[unlikely]]
+			{
+				out_end();
+			}
+		}
+	};
+
+	static void out_flush(u64 now)
+	{
+		const u64 f = out_freq();
+
+		if (now - t_o.flushed < f / 50)
+		{
+			return;
+		}
+
+		t_o.flushed = now;
+
+		if (const u32 w = s_out_window.load(); t_o.window != w)
+		{
+			t_o.window = w;
+			s_out_threads++;
+		}
+
+		for (u32 p = 0; p < op_count; p++)
+		{
+			for (u32 h = 0; h < oh_count; h++)
+			{
+				if (t_o.n[p][h]) s_out_n[p * oh_count + h] += std::exchange(t_o.n[p][h], 0);
+				if (t_o.t[p][h]) s_out_t[p * oh_count + h] += std::exchange(t_o.t[p][h], 0);
+			}
+		}
+
+		for (u32 i = 0; i < out_wids; i++)
+		{
+			if (t_o.wid_t[i]) s_out_wid[i] += std::exchange(t_o.wid_t[i], 0);
+		}
+
+		if (t_o.gap_n) s_out_gap[0] += std::exchange(t_o.gap_n, 0);
+		if (t_o.gap_t) s_out_gap[1] += std::exchange(t_o.gap_t, 0);
+		if (t_o.slp[0]) s_out_slp[0] += std::exchange(t_o.slp[0], 0);
+		if (t_o.slp[1]) s_out_slp[1] += std::exchange(t_o.slp[1], 0);
+
+		for (u32 i = 0; i < ow_count; i++)
+		{
+			if (!t_o.w[i])
+			{
+				continue;
+			}
+
+			if (i == ow_told_max)
+			{
+				const u64 mine = std::exchange(t_o.w[i], 0);
+				s_out_w[i].fetch_op([mine](u64& v) { v = std::max(v, mine); });
+			}
+			else
+			{
+				s_out_w[i] += std::exchange(t_o.w[i], 0);
+			}
+		}
+
+		for (u32 i = 0; i < out_lines; i++)
+		{
+			if (!t_o.l_t[i]) continue;
+
+			u32 k = 0;
+
+			for (; k < out_glines - 1; k++)
+			{
+				const u32 have = s_out_laddr[k].load();
+
+				if (have == t_o.l_addr[i] || (!have && (s_out_laddr[k].compare_and_swap_test(0, t_o.l_addr[i]) || s_out_laddr[k].load() == t_o.l_addr[i])))
+				{
+					break;
+				}
+			}
+
+			s_out_lt[k] += std::exchange(t_o.l_t[i], 0);
+			s_out_lpc[k].release(t_o.l_pc[i]);
+			s_out_lplace[k].release(t_o.l_place[i]);
+			t_o.l_addr[i] = 0;
+		}
+
+		const u64 now_us = get_system_time();
+
+		// Nobody flushed for 2 s (SP70 was off, or everything stopped): a new window, nothing old in it
+		if (now_us - s_out_active_us.exchange(now_us) > 2'000'000)
+		{
+			for (auto& v : s_out_n) v.release(0);
+			for (auto& v : s_out_t) v.release(0);
+			for (auto& v : s_out_wid) v.release(0);
+			for (auto& v : s_out_gap) v.release(0);
+			for (auto& v : s_out_slp) v.release(0);
+			for (auto& v : s_out_w) v.release(0);
+			for (auto& v : s_out_lt) v.release(0);
+			for (auto& v : s_out_laddr) v.release(0);
+			s_out_threads.release(0);
+			s_out_window++;
+			s_out_last_us.release(now_us);
+			return;
+		}
+
+		const u64 last = s_out_last_us.load();
+
+		if (!last)
+		{
+			s_out_last_us.compare_and_swap(0, now_us);
+			return;
+		}
+
+		if (now_us - last < 10'000'000 || !s_out_last_us.compare_and_swap_test(last, now_us))
+		{
+			return;
+		}
+
+		const u32 threads = s_out_threads.exchange(0);
+		s_out_window++;
+		const double secs = (now_us - last) / 1e6;
+		const double ms_per = 1000. / f; // ticks to ms
+
+		u64 n[op_count][oh_count], t[op_count][oh_count];
+		u64 place_t[op_count]{}, all_t = 0;
+
+		for (u32 p = 0; p < op_count; p++)
+		{
+			for (u32 h = 0; h < oh_count; h++)
+			{
+				n[p][h] = s_out_n[p * oh_count + h].exchange(0);
+				t[p][h] = s_out_t[p * oh_count + h].exchange(0);
+				place_t[p] += t[p][h];
+			}
+
+			all_t += place_t[p];
+		}
+
+		std::string cells;
+
+		for (u32 p = 0; p < op_count; p++)
+		{
+			fmt::append(cells, "%s%s %.2f SPUs [", p ? "; " : "", out_place_names[p], place_t[p] * ms_per / 1000. / secs);
+
+			for (u32 h = 0; h < oh_count; h++)
+			{
+				fmt::append(cells, "%s%s %llu:%.1f", h ? ", " : "", out_host_names[h], n[p][h], t[p][h] * ms_per);
+			}
+
+			cells += "]";
+		}
+
+		u64 host_t[oh_count]{};
+
+		for (u32 h = 0; h < oh_count; h++)
+		{
+			for (u32 p = 0; p < op_count; p++)
+			{
+				host_t[h] += t[p][h];
+			}
+		}
+
+		std::string hosts;
+
+		for (u32 h = 0; h < oh_count; h++)
+		{
+			fmt::append(hosts, "%s%s %.2f", h ? ", " : "", out_host_names[h], host_t[h] * ms_per / 1000. / secs);
+		}
+
+		std::string wids;
+
+		for (u32 i = 0; i < out_wids; i++)
+		{
+			if (const u64 v = s_out_wid[i].exchange(0))
+			{
+				fmt::append(wids, " %s:%.1f", i < 16 ? fmt::format("%u", i) : i == 16 ? std::string("sys") : std::string("x"), v * ms_per);
+			}
+		}
+
+		struct line_row
+		{
+			u32 addr, pc, place;
+			u64 t;
+		};
+
+		line_row rows[out_glines]{};
+
+		for (u32 k = 0; k < out_glines; k++)
+		{
+			rows[k] = {s_out_laddr[k].load(), s_out_lpc[k].load(), s_out_lplace[k].load(), s_out_lt[k].exchange(0)};
+			s_out_laddr[k].release(0);
+		}
+
+		std::sort(rows, rows + out_glines, [](const line_row& a, const line_row& b) { return a.t > b.t; });
+		std::string lines;
+
+		for (u32 k = 0; k < 3 && rows[k].t; k++)
+		{
+			fmt::append(lines, " 0x%08x:%.1f:pc 0x%05x:%s", rows[k].addr, rows[k].t * ms_per, rows[k].pc, out_place_names[std::min<u32>(rows[k].place, op_count - 1)]);
+		}
+
+		u64 w[ow_count];
+
+		for (u32 i = 0; i < ow_count; i++)
+		{
+			w[i] = s_out_w[i].exchange(0);
+		}
+
+		const u64 gap_n = s_out_gap[0].exchange(0), gap_t = s_out_gap[1].exchange(0);
+		const u64 slp_g = s_out_slp[0].exchange(0), slp_e = s_out_slp[1].exchange(0);
+		const double us_per = 1e6 / f;
+
+		spu_log.warning("vanillad1: SPUOUT 10s: SP70=%u SP71=%u SP72=%u SP49=%u: threads %u, all %.2f SPUs (job %.2f, outside jobs %.2f); by host: %s; by place and host, count:ms: %s; gaps %llu %.1f ms; "
+			"OS waits' wakes: told %llu (late %.1f us a wake, worst %.1f us), timed out %llu (the line changed meanwhile %llu, %.1f ms), other %llu; SP71 forced sleeps: getllar %llu, event %llu; "
+			"outside jobs by workload id, ms:%s; top GETLLAR busy lines addr:ms:pc:place:%s (%.1f s)",
+			vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP71), vd1::live(vd1::lf::SP72), vd1::live(vd1::lf::SP49), threads, all_t * ms_per / 1000. / secs,
+			place_t[op_job] * ms_per / 1000. / secs, (all_t - place_t[op_job]) * ms_per / 1000. / secs, hosts, cells, gap_n, gap_t * ms_per,
+			w[ow_told], w[ow_told] ? w[ow_told_t] * us_per / w[ow_told] : 0., w[ow_told_max] * us_per, w[ow_timeout], w[ow_missed], w[ow_missed_t] * ms_per, w[ow_other],
+			slp_g, slp_e, wids, lines, secs);
+	}
+
 	// SP50 (X529 build 2): a wait in place of a no-op re-queue. Build 1's census: three job kinds are 77 % of all job takes
 	// and each run ends by pushing a copy of its own entry back onto its queue (edge_culling's function at LS 0x4900 reads
 	// the current queue and entry from the kernel context, LS 0x3e90 / 0x3e94; only these three images hold such a
@@ -4728,16 +5217,19 @@ namespace vd1_jq
 		}
 		else if (t_c.t_close)
 		{
+			// X549.2: each stretch cut at the line's window start (census_span)
 			if (t_c.t_idle)
 			{
-				t_c.c[2] += t_c.t_idle - t_c.t_close;
-				t_c.c[3] += now - t_c.t_idle;
+				t_c.c[2] += census_span(t_c.t_close, t_c.t_idle);
+				t_c.c[3] += census_span(t_c.t_idle, now);
 			}
 			else
 			{
-				t_c.c[2] += now - t_c.t_close;
+				t_c.c[2] += census_span(t_c.t_close, now);
 			}
 		}
+
+		out_place(op_job); // X549.2 SPUOUT (SP70): from here this SPU is in a job
 
 		t_c.t_take = now;
 		t_c.t_idle = 0;
@@ -4774,6 +5266,8 @@ namespace vd1_jq
 		t_c.c[0]++;
 		t_c.c[1] += us;
 		t_c.c[10] += !raw;
+		out_place(op_jq); // X549.2 SPUOUT (SP70): the job is over, the job queue kernel's time from here
+
 		t_c.t_take = 0;
 		t_c.t_close = now;
 		t_c.t_idle = 0;
@@ -4818,8 +5312,8 @@ namespace vd1_jq
 
 				if (t_c.t_idle)
 				{
-					t_c.c[2] += t_c.t_idle - t_c.t_close;
-					t_c.c[3] += now - t_c.t_idle;
+					t_c.c[2] += census_span(t_c.t_close, t_c.t_idle); // X549.2: cut at the window start
+					t_c.c[3] += census_span(t_c.t_idle, now);
 					t_c.t_close = now;
 					t_c.t_idle = now;
 				}
@@ -6169,6 +6663,8 @@ namespace vd1_jq
 		{
 			t_c.t_idle = t0;
 		}
+
+		out_scope vd1_os(spu, oh_sleep); // X549.2 SPUOUT (SP70): the SP55 idle sleep
 
 		spu.state += cpu_flag::wait;
 		s_wake_waiters++;
@@ -7924,6 +8420,28 @@ bool spu_thread::process_mfc_cmd()
 								}
 							}
 
+							// vanillad1 (X549.2, SP71 / SP72): an SPU holding no job, where SP71's mask says, takes the OS wait
+							// below (the stock path after 400,000 ticks of busy waiting) at once, or after SP72 us of the stock
+							// spin. Timing only: that path returns the same unchanged line, or goes on as a changed one.
+							if (const u32 vd1_m = vd1::live(vd1::lf::SP71)) [[unlikely]]
+							{
+								if (getllar_busy_waiting_switch != 0 && vd1_jq::slp_wanted(*this, vd1_m))
+								{
+									if (!getllar_spin_count)
+									{
+										vd1_jq::t_slp_since = perf0.get();
+									}
+
+									if (const u64 vd1_t = vd1_jq::slp_ticks(); !vd1_t || perf0.get() - vd1_jq::t_slp_since >= vd1_t)
+									{
+										getllar_spin_count = std::min<u32>(getllar_spin_count + 1, u16{umax});
+										getllar_busy_waiting_switch = 0;
+										vd1_jq::t_o.slp[0]++;
+										return false;
+									}
+								}
+							}
+
 							getllar_spin_count = std::min<u32>(getllar_spin_count + 1, u16{umax});
 
 							if (getllar_busy_waiting_switch == umax && getllar_spin_count == 4)
@@ -7975,6 +8493,14 @@ bool spu_thread::process_mfc_cmd()
 							{
 								getllar_wait_time[(addr % SPU_LS_SIZE) / 128].front() = 0;
 
+								// vanillad1 (X549.2, SPUOUT = SP70): the GETLLAR busy wait, by place and line
+								const bool vd1_out = vd1::live(vd1::lf::SP70) != 0;
+
+								if (vd1_out) [[unlikely]]
+								{
+									vd1_jq::out_begin(*this, vd1_jq::oh_gbusy);
+								}
+
 #if defined(ARCH_X64)
 								if (utils::has_um_wait())
 								{
@@ -8002,6 +8528,11 @@ bool spu_thread::process_mfc_cmd()
 									busy_wait(300);
 								}
 
+								if (vd1_out) [[unlikely]]
+								{
+									vd1_jq::out_line(addr, pc, vd1_jq::out_end());
+								}
+
 								if (getllar_spin_count == 3)
 								{
 									// Check other reservations in other threads
@@ -8021,11 +8552,26 @@ bool spu_thread::process_mfc_cmd()
 
 						usz cache_line_waiter_index = umax;
 
+						// vanillad1 (X549.2, SPUOUT = SP70): the OS wait after the GETLLAR spin, and how late its wake was
+						const bool vd1_out = vd1::live(vd1::lf::SP70) != 0;
+						u32 vd1_wi = umax;
+
+						if (vd1_out) [[unlikely]]
+						{
+							vd1_jq::out_begin(*this, vd1_jq::oh_gwait);
+						}
+
 						if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(addr, rtime); wait_var)
 						{
+							vd1_wi = static_cast<u32>(wait_var - vm::g_resrv_waiters_count.data());
 							cache_line_waiter_index = register_cache_line_waiter(addr);
 							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{100'000});
 							vm::reservation_notifier_end_wait(*wait_var);
+						}
+
+						if (vd1_out) [[unlikely]]
+						{
+							vd1_jq::out_end(vd1_wi, (res.load() & -128) != rtime || !cmp_rdata(rdata, data), 100);
 						}
 
 						deregister_cache_line_waiter(cache_line_waiter_index);
@@ -9280,6 +9826,34 @@ s64 spu_thread::get_ch_value(u32 ch)
 			eventstat_busy_waiting_switch = value ? 1 : 0;
 		}
 
+		// vanillad1 (X549.2, SP71 / SP72): an SPU holding no job, where SP71's mask says, ends this busy spin in the OS wait
+		// below at once (SP72 = 0) or after SP72 us instead of the stock 3 ms (under 9 host threads) / 50 ms. Timing only.
+		// The reservation data checking thread (12 host threads and more) keeps its stock spin: it watches for plain stores.
+		u64 vd1_stubborn_us = utils::get_thread_count() >= 9 ? 50'000 : 3000;
+
+		if (const u32 vd1_m = vd1::live(vd1::lf::SP71); vd1_m && eventstat_busy_waiting_switch == 1 && !is_reservation_data_checking_thread) [[unlikely]]
+		{
+			if (vd1_jq::slp_wanted(*this, vd1_m))
+			{
+				if (const u64 vd1_us = vd1::live(vd1::lf::SP72); vd1_us)
+				{
+					vd1_stubborn_us = std::min<u64>(vd1_stubborn_us, vd1_us);
+				}
+				else
+				{
+					eventstat_busy_waiting_switch = 0;
+				}
+
+				vd1_jq::t_o.slp[1]++;
+			}
+		}
+
+		// vanillad1 (X549.2, SPUOUT = SP70): did the reserved line change while this SPU slept (a wake late or missed)
+		const auto vd1_changed = [&](u32 a) -> bool
+		{
+			return !a || !resrv_mem || (vm::reservation_acquire(a).load() & -128) != rtime || !cmp_rdata(rdata, *resrv_mem);
+		};
+
 		for (bool is_first = true; !events.count; events = get_events(mask1 & ~SPU_EVENT_LR, true, true), is_first = false)
 		{
 			const auto old = +state;
@@ -9355,13 +9929,15 @@ s64 spu_thread::get_ch_value(u32 ch)
 				// Don't be stubborn, force operating sleep if too much time has passed
 				const u64 time_since = get_system_time() - eventstat_evaluate_time;
 
-				if (!is_reservation_data_checking_thread && time_since >= (utils::get_thread_count() >= 9 ? 50'000 : 3000))
+				if (!is_reservation_data_checking_thread && time_since >= vd1_stubborn_us) // vanillad1 (X549.2): stock unless SP71 / SP72
 				{
 					spu_log.trace("SPU RdEventStat wait for 0x%x failed", raddr);
 					history.front() = 2;
 					eventstat_busy_waiting_switch = 0;
 					continue;
 				}
+
+				vd1_jq::out_scope vd1_os(*this, vd1_jq::oh_ebusy); // vanillad1 (X549.2, SPUOUT = SP70): the event-status busy spin
 
 #if defined(ARCH_X64)
 				if (utils::has_um_wait())
@@ -9431,6 +10007,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 							if (thread_count && seed % thread_count < work_count - true_free)
 							{
 								// Make the SPU wait longer for other threads to do the work
+								vd1_jq::out_scope vd1_os(*this, vd1_jq::oh_owait); // vanillad1 (X549.2, SPUOUT = SP70)
 								thread_ctrl::wait_for(200);
 								continue;
 							}
@@ -9453,7 +10030,12 @@ s64 spu_thread::get_ch_value(u32 ch)
 							}
 							else if (check_cache_line_waiter())
 							{
+								// vanillad1 (X549.2, SPUOUT = SP70): the event-status OS wait on the SPURS line, and its wake
+								const u32 vd1_a = raddr;
+								const bool vd1_out = vd1::live(vd1::lf::SP70) != 0;
+								if (vd1_out) [[unlikely]] vd1_jq::out_begin(*this, vd1_jq::oh_ewait);
 								utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{200'000});
+								if (vd1_out) [[unlikely]] vd1_jq::out_end(static_cast<u32>(wait_var - vm::g_resrv_waiters_count.data()), vd1_changed(vd1_a), 200);
 							}
 
 							vm::reservation_notifier_end_wait(*wait_var);
@@ -9473,7 +10055,11 @@ s64 spu_thread::get_ch_value(u32 ch)
 						}
 						else if (check_cache_line_waiter())
 						{
+							// vanillad1 (X549.2, SPUOUT = SP70): the event-status OS wait (Linux), and its wake
+							const bool vd1_out = vd1::live(vd1::lf::SP70) != 0;
+							if (vd1_out) [[unlikely]] vd1_jq::out_begin(*this, vd1_jq::oh_ewait);
 							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{50'000});
+							if (vd1_out) [[unlikely]] vd1_jq::out_end(static_cast<u32>(wait_var - vm::g_resrv_waiters_count.data()), vd1_changed(_raddr), 50);
 						}
 
 						vm::reservation_notifier_end_wait(*wait_var);
@@ -9553,8 +10139,12 @@ s64 spu_thread::get_ch_value(u32 ch)
 						}
 						else if (check_cache_line_waiter())
 						{
+							// vanillad1 (X549.2, SPUOUT = SP70): the event-status OS wait (Windows), and its wake
+							const bool vd1_out = vd1::live(vd1::lf::SP70) != 0;
+							if (vd1_out) [[unlikely]] vd1_jq::out_begin(*this, vd1_jq::oh_ewait);
 							atomic_wait_engine::set_one_time_use_wait_callback(wait_cb);
 							utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{100'000});
+							if (vd1_out) [[unlikely]] vd1_jq::out_end(static_cast<u32>(wait_var - vm::g_resrv_waiters_count.data()), vd1_changed(_raddr), 100);
 						}
 
 						vm::reservation_notifier_end_wait(*wait_var);
@@ -9570,6 +10160,7 @@ s64 spu_thread::get_ch_value(u32 ch)
 				continue;
 			}
 
+			vd1_jq::out_scope vd1_os(*this, vd1_jq::oh_owait); // vanillad1 (X549.2, SPUOUT = SP70): an event wait with no LR
 			thread_ctrl::wait_on(state, old, 100);
 		}
 
