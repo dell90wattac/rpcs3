@@ -22,9 +22,27 @@ namespace
 	{
 		u64 calls = 0, words = 0, singles = 0, light = 0, sdsm = 0, other_fmt = 0;
 		u64 t_all = 0, t_light = 0, t_sdsm = 0, t_lock = 0, t_copy = 0, t_inval = 0, t_wake = 0, t_max = 0;
+		u64 faults = 0, t_fault = 0; // the lead's split: access-violation faults taken inside the copy (the handler's time)
 		u64 last_us = 0;
 	};
 	vd1_c308a_t s_vd1_c308a;
+}
+
+namespace rsx::nv308a
+{
+	// vanillad1: X548.3: set around color::impl's copy while SP59 is on; RSXThread.cpp's access-violation handler reports
+	// a fault taken there (a write into a page the texture cache protects) with the handler's time
+	thread_local bool vd1_in_copy = false;
+
+	void vd1_fault(u64 tsc)
+	{
+		s_vd1_c308a.faults++;
+		s_vd1_c308a.t_fault += tsc;
+	}
+}
+
+namespace
+{
 
 	void vd1_c308a_log()
 	{
@@ -36,10 +54,11 @@ namespace
 		const f64 ms_per_tick = 1000. / static_cast<f64>(utils::get_tsc_freq());
 		const auto ms = [&](u64 t) { return static_cast<f64>(t) * ms_per_tick / secs; };
 		rsx_log.notice("vanillad1: NV308A 10s: SP59=%u calls %llu (%.0f a second), words %llu, single words %llu (lighting ready %llu, sdsm label %llu), "
-			"other formats %llu; ms a second: all %.2f = our lighting hook %.2f + our sdsm hook %.2f + reservation lock %.2f + copy %.2f + "
-			"fragment-program invalidate %.2f + our SPU wake %.2f + the rest %.2f; worst call %.1f us",
+			"other formats %llu; ms a second: all %.2f = our lighting hook %.2f + our sdsm hook %.2f + reservation lock %.2f + copy %.2f "
+			"(of it faults inside the copy %llu, their handler %.2f; the OS trap stays in the copy) + fragment-program invalidate %.2f + "
+			"our SPU wake %.2f + the rest %.2f; worst call %.1f us",
 			vd1::live(vd1::lf::SP59), c.calls, static_cast<f64>(c.calls) / secs, c.words, c.singles, c.light, c.sdsm, c.other_fmt,
-			ms(c.t_all), ms(c.t_light), ms(c.t_sdsm), ms(c.t_lock), ms(c.t_copy), ms(c.t_inval), ms(c.t_wake),
+			ms(c.t_all), ms(c.t_light), ms(c.t_sdsm), ms(c.t_lock), ms(c.t_copy), c.faults, ms(c.t_fault), ms(c.t_inval), ms(c.t_wake),
 			ms(c.t_all) - ms(c.t_light) - ms(c.t_sdsm) - ms(c.t_lock) - ms(c.t_copy) - ms(c.t_inval) - ms(c.t_wake),
 			static_cast<f64>(c.t_max) * ms_per_tick * 1000.);
 		c = {};
@@ -188,7 +207,9 @@ namespace rsx
 				if (dst_dma & CELL_GCM_LOCATION_MAIN)
 				{
 					// May overlap
+					if (vd1_t) vd1_in_copy = true; // vanillad1: X548.3
 					std::memmove(dst, src, data_length);
+					vd1_in_copy = false;
 					vd1_mark(s_vd1_c308a.t_copy, vd1_tc);
 
 					// vanillad1 (X531, SP55): the lighting ready word and sdsm's label are such single words: the SPU jobs
@@ -203,7 +224,9 @@ namespace rsx
 				else
 				{
 					// Never overlaps
+					if (vd1_t) vd1_in_copy = true; // vanillad1: X548.3
 					std::memcpy(dst, src, data_length);
+					vd1_in_copy = false;
 					vd1_mark(s_vd1_c308a.t_copy, vd1_tc);
 				}
 

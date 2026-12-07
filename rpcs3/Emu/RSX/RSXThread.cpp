@@ -31,11 +31,18 @@
 #include "Utilities/date_time.h"
 
 #include "util/asm.hpp"
+#include "util/tsc.hpp" // vanillad1: X548.3 NV308A 10s
 
 #include <span>
 #include <thread>
 #include <unordered_set>
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
+
+namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
+{
+	extern thread_local bool vd1_in_copy;
+	void vd1_fault(u64 tsc);
+}
 
 class GSRender;
 
@@ -827,6 +834,13 @@ namespace rsx
 	{
 		g_access_violation_handler = [this](u32 address, bool is_writing)
 		{
+			if (rsx::nv308a::vd1_in_copy) [[unlikely]] // vanillad1: X548.3 NV308A 10s: a fault inside the inline image copy
+			{
+				const u64 t0 = utils::get_tsc();
+				const bool r = on_access_violation(address, is_writing);
+				rsx::nv308a::vd1_fault(utils::get_tsc() - t0);
+				return r;
+			}
 			return on_access_violation(address, is_writing);
 		};
 
