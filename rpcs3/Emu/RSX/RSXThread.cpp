@@ -2262,6 +2262,7 @@ namespace rsx
 
 	rsx::flags32_t thread::get_fragment_program_export_config()
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
 		u32 expected_ctrl = 0;
 
 		// Programmable blending
@@ -2271,13 +2272,13 @@ namespace rsx
 
 			if (m_graphics_state.test(rsx::pipeline_config_dirty))
 			{
-				evaluate_programmable_blending_state(rsx::back_ctx(), expected_ctrl); // vanillad1: X548.3 S1
+				evaluate_programmable_blending_state(vd1_b, expected_ctrl); // vanillad1: X548.3 S1
 			}
 		}
 
 		// Resolve MSAA here if needed
 		if (!!(expected_ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) &&
-			REGS(rsx::back_ctx())->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
 			backend_config.supports_hw_msaa)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
@@ -2289,21 +2290,21 @@ namespace rsx
 			return expected_ctrl;
 		}
 
-		if (REGS(rsx::back_ctx())->current_draw_clause.classify_mode() != primitive_class::polygon)
+		if (REGS(vd1_b)->current_draw_clause.classify_mode() != primitive_class::polygon)
 		{
 			return expected_ctrl;
 		}
 
 		if (m_framebuffer_layout.zeta_address &&
-			REGS(rsx::back_ctx())->depth_test_enabled() &&
-			REGS(rsx::back_ctx())->depth_func() == rsx::comparison_function::equal)
+			REGS(vd1_b)->depth_test_enabled() &&
+			REGS(vd1_b)->depth_func() == rsx::comparison_function::equal)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE;
 		}
 
 		// Resolve MSAA here if needed
 		if ((expected_ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_ROP_MULTISAMPLED)) == RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE &&
-			REGS(rsx::back_ctx())->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
 			backend_config.supports_hw_msaa)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
@@ -2322,26 +2323,27 @@ namespace rsx
 	// at a per-frame constant block holding a clock, which RPCS3 compiled as a new program every tick.
 	bool thread::fragment_program_output_is_unused()
 	{
-		const u32 mrt_count = rsx::utility::get_mrt_buffers_count(REGS(rsx::back_ctx())->surface_color_target());
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
+		const u32 mrt_count = rsx::utility::get_mrt_buffers_count(REGS(vd1_b)->surface_color_target());
 		for (u32 i = 0; i < mrt_count; ++i)
 		{
-			if (REGS(rsx::back_ctx())->color_mask_r(i) || REGS(rsx::back_ctx())->color_mask_g(i) || REGS(rsx::back_ctx())->color_mask_b(i) || REGS(rsx::back_ctx())->color_mask_a(i))
+			if (REGS(vd1_b)->color_mask_r(i) || REGS(vd1_b)->color_mask_g(i) || REGS(vd1_b)->color_mask_b(i) || REGS(vd1_b)->color_mask_a(i))
 			{
 				return false;
 			}
 		}
 
-		if ((REGS(rsx::back_ctx())->shader_control() & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL)) ||
-			REGS(rsx::back_ctx())->alpha_test_enabled() ||
-			REGS(rsx::back_ctx())->msaa_alpha_to_coverage_enabled() ||
-			REGS(rsx::back_ctx())->polygon_stipple_enabled())
+		if ((REGS(vd1_b)->shader_control() & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL)) ||
+			REGS(vd1_b)->alpha_test_enabled() ||
+			REGS(vd1_b)->msaa_alpha_to_coverage_enabled() ||
+			REGS(vd1_b)->polygon_stipple_enabled())
 		{
 			return false;
 		}
 
 		for (u32 textures_ref = m_fp_original_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 		{
-			if ((textures_ref & 1) && REGS(rsx::back_ctx())->fragment_textures[i].enabled() && REGS(rsx::back_ctx())->fragment_textures[i].alpha_kill_enabled())
+			if ((textures_ref & 1) && REGS(vd1_b)->fragment_textures[i].enabled() && REGS(vd1_b)->fragment_textures[i].alpha_kill_enabled())
 			{
 				return false;
 			}
@@ -3225,46 +3227,47 @@ namespace rsx
 		ensure(!m_graphics_state.test(rsx::pipeline_state::fragment_program_ucode_dirty));
 
 		m_graphics_state.clear(rsx::pipeline_state::fragment_program_dirty);
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
 
 		current_fragment_program.ctrl &= fs_export_config_mask;
-		current_fragment_program.ctrl |= REGS(rsx::back_ctx())->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
-		current_fragment_program.texcoord_control_mask = REGS(rsx::back_ctx())->texcoord_control_mask();
-		current_fragment_program.two_sided_lighting = REGS(rsx::back_ctx())->two_side_light_en();
-		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(rsx::back_ctx())->surface_color_target());
+		current_fragment_program.ctrl |= REGS(vd1_b)->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
+		current_fragment_program.texcoord_control_mask = REGS(vd1_b)->texcoord_control_mask();
+		current_fragment_program.two_sided_lighting = REGS(vd1_b)->two_side_light_en();
+		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(vd1_b)->surface_color_target());
 
-		if (REGS(rsx::back_ctx())->shade_mode() == rsx::shading_mode::flat &&
+		if (REGS(vd1_b)->shade_mode() == rsx::shading_mode::flat &&
 			backend_config.supports_last_provoking_vertex)
 		{
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
 		}
 
-		if (REGS(rsx::back_ctx())->current_draw_clause.classify_mode() == primitive_class::polygon)
+		if (REGS(vd1_b)->current_draw_clause.classify_mode() == primitive_class::polygon)
 		{
 			if (!backend_config.supports_normalized_barycentrics)
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION;
 			}
 
-			if (REGS(rsx::back_ctx())->polygon_stipple_enabled())
+			if (REGS(vd1_b)->polygon_stipple_enabled())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_POLYGON_STIPPLE;
 			}
 		}
-		else if (REGS(rsx::back_ctx())->point_sprite_enabled() &&
-			REGS(rsx::back_ctx())->current_draw_clause.primitive == primitive_type::points)
+		else if (REGS(vd1_b)->point_sprite_enabled() &&
+			REGS(vd1_b)->current_draw_clause.primitive == primitive_type::points)
 		{
 			// Set high word of the control mask to store point sprite control
-			current_fragment_program.texcoord_control_mask |= u32(REGS(rsx::back_ctx())->point_sprite_control_mask()) << 16;
+			current_fragment_program.texcoord_control_mask |= u32(REGS(vd1_b)->point_sprite_control_mask()) << 16;
 		}
 
-		if (REGS(rsx::back_ctx())->alpha_test_enabled())
+		if (REGS(vd1_b)->alpha_test_enabled())
 		{
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ALPHA_TEST;
 		}
 
-		if (REGS(rsx::back_ctx())->msaa_alpha_to_coverage_enabled())
+		if (REGS(vd1_b)->msaa_alpha_to_coverage_enabled())
 		{
-			const bool is_multiple_samples = REGS(rsx::back_ctx())->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
+			const bool is_multiple_samples = REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
 			if (!backend_config.supports_hw_a2c || (!is_multiple_samples && !backend_config.supports_hw_a2c_1spp))
 			{
 				// Emulation required
@@ -3273,7 +3276,7 @@ namespace rsx
 		}
 
 		// Check if framebuffer is actually an XRGB format and not a WZYX format
-		switch (REGS(rsx::back_ctx())->surface_color())
+		switch (REGS(vd1_b)->surface_color())
 		{
 		case rsx::surface_color_format::w16z16y16x16:
 		case rsx::surface_color_format::w32z32y32x32:
@@ -3284,11 +3287,11 @@ namespace rsx
 			// Integer framebuffer formats. These can support sRGB output as well as some special rules for output quantization.
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER;
 			if (!(current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS) && // Cannot output sRGB from 32-bit registers
-				REGS(rsx::back_ctx())->framebuffer_srgb_enabled())
+				REGS(vd1_b)->framebuffer_srgb_enabled())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER;
 			}
-			if (REGS(rsx::back_ctx())->surface_is_swizzle_remapped())
+			if (REGS(vd1_b)->surface_is_swizzle_remapped())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP;
 			}
@@ -3302,7 +3305,7 @@ namespace rsx
 		{
 			if (!(textures_ref & 1)) continue;
 
-			auto &tex = REGS(rsx::back_ctx())->fragment_textures[i];
+			auto &tex = REGS(vd1_b)->fragment_textures[i];
 			current_fp_texture_state.clear(i);
 
 			if (!tex.enabled() || sampler_descriptors[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED)
@@ -3497,7 +3500,7 @@ namespace rsx
 		if (current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT)
 		{
 			//Check that the depth stage is not disabled
-			if (!REGS(rsx::back_ctx())->depth_test_enabled())
+			if (!REGS(vd1_b)->depth_test_enabled())
 			{
 				rsx_log.trace("FS exports depth component but depth test is disabled (INVALID_OPERATION)");
 			}
