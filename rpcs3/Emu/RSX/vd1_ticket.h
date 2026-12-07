@@ -101,7 +101,19 @@ namespace rsx::vd1_ticket
 	inline marks_t g_marks;
 	inline counters_t g_ctr;
 	inline shadow_t g_shadow;
+#if VD1_NOSPLIT
+	inline constexpr u32 g_on = 0; // vanillad1: X548.3 s2b part c: compiled out: every mark site's test folds away
+#else
 	inline u32 g_on = 0; // SP66 | SP67 | the split's mode (bit 2), read once a FIFO run (RSXFIFO.cpp), so the hot mark is one branch
+#endif
+
+	// vanillad1: X548.3 s2b: g_on's writer (vd1_split.h: once a FIFO run, the switch; nothing with VD1_NOSPLIT)
+	inline void set_on([[maybe_unused]] u32 v)
+	{
+#if !VD1_NOSPLIT
+		g_on = v;
+#endif
+	}
 	inline u64 g_missed_total = 0; // vanillad1: X548.3 S2.1: missed syncs since boot (never reset)
 	inline std::atomic<u64> g_missed_foreign{ 0 }; // vanillad1: X548.3 S2.1: missed syncs on other threads (not repaired)
 

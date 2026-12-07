@@ -169,12 +169,14 @@ namespace rsx::vd1_s2
 
 	// A sync point on the command side: before code that reads the back half's state is called (one branch with SP80=0 and
 	// SP66=0: the net's bool, set in mode 1 and with SP66 on)
-	inline void sync(event kind, bool clause = false)
+	inline void sync([[maybe_unused]] event kind, [[maybe_unused]] bool clause = false)
 	{
+#if !VD1_NOSPLIT
 		if (vd1_halves::g_net) [[unlikely]]
 		{
 			sync_net(kind, clause);
 		}
+#endif // VD1_NOSPLIT (s2b part c): a sync point is nothing
 	}
 
 	// vanillad1: X548.3 s2b: the net's bool (mode 1, or SP66 on). Turned on: no earlier mark counts as missed.
@@ -187,16 +189,18 @@ namespace rsx::vd1_s2
 			{
 				vd1_halves::g_pending.store(false, std::memory_order_relaxed);
 			}
-			vd1_halves::g_net = on;
+			vd1_halves::set_net_flag(on);
 		}
 	}
 
 	// vanillad1: X548.3 s2b: each FIFO run (RSXFIFO.cpp run_FIFO): S1's g_on (SP66 | SP67 | the mode's bit 2) and the net's bool
 	inline void on_fifo_run()
 	{
+#if !VD1_NOSPLIT // s2b part c: nothing (SP66 / SP67 do nothing; S1's marks and the net compiled out)
 		const u32 chk = vd1::live(vd1::lf::SP66);
-		vd1_ticket::g_on = chk | vd1::live(vd1::lf::SP67) | (vd1_halves::g_mode << 2);
+		vd1_ticket::set_on(chk | vd1::live(vd1::lf::SP67) | (vd1_halves::g_mode << 2));
 		set_net(chk != 0);
+#endif
 	}
 
 	// The command side after B drew a clause on its copy (mode 1): the clause's barriers replayed into the command side's own
@@ -274,8 +278,8 @@ namespace rsx::vd1_s2
 
 			g_back_regs = &g_b_regs;
 			g_back_ctx = &g_b_ctx;
-			g_mode = 1;
-			vd1_ticket::g_on |= 4u;
+			set_mode(1);
+			vd1_ticket::set_on(vd1_ticket::g_on | 4u);
 			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: on (mode 1)
 			vd1_stream::g_ctr.t_last_us = get_system_time();
 		}
@@ -286,8 +290,8 @@ namespace rsx::vd1_s2
 			vd1_ticket::clear_marks();
 			g_back_regs = &method_registers;
 			g_back_ctx = g_a_ctx;
-			g_mode = 0;
-			vd1_ticket::g_on &= ~4u;
+			set_mode(0);
+			vd1_ticket::set_on(vd1_ticket::g_on & ~4u);
 			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: off unless SP66 is on
 		}
 
@@ -297,8 +301,11 @@ namespace rsx::vd1_s2
 
 	// The flip (rsx::thread::flip, after the frame is presented): the mode switch when SP80 changed, and mode 1's flip work
 	// (the check at the flip, the 10-s lines). in_draw: a flip inside a draw's begin / end never switches.
-	inline void on_flip(bool in_draw)
+	inline void on_flip([[maybe_unused]] bool in_draw)
 	{
+#if VD1_NOSPLIT
+		return; // s2b part c: compiled out (SP80 does nothing)
+#endif
 		const u32 want = vd1::live(vd1::lf::SP80) != 0 ? 1u : 0u;
 		if (want != vd1_halves::g_mode && !in_draw) [[unlikely]]
 		{

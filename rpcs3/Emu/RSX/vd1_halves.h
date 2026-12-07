@@ -18,6 +18,7 @@
 // bool's test and one pointer load (no compare with B's address, no source_location argument). Mode 0 with SP66 on: the net
 // names back-half reads with command-side writes since the last sync point (the sites mode 1 would repair), nothing repaired.
 
+#include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 s2b: VD1_NOSPLIT
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/NV47/HW/context.h"
 
@@ -36,11 +37,32 @@ namespace rsx
 		inline rsx_state g_b_regs;
 		inline context g_b_ctx{ .rsxthr = nullptr, .register_state = &g_b_regs };
 
+#if VD1_NOSPLIT
+		// vanillad1: X548.3 s2b part c: the split compiled out: mode 0 and no net, as constants (every test of them folds away)
+		inline constexpr u32 g_mode = 0;
+		inline constexpr bool g_net = false;
+#else
 		// The split's active mode (0 inline, 1 copy on one thread): changed only by vd1_s2::switch_mode at the flip
 		inline u32 g_mode = 0;
 
 		// vanillad1: X548.3 s2b: the safety net's gate (mode 1, or SP66 on); RSX thread writes it (vd1_s2::set_net)
 		inline bool g_net = false;
+#endif
+
+		// vanillad1: X548.3 s2b: the two writers (nothing with VD1_NOSPLIT)
+		inline void set_mode([[maybe_unused]] u32 m)
+		{
+#if !VD1_NOSPLIT
+			g_mode = m;
+#endif
+		}
+
+		inline void set_net_flag([[maybe_unused]] bool on)
+		{
+#if !VD1_NOSPLIT
+			g_net = on;
+#endif
+		}
 
 		// The command side holds marks no sync point has carried yet (set by vd1_ticket's marks; cleared by a ticket, by S1's
 		// events, and in mode 0 with the net on by every sync point)
@@ -79,7 +101,17 @@ namespace rsx
 	inline context* vd1_back_ctx_of(context* c) { return c; }
 }
 
+#if VD1_NOSPLIT
+namespace rsx
+{
+	// vanillad1: X548.3 s2b part c: the split compiled out: the global itself (as the plain control's code) and the thread's
+	// context (one load, as S0's back_ctx)
+	inline rsx_state& back_regs() { return method_registers; }
+	inline context* back_ctx() { return vd1_halves::g_back_ctx; }
+}
+#else
 // vanillad1: X548.3 s2b: rsx::back_regs() / rsx::back_ctx(): with g_net clear, the bool's test and one pointer load; with it
 // set, the net with this call site's file, line and function. Callers write rsx::back_regs() / rsx::back_ctx() as before.
 #define back_regs() vd1_back_regs_of(::rsx::vd1_halves::g_net ? ::rsx::vd1_halves::net_regs(std::source_location::current()) : *::rsx::vd1_halves::g_back_regs)
 #define back_ctx() vd1_back_ctx_of(::rsx::vd1_halves::g_net ? ::rsx::vd1_halves::net_ctx(std::source_location::current()) : ::rsx::vd1_halves::g_back_ctx)
+#endif

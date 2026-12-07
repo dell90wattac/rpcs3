@@ -1063,7 +1063,7 @@ namespace rsx
 			shared_mutex m;
 			void lock() { m.lock(); if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } }
 			bool try_lock() { if (!m.try_lock()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
-			void unlock() { if (rsx::vd1_wait::g_cache_holder.name[0]) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.unlock(); }
+			void unlock() { if (rsx::vd1_wait::holder_noted()) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.unlock(); }
 			void lock_shared() { m.lock_shared(); }
 			bool try_lock_shared() { return m.try_lock_shared(); }
 			void unlock_shared() { m.unlock_shared(); }
@@ -1071,7 +1071,7 @@ namespace rsx
 
 			// The exclusive hold becomes a reader lock at once (writers already queued stay queued; new readers get in while
 			// none is queued)
-			void vd1_downgrade() { if (rsx::vd1_wait::g_cache_holder.name[0]) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.lock_downgrade(); }
+			void vd1_downgrade() { if (rsx::vd1_wait::holder_noted()) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.lock_downgrade(); }
 			// The reader lock becomes the exclusive one only if this is the last reader: no queued writer gets in first
 			bool vd1_try_upgrade() { if (!m.try_lock_upgrade()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
 		};
