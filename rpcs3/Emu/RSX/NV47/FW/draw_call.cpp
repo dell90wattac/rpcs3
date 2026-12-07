@@ -273,7 +273,8 @@ namespace rsx
 			{
 				// Update transform constants
 				// vanillad1: X527.17j DMERGE review 2: an SP40 clause's words come from its own copy, never the FIFO again
-				const bool vd1_copied = vd1_dmerge && (barrier.arg0 & vd1_copied_bit);
+				// vanillad1: X548.3 S1 step 0: every clause's constant barrier carries its own copy now (nv4097.cpp)
+				const bool vd1_copied = (barrier.arg0 & vd1_copied_bit) != 0;
 				const u32 vd1_at = barrier.arg0 & ~vd1_copied_bit;
 				auto buffer = vd1_copied ?
 					std::span<const u32>(vd1_constant_store.data() + vd1_at, std::min<u32>(barrier.arg1, vd1_constant_store.size() - std::min<u32>(vd1_at, vd1_constant_store.size()))) :

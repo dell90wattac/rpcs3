@@ -5,7 +5,7 @@
 #include "Emu/RSX/RSXThread.h"
 
 #define RSX(ctx) ctx->rsxthr
-#define REGS(ctx) (&rsx::method_registers)
+#define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
 
 namespace rsx
 {

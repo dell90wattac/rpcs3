@@ -94,7 +94,7 @@ namespace rsx
 		void set_aa_control(context* ctx, u32 reg, u32 arg);
 
 #define RSX(ctx) ctx->rsxthr
-#define REGS(ctx) (&rsx::method_registers)
+#define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
 
 		/**
 		* id = base method register

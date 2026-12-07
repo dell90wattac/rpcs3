@@ -7,7 +7,7 @@
 #include "Emu/system_config.h"
 
 #define RSX(ctx) ctx->rsxthr
-#define REGS(ctx) (&rsx::method_registers)
+#define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
 #define RSX_CAPTURE_EVENT(name) if (RSX(ctx)->capture_current_frame) { RSX(ctx)->capture_frame(name); }
 
 namespace rsx
@@ -95,21 +95,14 @@ namespace rsx
 			if (RSX(ctx)->in_begin_end && !REGS(ctx)->current_draw_clause.empty())
 			{
 				// Updating constants mid-draw is messy. Defer the writes
-				if (REGS(ctx)->current_draw_clause.vd1_dmerge) [[unlikely]]
+				// vanillad1: X548.3 S1 step 0: every clause keeps its own copy of the words (was: an SP40 clause only, X527.17j
+				// DMERGE review 2), taken now from the address stock's replay read them later (vm::base of
+				// translate_address(get_pos()), rcount words): the same bytes, and the back half never reads command memory.
+				// (SP40's copy came from get_current_arg_ptr, which zero-pads a short span; this one matches stock exactly.)
 				{
-					// vanillad1: X527.17j DMERGE review 2: an SP40 clause keeps its own copy of the words (the producer may reuse
-					// this FIFO space before the clause is drawn, up to 64 draws later)
+					const auto vd1_src = static_cast<const u32*>(vm::base(RSX(ctx)->fifo_ctrl->translate_address(RSX(ctx)->fifo_ctrl->get_pos())));
 					REGS(ctx)->current_draw_clause.vd1_insert_constants_copy(
-						RSX(ctx)->fifo_ctrl->get_current_arg_ptr(rcount), rcount, reg - NV4097_SET_TRANSFORM_CONSTANT);
-				}
-				else
-				{
-					REGS(ctx)->current_draw_clause.insert_command_barrier(
-						rsx::transform_constant_update_barrier,
-						RSX(ctx)->fifo_ctrl->get_pos(),
-						rcount,
-						reg - NV4097_SET_TRANSFORM_CONSTANT
-					);
+						std::span<const u32>(vd1_src, rcount), rcount, reg - NV4097_SET_TRANSFORM_CONSTANT);
 				}
 
 				RSX(ctx)->fifo_ctrl->skip_methods(rcount - 1);
