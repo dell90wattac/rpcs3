@@ -25,12 +25,15 @@ namespace vd1
 	X(SP60) \
 	X(SP61) \
 	X(SP63) \
-	X(SP64)
+	X(SP64) \
+	X(SP62) X(SP65) X(SP66) X(SP67)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
 	// vanillad1: X537: SP64 = the audio link counters (lv2/vd1_links.h: 1 count; the lines "links 10s" and "lwm 10s")
 	// (SP62 is not used: build 2's texture part 2 was not built; 134 of the 160 flags used)
+	// vanillad1: X548.3 S1 / X548.1 instruments (appended, the others keep their places): SP62 = RSXWAIT, SP65 = TEXTIME,
+	// SP66 = the draw ticket's check (RSX/vd1_ticket.h: 1 a frame, 2 every event), SP67 = the ticket's counters
 
 	enum class lf : u32
 	{

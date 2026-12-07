@@ -35,6 +35,7 @@
 #include <span>
 #include <thread>
 #include <unordered_set>
+#include "vd1_ticket.h" // vanillad1: X548.3 S1
 
 class GSRender;
 
@@ -910,6 +911,8 @@ namespace rsx
 
 	void thread::begin()
 	{
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin); // vanillad1: X548.3 S1
+
 		if (cond_render_ctrl.hw_cond_active)
 		{
 			if (!cond_render_ctrl.eval_pending())
@@ -957,6 +960,8 @@ namespace rsx
 
 	void thread::end()
 	{
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end); // vanillad1: X548.3 S1
+
 		if (capture_current_frame)
 		{
 			capture::capture_draw_memory(this);
@@ -3822,6 +3827,8 @@ namespace rsx
 
 	void thread::flip(const display_flip_info_t& info)
 	{
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::flip); // vanillad1: X548.3 S1
+
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
 
 		if (async_flip_requested & flip_request::any)

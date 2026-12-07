@@ -5,6 +5,7 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/system_config.h"
+#include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
 
 #define RSX(ctx) ctx->rsxthr
 #define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
@@ -30,6 +31,7 @@ namespace rsx
 			const u32 load = REGS(ctx)->transform_constant_load();
 
 			REGS(ctx)->transform_constants[load + constant_id][subreg] = arg;
+			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_slots(load + constant_id, 1); // vanillad1: X548.3 S1
 		}
 
 		void set_transform_constant::batch_decode(context* ctx, u32 reg, const std::span<const u32>& args, const std::function<bool(context*, u32, u32)>& notify)
@@ -46,6 +48,7 @@ namespace rsx
 			const u32 last_constant_id = ((reg + ::size32(args) + 3) - NV4097_SET_TRANSFORM_CONSTANT) / 4; // Aligned div
 			const u32 load_index = load + constant_id;
 			const u32 load_count = last_constant_id - constant_id;
+			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_slots(load_index, load_count); // vanillad1: X548.3 S1
 
 			if (!notify || !notify(ctx, load_index, load_count))
 			{
@@ -117,6 +120,8 @@ namespace rsx
 			{
 				rcount = ::size32(fifo_span);
 			}
+
+			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_slots(load + constant_id, (subreg + rcount + 3) / 4); // vanillad1: X548.3 S1
 
 			if (RSX(ctx)->m_graphics_state & rsx::pipeline_state::transform_constants_dirty)
 			{
@@ -209,6 +214,11 @@ namespace rsx
 
 			RSX(ctx)->m_graphics_state |= to_set_dirty;
 			REGS(ctx)->transform_program_load_set(load_pos + ((rcount + index % 4) / 4));
+			if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1: the program words and the load advance
+			{
+				vd1_ticket::mark_prog(load_pos * 4 + index % 4, load_pos * 4 + index % 4 + rcount);
+				vd1_ticket::mark_word(NV4097_SET_TRANSFORM_PROGRAM_LOAD);
+			}
 			RSX(ctx)->fifo_ctrl->skip_methods(rcount - 1);
 		}
 

@@ -3,6 +3,7 @@
 
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
 
 #define RSX(ctx) ctx->rsxthr
 #define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
@@ -39,6 +40,7 @@ namespace rsx
 			info.frequency = 0;
 			info.stride = 0;
 			REGS(ctx)->register_vertex_info[attrib_index].data[channel_select] = value;
+			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_vinfo(attrib_index); // vanillad1: X548.3 S1
 		}
 
 		void push_draw_parameter_change(rsx::context* ctx, rsx::command_barrier_type type, u32 reg, u32 arg0, u32 arg1, u32 index)

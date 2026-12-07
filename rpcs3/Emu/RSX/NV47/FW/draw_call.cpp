@@ -13,6 +13,7 @@
 
 #include <util/serialization.hpp>
 #include "Emu/vd1_live.h" // vanillad1: X527.17h DMERGE (SP40)
+#include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
 
 namespace rsx
 {
@@ -232,6 +233,19 @@ namespace rsx
 			it++)
 		{
 			const auto& barrier = *it;
+			if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1: the replay's writes are part of the next ticket
+			{
+				vd1_ticket::g_ctr.barriers[std::min<u32>(static_cast<u32>(barrier.type), 7)]++;
+				switch (barrier.type)
+				{
+				case index_base_modifier_barrier: vd1_ticket::mark_word(NV4097_SET_VERTEX_DATA_BASE_INDEX); break;
+				case vertex_base_modifier_barrier: vd1_ticket::mark_word(NV4097_SET_VERTEX_DATA_BASE_OFFSET); break;
+				case vertex_array_offset_modifier_barrier: vd1_ticket::mark_word(NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + barrier.index); break;
+				case transform_constant_load_modifier_barrier: vd1_ticket::mark_word(NV4097_SET_TRANSFORM_CONSTANT_LOAD); vd1_ticket::mark_word(NV4097_SET_TRANSFORM_PROGRAM_LOAD); break;
+				case vd1_index_array_barrier: vd1_ticket::mark_word(NV4097_SET_INDEX_ARRAY_DMA); vd1_ticket::mark_word(NV4097_SET_INDEX_ARRAY_ADDRESS); break;
+				default: break; // constants: batch_decode marks its slots
+				}
+			}
 			switch (barrier.type)
 			{
 			case primitive_restart_barrier:

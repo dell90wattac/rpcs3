@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstring>
 #include <vector>
+#include "vd1_ticket.h" // vanillad1: X548.3 S1
 
 using spu_rdata_t = std::byte[128];
 
@@ -1723,6 +1724,7 @@ namespace rsx
 		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
 		const bool vd1_mtime_on = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X535 METHODTIME (with SP41)
 		const bool vd1_tcdrop = vd1::live(vd1::lf::SP58) != 0;    // vanillad1: X535 the constant uploads dropped
+		vd1_ticket::g_on = vd1::live(vd1::lf::SP66) | vd1::live(vd1::lf::SP67); // vanillad1: X548.3 S1 the draw ticket
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -2359,6 +2361,16 @@ namespace rsx
 			}
 
 			m_ctx->register_state->decode(reg, value);
+
+			if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1: the word is part of the next back-half event's ticket
+			{
+				vd1_ticket::mark_word(reg);
+				if (this->in_begin_end && reg != NV4097_SET_BEGIN_END && reg != NV4097_DRAW_ARRAYS && reg != NV4097_DRAW_INDEX_ARRAY &&
+					reg != NV4097_INLINE_ARRAY && reg != NV4097_ARRAY_ELEMENT16 && reg != NV4097_ARRAY_ELEMENT32)
+				{
+					vd1_ticket::g_ctr.inside_words++;
+				}
+			}
 
 			if (auto method = methods[reg])
 			{

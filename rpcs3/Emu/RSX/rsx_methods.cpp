@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "rsx_methods.h"
 #include "RSXThread.h"
+#include "vd1_ticket.h" // vanillad1: X548.3 S1
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 
@@ -797,6 +798,7 @@ namespace rsx
 
 	void rsx_state::reset()
 	{
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_full(); // vanillad1: X548.3 S1: the next ticket is the whole state
 		// TODO: Name unnamed registers and constants, better group methods
 		registers[NV406E_SET_CONTEXT_DMA_SEMAPHORE] = 0x56616661;
 
