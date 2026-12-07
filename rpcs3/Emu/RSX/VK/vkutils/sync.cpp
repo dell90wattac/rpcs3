@@ -8,6 +8,7 @@
 
 #include "Emu/Cell/timers.hpp"
 #include "Emu/vd1_live.h" // vanillad1: X527 EVBACK
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the RSX thread's waits for the card
 
 #include "util/sysinfo.hpp"
 #include "util/asm.hpp"
@@ -192,9 +193,15 @@ namespace vk
 			vd1_cs_help_drain(); // vanillad1: X527 C1 (CSUB): a queued submit of this fence runs here, not later on the worker
 		}
 
-		while (!flushed)
+		if (!flushed)
 		{
-			utils::pause();
+			// vanillad1: X548.1 instruments: the submit worker has not submitted this fence yet (a lock, not the card)
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_submit, rsx::vd1_wait::m_spin);
+
+			while (!flushed)
+			{
+				utils::pause();
+			}
 		}
 	}
 
@@ -580,9 +587,13 @@ namespace vk
 	{
 		pFence->wait_flush();
 
+		// vanillad1: X548.1 instruments: the RSX thread's wait for the card (a caller's tag names it), ended before DLYGPU's delay
+		rsx::vd1_wait::card_scope vd1_ws(rsx::vd1_wait::cs_fence, timeout ? rsx::vd1_wait::m_driver : rsx::vd1_wait::m_spin);
+
 		if (timeout)
 		{
 			const VkResult vd1_res = vkWaitForFences(*g_render_device, 1, &pFence->handle, VK_FALSE, timeout * 1000ull);
+			vd1_ws.end(); // vanillad1: X548.1 instruments
 			if (vd1_res == VK_SUCCESS) rsx::vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU
 			return vd1_res;
 		}
@@ -601,6 +612,7 @@ namespace vk
 				}
 			}
 
+			vd1_ws.end(); // vanillad1: X548.1 instruments
 			rsx::vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU
 			return VK_SUCCESS;
 		}
@@ -618,11 +630,15 @@ namespace vk
 
 		u64 start = 0;
 
+		// vanillad1: X548.1 instruments: the RSX thread's wait for the card (a caller's tag names it), ended before DLYGPU's delay
+		rsx::vd1_wait::card_scope vd1_ws(rsx::vd1_wait::cs_event, rsx::vd1_wait::m_spin);
+
 		while (true)
 		{
 			switch (const auto status = pEvent->status())
 			{
 			case VK_EVENT_SET:
+				vd1_ws.end(); // vanillad1: X548.1 instruments
 				rsx::vd1_dly_gpu_wait(); // vanillad1: X527 DLYGPU
 				return VK_SUCCESS;
 			case VK_EVENT_RESET:

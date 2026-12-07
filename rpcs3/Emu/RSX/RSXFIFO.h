@@ -182,6 +182,7 @@ namespace rsx
 
 			u32 m_memwatch_addr = 0;
 			u32 m_memwatch_cmp = 0;
+			u32 m_vd1_spin_ea = 0; // vanillad1: X548.1 instruments: the self-jump's address while read() spins on it
 
 			u32 m_command_reg = 0;
 			u32 m_command_inc = 0;
@@ -204,6 +205,8 @@ namespace rsx
 
 			u32 get_pos() const { return m_internal_get; }
 			u32 last_cmd() const { return m_cmd; }
+			// vanillad1: X548.1 instruments: after read() gave FIFO_EMPTY, the address (ea) of the jump-to-self it spins on, else 0
+			u32 vd1_spin_ea() const { return m_memwatch_addr ? m_vd1_spin_ea : 0; }
 			void sync_get() const;
 			std::span<const u32> get_current_arg_ptr(u32 length_in_words) const;
 			u32 get_remaining_args_count() const { return m_remaining_commands; }
