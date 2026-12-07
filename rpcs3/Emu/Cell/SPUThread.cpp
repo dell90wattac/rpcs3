@@ -4876,16 +4876,17 @@ namespace vd1_jq
 
 		struct line_row
 		{
-			u32 addr, pc, place;
+			u32 slot, addr, pc, place;
 			u64 t;
 		};
 
+		// The slots keep their lines from window to window (clearing them here raced with the threads' flushes: a slot
+		// kept its time and lost its address); only the 2-s reset above empties them. The last slot is "the rest".
 		line_row rows[out_glines]{};
 
 		for (u32 k = 0; k < out_glines; k++)
 		{
-			rows[k] = {s_out_laddr[k].load(), s_out_lpc[k].load(), s_out_lplace[k].load(), s_out_lt[k].exchange(0)};
-			s_out_laddr[k].release(0);
+			rows[k] = {k, s_out_laddr[k].load(), s_out_lpc[k].load(), s_out_lplace[k].load(), s_out_lt[k].exchange(0)};
 		}
 
 		std::sort(rows, rows + out_glines, [](const line_row& a, const line_row& b) { return a.t > b.t; });
@@ -4893,6 +4894,12 @@ namespace vd1_jq
 
 		for (u32 k = 0; k < 3 && rows[k].t; k++)
 		{
+			if (rows[k].slot == out_glines - 1)
+			{
+				fmt::append(lines, " the rest:%.1f", rows[k].t * ms_per);
+				continue;
+			}
+
 			fmt::append(lines, " 0x%08x:%.1f:pc 0x%05x:%s", rows[k].addr, rows[k].t * ms_per, rows[k].pc, out_place_names[std::min<u32>(rows[k].place, op_count - 1)]);
 		}
 
