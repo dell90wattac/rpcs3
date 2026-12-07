@@ -1716,6 +1716,99 @@ namespace rsx
 		c.last_log_us = now;
 	}
 
+	// vanillad1: X549.2 RSXIDLE (live SP73, off by default): the RSX thread with an empty command stream. On the Deck with
+	// every draw dropped it still ran 9.1 s in 10 (21 % of its cycles in run_FIFO): an empty list, a self-jump or a NOP's
+	// idle is polled by run_FIFO returning FIFO_EMPTY, each further poll yielding. SP73=1 counts; SP73=N >= 2 also waits N us
+	// (capped at 2000; thread_ctrl::wait_for, woken early by a notify) in place of the yield from the 32nd empty poll of a
+	// stretch on: timing only, the next poll reads the same put / get / jump word as it would have. Counted per 10 s:
+	// stretches (an idle from its first empty poll to the next dispatched method) and their time, polls by idle kind, yields,
+	// waits (asked, got, the worst). Only the RSX thread runs this: plain statics. 10-s line "vanillad1: RSXIDLE 10s".
+	// (X548's RSXWAIT, SP62 on p41-x548, times the same idle as "an empty command list" / self-jumps: merge them later.)
+	namespace vd1_idle
+	{
+		constexpr u32 after_polls = 32;
+
+		struct counters
+		{
+			u64 polls[3]{}; // in an empty list, a self-jump, after a NOP
+			u64 yields = 0, waits = 0, wait_us = 0, wait_max = 0;
+			u64 stretches = 0, stretch_us = 0, longest = 0;
+			u64 last_us = 0;
+			u32 run = 0; // empty polls in this stretch
+		};
+
+		static counters s_c{};
+
+		static void print(u64 now)
+		{
+			auto& c = s_c;
+
+			if (!c.last_us)
+			{
+				c.last_us = now;
+				return;
+			}
+
+			if (now - c.last_us < 10'000'000)
+			{
+				return;
+			}
+
+			const f64 secs = (now - c.last_us) / 1e6;
+			const u32 v = vd1::live(vd1::lf::SP73);
+			rsx_log.notice("vanillad1: RSXIDLE 10s: SP73=%u: empty stretches %llu, %.1f ms (%.1f %% of the time), longest %.1f ms; polls %llu (an empty list %llu, a self-jump %llu, after a NOP %llu), yields %llu; "
+				"waits %llu, %.1f ms (asked %u us, got %.1f us a wait, worst %.1f us) (%.1f s)",
+				v, c.stretches, c.stretch_us / 1000., c.stretch_us / 1e4 / secs, c.longest / 1000., c.polls[0] + c.polls[1] + c.polls[2], c.polls[0], c.polls[1], c.polls[2], c.yields,
+				c.waits, c.wait_us / 1000., v >= 2 ? std::min<u32>(v, 2000) : 0, c.waits ? 1. * c.wait_us / c.waits : 0., 1. * c.wait_max, secs);
+
+			const u32 run = c.run;
+			c = {};
+			c.run = run;
+			c.last_us = now;
+		}
+
+		// An empty poll in a stretch already open (the stock path yields here)
+		static void poll(u32 v, FIFO::state state)
+		{
+			auto& c = s_c;
+			c.polls[state == FIFO::state::spinning ? 1 : state == FIFO::state::nop ? 2 : 0]++;
+
+			if (v >= 2 && ++c.run >= after_polls)
+			{
+				const u64 ask = std::min<u32>(v, 2000);
+				const u64 t0 = get_system_time();
+				thread_ctrl::wait_for(ask);
+				const u64 got = get_system_time() - t0;
+				c.waits++;
+				c.wait_us += got;
+				c.wait_max = std::max(c.wait_max, got);
+				print(t0 + got);
+				return;
+			}
+
+			c.yields++;
+			std::this_thread::yield();
+
+			if ((c.yields & 255) == 0)
+			{
+				print(get_system_time());
+			}
+		}
+
+		// The stretch ends: a method is about to be dispatched
+		static void end(u64 idle_since)
+		{
+			auto& c = s_c;
+			const u64 now = get_system_time();
+			const u64 d = now - idle_since;
+			c.stretches++;
+			c.stretch_us += d;
+			c.longest = std::max(c.longest, d);
+			c.run = 0;
+			print(now);
+		}
+	}
+
 	void thread::run_FIFO()
 	{
 		// vanillad1: X527.18 SPLIT (live SP41): this call's start; recorded only when it reaches the end of a dispatch (idle returns are not)
@@ -1897,6 +1990,10 @@ namespace rsx
 					performance_counters.FIFO_idle_timestamp = get_system_time();
 					performance_counters.state = FIFO::state::empty;
 				}
+				else if (const u32 vd1_v = vd1::live(vd1::lf::SP73)) [[unlikely]]
+				{
+					vd1_idle::poll(vd1_v, performance_counters.state); // vanillad1: X549.2 RSXIDLE (SP73): counts; waits from the 32nd poll at N >= 2
+				}
 				else
 				{
 					std::this_thread::yield();
@@ -2010,6 +2107,11 @@ namespace rsx
 		if (const auto state = performance_counters.state;
 			state != FIFO::state::running)
 		{
+			if (vd1::live(vd1::lf::SP73)) [[unlikely]]
+			{
+				vd1_idle::end(performance_counters.FIFO_idle_timestamp); // vanillad1: X549.2 RSXIDLE (SP73): the stretch is over
+			}
+
 			performance_counters.state = FIFO::state::running;
 
 			// Hack: Delay FIFO wake-up according to setting
