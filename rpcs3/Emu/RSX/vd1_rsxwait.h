@@ -13,7 +13,9 @@
 // split there, also for its max).
 //
 // Live switch SP62 (vd1_live.h):
-//   0 = FRAME 5s only (always on; its own cost is in its line).
+//   0 = FRAME 5s only (always on; its own cost is in its line): the frames from the flip and the waits it times around a real
+//       wait (card, empty list, self-jumps, semaphore, pause, submit worker); nothing per lock (X548.3 s2c: the texture cache
+//       lock's pre-wait, the lock holder's note and the per-wait RSXWAIT booking run only with SP62=1, read through g_w_on).
 //   1 = FRAME 5s + RSXWAIT 10s: the same waits by place (card call site, the address read back, the semaphore's address, the
 //       self-jump's address, the lock), and by how the thread waits (spin / inside a driver call / OS sleep); the texture
 //       cache's lock is timed as well (a try-lock first at each of its RSX-thread sites, so only with this switch).
@@ -319,6 +321,7 @@ namespace rsx::vd1_wait
 		u64 f_reads = 0;          // this header's own TSC reads in the window
 		u32 f_overflow = 0;       // pushes refused (the stack full): not booked
 		u64 f_readback = 0, f_texlock = 0; // vanillad1: X548.3 build W: of the card the read-back here; of the lock the texture cache's
+		u32 f_w_flips = 0;        // vanillad1: X548.3 s2c: the window's flips with RSXWAIT on (SP62=1: the texture cache lock timed)
 
 		// RSXWAIT (10 s, SP62=1); a window starts again when SP62 becomes 1 and is dropped when it leaves 1, so a line covers
 		// 10 s with the switch on throughout
@@ -350,9 +353,25 @@ namespace rsx::vd1_wait
 	// it is off. Atomic only for the other threads' reads (a relaxed load is a plain load).
 	inline std::atomic<bool> g_xc_on{ false };
 
+	// vanillad1: X548.3 s2c: RSXWAIT on (SP62=1), as of the last flip (refresh_xc). Every per-lock or per-wait cost beyond
+	// FRAME's own clock reads tests this one global (the texture cache lock's pre-wait and holder note, book()'s RSXWAIT part),
+	// so with SP62=0 a cache lock costs one plain load. Atomic only for the other threads' reads (relaxed = a plain load).
+	inline std::atomic<bool> g_w_on{ false };
+
+	inline bool rsxwait_on()
+	{
+#if VD1_NOSPLIT
+		return false; // vanillad1: X548.3 s2c: RSXWAIT compiled out (a constant, the tests fold away)
+#else
+		return g_w_on.load(std::memory_order_relaxed);
+#endif
+	}
+
 	inline void refresh_xc()
 	{
-		g_xc_on.store(mode() == 1 || vd1::live(vd1::lf::EXPWB) != 0, std::memory_order_relaxed);
+		const bool w = mode() == 1; // vanillad1: X548.3 s2c: SP62 read once a flip, here
+		g_w_on.store(w, std::memory_order_relaxed);
+		g_xc_on.store(w || vd1::live(vd1::lf::EXPWB) != 0, std::memory_order_relaxed);
 	}
 
 	inline u64 clk()
@@ -372,7 +391,7 @@ namespace rsx::vd1_wait
 		if (k == k_card && e.site == cs_readback) s.f_readback += excl; // vanillad1: X548.3 build W
 		if (k == k_lock && e.site == ls_texcache) s.f_texlock += excl;
 
-		if (mode() != 1)
+		if (!rsxwait_on()) // vanillad1: X548.3 s2c: the global set at the flip (was a live read a wait)
 		{
 			return;
 		}
@@ -682,12 +701,13 @@ namespace rsx::vd1_wait
 		if (!s.f_t0)
 		{
 			cut(now); // the waits open now count from here
-			s.w_on = mode() == 1;
+			s.w_on = rsxwait_on(); // vanillad1: X548.3 s2c: as book() sees it (set at this flip by refresh_xc)
 			s.f_t0 = now;
 			s.f_last_flip = now;
 			s.f = {};
 			s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
 			s.f_flips = s.f_over18 = s.f_over25 = 0;
+			s.f_w_flips = 0; // vanillad1: X548.3 s2c
 			s.f_worst = 0;
 			s.f_reads = s.f_overflow = 0;
 			reset_rsxwait(now);
@@ -701,13 +721,14 @@ namespace rsx::vd1_wait
 		s.f_over25 += gap > t25 ? 1u : 0u;
 		s.f_worst = std::max(s.f_worst, gap);
 
-		const bool w_on = mode() == 1;
+		const bool w_on = rsxwait_on(); // vanillad1: X548.3 s2c: as book() sees it
 		if (w_on != s.w_on)
 		{
 			s.w_on = w_on;
 			cut(now);
 			reset_rsxwait(now); // switched on: the window starts here; switched off: what it held is dropped
 		}
+		s.f_w_flips += w_on ? 1u : 0u; // vanillad1: X548.3 s2c: FRAME's line says which parts it timed
 
 		const bool f_due = now - s.f_t0 >= s_freq * 5;
 		const bool w_due = w_on && now - s.w_t0 >= s_freq * 10;
@@ -749,10 +770,16 @@ namespace rsx::vd1_wait
 		}
 		const u64 window = now - s.f_t0;
 
+		// vanillad1: X548.3 s2c: which parts this window timed. SP62=0: the frames from the flip and the waits timed around a real
+		// wait only; the texture cache lock is not timed (no try-lock a lock), so its waits are in work and "of it" reads 0.
+		const std::string parts = s.f_w_flips == s.f_flips ? std::string("all (SP62=1: the texture cache lock timed too)")
+			: !s.f_w_flips ? std::string("SP62=0: the frames and the waits around a real wait; the texture cache lock not timed, its waits in work")
+			: fmt::format("mixed: SP62=1 (the texture cache lock timed) in %u of %u flips", s.f_w_flips, s.f_flips);
+
 		rsx_log.notice("vanillad1: FRAME 5s: %.2f s, flips %u (%.2f a second), flip to flip over 18 ms %u, over 25 ms %u, worst %.2f ms; "
-			"ms a second of the RSX thread: work %.1f (the rest: not in the waits below), card %.1f (of it the read-back here %.1f), "
+			"parts %s; ms a second of the RSX thread: work %.1f (the rest: not in the waits below), card %.1f (of it the read-back here %.1f), "
 			"empty list %.1f, sdsm self-jump %.1f, other self-jumps %.1f, semaphore %.1f, lock %.1f (of it the texture cache lock %.1f); own clock reads %.3f ms a second (%llu, %.1f ns each, timed here)%s",
-			secs, s.f_flips, s.f_flips / secs, s.f_over18, s.f_over25, static_cast<f64>(s.f_worst) * ms_per_tick,
+			secs, s.f_flips, s.f_flips / secs, s.f_over18, s.f_over25, static_cast<f64>(s.f_worst) * ms_per_tick, parts,
 			ms(window - std::min(window, waits)), ms(f.tsc[k_card]), ms(s.f_readback), ms(f.tsc[k_empty]), ms(f.tsc[k_sdsm]),
 			ms(f.tsc[k_selfjump]), ms(f.tsc[k_semaphore]), ms(f.tsc[k_lock]), ms(s.f_texlock), static_cast<f64>(s.f_reads) * ns_per_read / 1e6 / secs, s.f_reads, ns_per_read,
 			s.f_overflow ? fmt::format("; %u waits not timed (the stack full)", s.f_overflow) : std::string());
@@ -761,6 +788,7 @@ namespace rsx::vd1_wait
 		s.f = {};
 		s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
 		s.f_flips = s.f_over18 = s.f_over25 = 0;
+		s.f_w_flips = 0; // vanillad1: X548.3 s2c
 		s.f_worst = 0;
 		s.f_reads = 0;
 		s.f_overflow = 0;

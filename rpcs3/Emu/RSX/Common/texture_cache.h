@@ -1055,14 +1055,15 @@ namespace rsx
 		 */
 
 		// vanillad1: X548.3 build W: the lock notes its exclusive holder for RSXWAIT's census (SP62=1 only; shared holders not)
+		// vanillad1: X548.3 s2c: SP62=1 read through the global set at the flip (rsxwait_on: one plain load a lock, was a live read)
 		// vanillad1: X548.3 S2 census split: with SP62=1 a game thread's fault also times its own exclusive hold (vd1_xc held /
 		// released, thread-local, only while its tl_on is set); EXPWB turns its hold into a reader lock and back (vd1_downgrade,
 		// vd1_try_upgrade: no other writer can run in between, see vd1_expwb_flush_all)
 		struct vd1_census_mutex // shared_mutex is final: held, not derived
 		{
 			shared_mutex m;
-			void lock() { m.lock(); if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } }
-			bool try_lock() { if (!m.try_lock()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
+			void lock() { m.lock(); if (rsx::vd1_wait::rsxwait_on()) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } }
+			bool try_lock() { if (!m.try_lock()) return false; if (rsx::vd1_wait::rsxwait_on()) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
 			void unlock() { if (rsx::vd1_wait::holder_noted()) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.unlock(); }
 			void lock_shared() { m.lock_shared(); }
 			bool try_lock_shared() { return m.try_lock_shared(); }
@@ -1073,7 +1074,7 @@ namespace rsx
 			// none is queued)
 			void vd1_downgrade() { if (rsx::vd1_wait::holder_noted()) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.lock_downgrade(); }
 			// The reader lock becomes the exclusive one only if this is the last reader: no queued writer gets in first
-			bool vd1_try_upgrade() { if (!m.try_lock_upgrade()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
+			bool vd1_try_upgrade() { if (!m.try_lock_upgrade()) return false; if (rsx::vd1_wait::rsxwait_on()) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
 		};
 		vd1_census_mutex m_cache_mutex;
 
@@ -1082,8 +1083,9 @@ namespace rsx
 		// vanillad1: X548.1 instruments: also with RSXWAIT (live SP62=1), booked there as a lock wait (an OS wait after a short spin)
 		void vd1_wait_cache_mutex(bool exclusive)
 		{
-			// vanillad1: X548.3 build W: timed whenever FRAME runs (SP62 != 2), so FRAME 5s carries the lock in play (was SP62=1 only)
-			const bool vd1_rw = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() != 2;
+			// vanillad1: X548.3 s2c: timed for FRAME / RSXWAIT only with SP62=1 again (build W had it whenever FRAME ran: a try-lock
+			// and unlock before every lock on the RSX thread, FRAME 5s' biggest cost); one plain global load first, as off is usual
+			const bool vd1_rw = rsx::vd1_wait::rsxwait_on() && rsx::vd1_wait::tl_rsx;
 			auto* rsxthr = rsx::get_current_renderer();
 			if (!rsxthr || !(rsxthr->profiling_enabled() || vd1_rw) || !rsxthr->is_current_thread()) [[likely]]
 			{
@@ -1096,8 +1098,9 @@ namespace rsx
 				return;
 			}
 
-			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_texcache, rsx::vd1_wait::m_sleep);
-			const bool vd1_census = rsx::vd1_wait::mode() == 1; // vanillad1: X548.3 build W: who holds it, as noted now
+			// vanillad1: X548.3 s2c: booked only with SP62=1 (the profiler alone times it for its own stat, not for FRAME)
+			const bool vd1_pushed = vd1_rw && rsx::vd1_wait::push(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_texcache, rsx::vd1_wait::m_sleep, 0);
+			const bool vd1_census = vd1_rw; // vanillad1: X548.3 build W: who holds it, as noted now (s2c: SP62=1 as of the flip)
 			const rsx::vd1_wait::holder_snap vd1_h = vd1_census ? rsx::vd1_wait::snap_holder() : rsx::vd1_wait::holder_snap{};
 			const u64 vd1_c0 = vd1_census ? utils::get_tsc() : 0;
 			const u64 t0 = get_system_time();
@@ -1112,6 +1115,7 @@ namespace rsx
 				m_cache_mutex.unlock_shared();
 			}
 			if (vd1_census) rsx::vd1_wait::count_holder(vd1_h, utils::get_tsc() - vd1_c0); // vanillad1: X548.3 build W
+			if (vd1_pushed) rsx::vd1_wait::pop(); // vanillad1: X548.3 s2c: the scope's end, as before (after the census' count)
 			if (rsxthr->profiling_enabled()) rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0); // vanillad1: X548.1: the profiler's own
 		}
 		ranged_storage m_storage;
