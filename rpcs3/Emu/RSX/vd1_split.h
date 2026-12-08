@@ -544,6 +544,7 @@ namespace rsx::vd1_s2
 		const u64 t0 = utils::get_tsc();
 		t.fault_addr = address;
 		t.fault_write = is_writing;
+		vd1_at::a_fault_quiet_begin(); // vanillad1: X548.3 T2 review I1: quiet for a pause B acks mid-event (a passed acquire's wait)
 		t.fault_req.store(1, std::memory_order_release);
 
 		for (u32 n = 0; t.fault_req.load(std::memory_order_acquire); ++n)
@@ -551,6 +552,7 @@ namespace rsx::vd1_s2
 			if (n < 64) utils::pause();
 			else std::this_thread::yield();
 		}
+		vd1_at::a_fault_quiet_end();
 		sc.tsc_a_fault += utils::get_tsc() - t0;
 		return t.fault_res.load(std::memory_order_relaxed) != 0;
 	}

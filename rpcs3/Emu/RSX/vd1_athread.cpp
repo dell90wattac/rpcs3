@@ -180,6 +180,31 @@ namespace rsx::vd1_at
 		return true;
 	}
 
+	// vanillad1: X548.3 T2 review I1 (vd1_athread.h): A quiet while it waits for B to serve its fault
+	void a_fault_quiet_begin()
+	{
+		a_doing(ad_other);
+		g_paused.store(true, std::memory_order_seq_cst);
+	}
+
+	void a_fault_quiet_end()
+	{
+		thread* const rsx = s_rsx;
+		if (rsx && !a_gives_up(rsx) && a_pause_due(rsx))
+		{
+			a_pause(rsx, false); // leaves with g_paused false and no pause due (its own R4 recheck)
+			return;
+		}
+
+		// R4's order: the store, then the lock read again (seq_cst both, against B's a_quiet); a pause asked in between may be
+		// acked already on the true B saw: park for it, having done nothing since
+		g_paused.store(false, std::memory_order_seq_cst);
+		if (rsx && !a_gives_up(rsx) && a_pause_due(rsx))
+		{
+			a_pause(rsx, false);
+		}
+	}
+
 	bool fence(char why, bool label)
 	{
 		const u64 seq = ++s_fence_seq;
