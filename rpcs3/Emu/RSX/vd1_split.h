@@ -600,7 +600,7 @@ namespace rsx::vd1_s2
 		vd1_stream::g_ctr_a = {};
 		g_ctr_a_last = {};
 		t.a_started = true;
-		vd1_at::start(thr);
+		vd1_at::start(thr, true); // vanillad1: X548.3 T2 review L3: a fresh run (A's pending list is reset at its take)
 	}
 
 	// A sync point, mode 1: the marks (and the clause when asked) as one ticket in the stream; B, the same thread, takes it

@@ -47,6 +47,9 @@ namespace rsx::vd1_at
 	static std::unique_ptr<named_thread<std::function<void()>>> s_thread;
 	static thread* s_rsx = nullptr;
 	static u64 s_fence_seq = 0; // A only
+	// vanillad1: X548.3 T2 review L3: the run's generation: B steps it in start() for a fresh run (before the word's release), A
+	// reads it after the CAS that takes the run (acquire) and resets its pending list only when it moved
+	static u64 s_run_gen = 0;
 
 	// vanillad1: X548.3 T2 review R6: a frame end whose 'F' A skipped (settled) and whose job has not run yet: A set it at the
 	// skip, run_a_jobs clears it once it has run a non-forced job (the frame end's own; forced ones come from GCM_FLIP_HEAD's
@@ -219,6 +222,7 @@ namespace rsx::vd1_at
 		}
 
 		bool running = false;
+		u64 seen_gen = 0; // vanillad1: X548.3 T2 review L3
 		while (!a_gives_up(rsx))
 		{
 			if (!running)
@@ -235,7 +239,14 @@ namespace rsx::vd1_at
 				}
 
 				running = true;
-				lz_reset(rsx); // vanillad1: X548.3 T2 lazy: a new run (B drained and switched): an empty list, the switches read
+				// vanillad1: X548.3 T2 lazy: a new run (B drained and switched): an empty list, the switches read. X548.3 T2 review L3:
+				// only after a fresh start (thr_enter); a take after a withdrawn park keeps the list (B may still be running the
+				// transfers and labels A posted before it parked) and does not read B's m_vd1_nv0039_held (B may be in an NV0039)
+				if (s_run_gen != seen_gen)
+				{
+					seen_gen = s_run_gen;
+					lz_reset(rsx);
+				}
 			}
 
 			vd1_a_access::run(rsx);
@@ -259,7 +270,7 @@ namespace rsx::vd1_at
 		set_state(st_exited);
 	}
 
-	void start(thread* rsx)
+	void start(thread* rsx, bool fresh)
 	{
 		if (s_thread && a_state() == st_exited)
 		{
@@ -267,6 +278,12 @@ namespace rsx::vd1_at
 		}
 
 		s_rsx = rsx;
+
+		// vanillad1: X548.3 T2 review L3: a fresh run (or a new A thread) gets a new generation; a withdrawn park does not
+		if (fresh || !s_thread)
+		{
+			s_run_gen++;
+		}
 
 		if (!s_thread)
 		{
@@ -695,9 +712,11 @@ namespace rsx::vd1_at
 
 	void lz_reset(thread* rsx)
 	{
-		const auto env = [](const char* name) { const char* e = std::getenv(name); return !e || !*e || std::atoi(e) != 0; };
-		const bool on = env("VD1_LAZY");
-		const bool net = on && env("VD1_LAZYNET");
+		// vanillad1: X548.3 T2 review (s2t_brief.md (d) 5): lazy only with VD1_LAZY set non-zero (unset / 0: every fence as before);
+		// the net on by default with lazy
+		const auto env = [](const char* name, bool dflt) { const char* e = std::getenv(name); return !e || !*e ? dflt : std::atoi(e) != 0; };
+		const bool on = env("VD1_LAZY", false);
+		const bool net = on && env("VD1_LAZYNET", true);
 
 		for (u32 i = 0; i < s_lz_n; i++)
 		{
@@ -852,6 +871,29 @@ namespace rsx::vd1_at
 	{
 		const u64 base = s_rsx ? s_rsx->dma_address : 0;
 		return base ? lz_add('C', base, base + 0x300000) : lz_add('C', 0, 0);
+	}
+
+	// vanillad1: X548.3 T2 review L2: the copy the previous NV0039 may have left held is released by this flip's back half
+	// (VKPresent.cpp vd1_release_held: B's flip() runs it before any early return; handle_emu_flip on B is synchronous for both
+	// GCM_FLIP_HEAD and HLE flip_command), so its range is an entry retired with the flip. The range also stays in the next
+	// NV0039's hull (a flip handle_emu_flip skips, e.g. its recursion guard, would not release it). A's own range (s_prev_n):
+	// nothing of B's is read here
+	bool lz_add_held()
+	{
+		if (!g_lz_on || s_prev_n_lo >= s_prev_n_hi)
+		{
+			return true;
+		}
+
+		const u64 lo = s_prev_n_lo, hi = s_prev_n_hi;
+		g_lazy.sites['H' & 31]++;
+		bool ok = true;
+		if (lz_in_flight('H', lo, hi, ok))
+		{
+			return ok; // B has run it
+		}
+
+		return lz_push('H', lo, hi, lz_head(), false);
 	}
 
 	void lz_flush_posted()

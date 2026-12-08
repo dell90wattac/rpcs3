@@ -47,6 +47,16 @@
 //
 // The self-test (VD1_LRTEST=N, off by default): A spoils its hash of every Nth hashed event (its number counted over all
 // three kinds) on purpose; B must then see exactly those as different ("forced: seen"), none missed.
+//
+// vanillad1: X548.3 T2 review L8 (s2t_brief.md (d) 4): "B's own writes" tightened. Each slot's bytes read are hashed in 16 parts
+// as well (whole: cap / 16 bytes a part; windows: a window a part; by the bytes read in order, so both sides cut alike when
+// their ranges agree), and a fingerprint of each part travels with the slot. A difference B was behind for counts as B's own
+// only when the writes of events B ran in between (the log below: each with its named range and stream position) lie over
+// every byte B read in every differing part (B's second pass over the slot's ranges with the writes merged), not when one
+// write merely overlaps the slot: a game write elsewhere in the same slot is now "unexplained". A slot whose ranges differ
+// (not localizable): its whole span, A's and B's, must lie under those writes, or (an indexed draw's vertex array) its
+// index slot must have been B's own. The parts' fingerprints are 16 bits: a part that differs with equal fingerprints (one in
+// 65536) only makes the difference unexplained.
 
 #include "Emu/RSX/RSXThread.h" // the thread's io map and local memory size (only RSXThread.cpp includes this file)
 #include "Emu/RSX/vd1_events.h"
@@ -64,6 +74,7 @@
 #include <cstring>
 #include <memory>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace rsx::vd1_lr
@@ -73,6 +84,7 @@ namespace rsx::vd1_lr
 	inline constexpr u32 win = 128;             // bytes a window
 	inline constexpr u32 queue_size = 1u << 14; // entries (a power of two; ~11 MB, made at the first switch into mode 4)
 	inline constexpr u32 max_slots = 38;        // program, index, 16 vertex arrays, 16 textures, 4 vertex textures
+	inline constexpr u32 parts = 16;            // vanillad1: X548.3 T2 review L8: a slot's bytes read in parts, a fingerprint each
 
 	// Whole ranges: the most bytes read a slot (the rest of its ranges hashed by address and length only)
 	inline constexpr u32 cap_program = 64 * 1024;
@@ -126,6 +138,7 @@ namespace rsx::vd1_lr
 		u8 pad[3];
 		u8 ids[max_slots];
 		slot_t s[max_slots];
+		u16 fp[max_slots][parts]; // vanillad1: X548.3 T2 review L8: each slot's parts' fingerprints (which bytes differ)
 	};
 
 	struct queue_t
@@ -252,8 +265,9 @@ namespace rsx::vd1_lr
 		u64 pos;
 		u32 ea;
 		u32 len;
+		u32 kind; // vanillad1: X548.3 T2 review L8: the event (its named range: what wrote there)
 	};
-	inline constexpr u32 wlog_size = 8192;
+	inline constexpr u32 wlog_size = 1u << 16; // vanillad1: X548.3 T2 early-read: A runs far ahead (8192 was short)
 	inline b_write_t g_wlog[wlog_size]{};
 	inline u64 g_wlog_n = 0;
 
@@ -266,27 +280,79 @@ namespace rsx::vd1_lr
 		g_wlog_n = 0;
 	}
 
-	// Did an event B ran at a stream position in [from, to) write into [ea, ea + len)? Newest first; `known` is false when the
-	// log (the last wlog_size writes) no longer reaches back to `from`
-	inline bool b_wrote(u64 from, u64 to, u32 ea, u32 len, bool& known)
+	// vanillad1: X548.3 T2 review L8: the writes of the events B ran at stream positions in [from, to), merged into sorted ranges
+	// (B's, built once per difference); `known` is false when the log (the last wlog_size writes) no longer reaches back to from
+	struct cover_t
 	{
-		known = true;
-		const u64 lo = ea, hi = u64{ea} + std::max<u32>(len, 1);
+		std::vector<std::pair<u64, u64>> iv; // [lo, hi), sorted, disjoint
+		bool known = true;
+
+		void build(u64 from, u64 to)
+		{
+			iv.clear();
+			const u64 n = g_wlog_n, oldest = n > wlog_size ? n - wlog_size : 0;
+			bool reached = oldest == 0;
+			for (u64 i = n; i > oldest; --i)
+			{
+				const b_write_t& w = g_wlog[(i - 1) % wlog_size];
+				if (w.pos < from)
+				{
+					reached = true; // B runs in stream order: everything older is before A's moment
+					break;
+				}
+				if (w.pos < to)
+				{
+					iv.emplace_back(w.ea, u64{w.ea} + w.len);
+				}
+			}
+			known = reached;
+
+			std::sort(iv.begin(), iv.end());
+			usz m = 0;
+			for (usz i = 0; i < iv.size(); ++i)
+			{
+				if (m && iv[i].first <= iv[m - 1].second)
+				{
+					iv[m - 1].second = std::max(iv[m - 1].second, iv[i].second);
+				}
+				else
+				{
+					iv[m++] = iv[i];
+				}
+			}
+			iv.resize(m);
+		}
+
+		// [lo, hi) wholly under the writes
+		bool covers(u64 lo, u64 hi) const
+		{
+			auto it = std::upper_bound(iv.begin(), iv.end(), lo, [](u64 v, const std::pair<u64, u64>& p) { return v < p.first; });
+			if (it == iv.begin())
+			{
+				return false;
+			}
+			--it;
+			return it->second >= hi;
+		}
+	};
+
+	// The newest write of an event B ran in [from, to) over [lo, hi) (the early-read check names it), nullptr if none
+	inline const b_write_t* b_write_over(u64 from, u64 to, u64 lo, u64 hi)
+	{
 		const u64 n = g_wlog_n, oldest = n > wlog_size ? n - wlog_size : 0;
 		for (u64 i = n; i > oldest; --i)
 		{
 			const b_write_t& w = g_wlog[(i - 1) % wlog_size];
 			if (w.pos < from)
 			{
-				return false; // B runs in stream order: everything older is before A's moment
+				break;
 			}
-			if (w.pos < to && w.ea < hi && lo < u64{w.ea} + w.len)
+			if (w.pos < to && w.ea <= lo && hi <= u64{w.ea} + w.len)
 			{
-				return true;
+				return &w;
 			}
 		}
-		known = oldest == 0;
-		return false;
+		return nullptr;
 	}
 
 	// ---- the hash ----
@@ -330,20 +396,29 @@ namespace rsx::vd1_lr
 	}
 
 	// One entry's slots, built in place (A: in the queue's entry; B: in its own)
+	// vanillad1: X548.3 T2 review L8: the bytes go into the slot's parts (part = cap / parts bytes whole, a window windowed; the
+	// last part takes the rest), each with its own hash; the slot's hash folds the parts in. With `cover` (B's second pass, only
+	// for a difference B was behind for) nothing is hashed: per slot, the parts holding a byte the merged writes do not lie over
 	struct builder_t
 	{
 		entry_t& e;
 		const bool whole;
+		const cover_t* const cover;
 		u64 bytes = 0;   // bytes read (whole and windows)
 		u32 capped = 0;  // slots whose whole ranges passed their cap
+		u16 uncovered[max_slots]{}; // the cover pass: per slot (in slot order), the parts with a byte no write lies over
 
 		// the open slot
 		u8 id = 0;
 		u32 left = 0;    // whole: bytes the slot may still read
 		u64 h = 0, lo = 0, hi = 0;
 		bool any = false, over = false;
+		u32 part = win;  // bytes a part
+		u64 off = 0;     // bytes read so far in the slot
+		u64 ph[parts]{}; // the parts' hashes
+		u16 unc = 0;
 
-		builder_t(entry_t& out, bool w) : e(out), whole(w)
+		builder_t(entry_t& out, bool w, const cover_t* cv = nullptr) : e(out), whole(w), cover(cv)
 		{
 			e.n = 0;
 		}
@@ -355,14 +430,45 @@ namespace rsx::vd1_lr
 			h = mix(0xcbf29ce484222325ull, slot);
 			lo = hi = 0;
 			any = over = false;
+			part = whole ? std::max<u32>(cap / parts, 1) : win;
+			off = 0;
+			unc = 0;
+			for (u32 k = 0; k < parts; ++k)
+			{
+				ph[k] = mix(h, k);
+			}
+		}
+
+		// n mapped bytes at ea (the caller checked them) into the slot's parts, in the order read
+		void feed(u32 ea, u32 n)
+		{
+			const u8* const p = cover ? nullptr : vm::get_super_ptr<u8>(ea);
+			for (u32 done = 0; done < n;)
+			{
+				const u32 k = static_cast<u32>(std::min<u64>(off / part, parts - 1));
+				const u32 take = k == parts - 1 ? n - done : static_cast<u32>(std::min<u64>(n - done, (u64{k} + 1) * part - off));
+				if (cover)
+				{
+					if (!cover->covers(u64{ea} + done, u64{ea} + done + take))
+					{
+						unc |= static_cast<u16>(1u << k);
+					}
+				}
+				else
+				{
+					ph[k] = bulk(p + done, take, ph[k]);
+				}
+				done += take;
+				off += take;
+			}
+			bytes += n;
 		}
 
 		void window(u32 ea, u32 n)
 		{
 			if (vm::check_addr(ea, 0, n))
 			{
-				h = bulk(vm::get_super_ptr<u8>(ea), n, h);
-				bytes += n;
+				feed(ea, n);
 			}
 			else
 			{
@@ -400,9 +506,8 @@ namespace rsx::vd1_lr
 					h = mix(h, 0xdead);
 					return 0;
 				}
-				h = bulk(vm::get_super_ptr<u8>(ea), n, h);
+				feed(ea, n);
 				left -= n;
-				bytes += n;
 				return n;
 			}
 
@@ -420,6 +525,12 @@ namespace rsx::vd1_lr
 			{
 				return; // never: max_slots counts every slot an entry can have
 			}
+			for (u32 k = 0; k < parts; ++k)
+			{
+				h = mix(h, ph[k]);
+				e.fp[e.n][k] = static_cast<u16>(ph[k] >> 48);
+			}
+			uncovered[e.n] = unc;
 			e.ids[e.n] = id;
 			e.s[e.n] = { h, static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi - lo, u32{umax})) };
 			e.n++;
@@ -838,6 +949,6 @@ namespace rsx::vd1_lr
 		{
 			return;
 		}
-		g_wlog[g_wlog_n++ % wlog_size] = { pos, static_cast<u32>(ea), static_cast<u32>(std::min<u64>(len, u32{umax})) };
+		g_wlog[g_wlog_n++ % wlog_size] = { pos, static_cast<u32>(ea), static_cast<u32>(std::min<u64>(len, u32{umax})), static_cast<u32>(kind) };
 	}
 }

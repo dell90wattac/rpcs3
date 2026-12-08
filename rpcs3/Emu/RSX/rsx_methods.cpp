@@ -162,6 +162,7 @@ namespace rsx
 			if (vd1_ev::t2()) [[unlikely]]
 			{
 				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+				vd1_at::lz_add_held(); // vanillad1: X548.3 T2 review L2: the flip (request_emu_flip on B) releases a held NV0039 copy
 			}
 
 			// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the event's place (vd1_athread.h frame_end_stop)
@@ -189,6 +190,7 @@ namespace rsx
 				if (vd1_ev::t2()) [[unlikely]]
 				{
 					vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+					vd1_at::lz_add_held(); // vanillad1: X548.3 T2 review L2: the flip (0x102 -> handle_emu_flip on B) releases a held NV0039 copy
 				}
 				// vanillad1: X548.3 T2 review, Added: no frame-end stop here: B's back half is the whole flip (handle_emu_flip: the
 				// present and the frame limiter), which a fence would make A wait out every frame (Destiny flips this way after

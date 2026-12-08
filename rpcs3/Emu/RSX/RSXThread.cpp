@@ -1487,7 +1487,9 @@ namespace rsx
 	{
 		vd1_lr::g_q.init();
 		vd1_lr::reset_counters();
-		rsx_log.notice("vanillad1: LATEREAD: mode 4 on: whole ranges %s; self-test %s", vd1_lr_budget(),
+		rsx_log.notice("vanillad1: LATEREAD: mode 4 on: whole ranges %s; self-test %s; a difference B was behind for is B's own only when writes of "
+			"events B ran in between lie over every differing part of the slot (16 parts by bytes read; ranges differ: its whole span, or an "
+			"indexed draw's vertex array after its own index slot)", vd1_lr_budget(),
 			vd1_lr::g_q.test_n ? fmt::format("on: every %u hashed events spoiled on purpose (VD1_LRTEST)", vd1_lr::g_q.test_n) : std::string("off"));
 	}
 
@@ -1609,36 +1611,66 @@ namespace rsx
 		}
 
 		// B's own slots, the way A chose (whole or windows)
+		const auto build_b = [&](vd1_lr::builder_t& bb)
+		{
+			if (kind == vd1_ticket::event::end)
+			{
+				vd1_lr::hash_draw(bb, thr, vd1_halves::g_b_regs);
+			}
+			else
+			{
+				vd1_lr::hash_payload(bb, thr, kind, payload, words);
+			}
+		};
 		thread_local vd1_lr::entry_t mine;
 		vd1_lr::builder_t b(mine, e->whole != 0);
-		if (kind == vd1_ticket::event::end)
-		{
-			vd1_lr::hash_draw(b, thr, vd1_halves::g_b_regs);
-		}
-		else
-		{
-			vd1_lr::hash_payload(b, thr, kind, payload, words);
-		}
+		build_b(b);
 
 		// The slots that differ: in their ranges (what, where, how long) or else in their bytes. A difference B was behind for
-		// is B's own when every differing slot (A's range and B's) holds a write of an event B ran between A's moment and this
-		// one ([b_at_a, key)); else it is unexplained, as a clean one is
+		// is B's own when, for every differing slot, the writes of the events B ran between A's moment and this one ([b_at_a,
+		// key)) lie over the differing bytes; else it is unexplained, as a clean one is.
+		// vanillad1: X548.3 T2 review L8: "over the differing bytes" = every byte B read in every part whose fingerprint differs
+		// (B's second pass, cover); a slot whose ranges differ: A's and B's whole span under the writes, or an indexed draw's vertex
+		// array whose index slot was B's own (its ranges come from the index data). Before L8 one write overlapping the slot was
+		// enough, which also filed a game write elsewhere in the slot as B's own
 		const bool behind = e->behind != 0;
 		u32 first = umax; // the first differing slot
 		u32 shown = umax; // the first differing slot no write of B's own covers
 		bool ranges = false;
 		bool log_known = true;
+		thread_local vd1_lr::cover_t cover;
+		thread_local vd1_lr::entry_t cover_scratch;
+		bool cover_built = false, pass_done = false, idx_own = false;
+		u16 unc[vd1_lr::max_slots]{};
+		const auto build_cover = [&]()
+		{
+			if (!cover_built)
+			{
+				cover.build(e->b_at_a, key);
+				cover_built = true;
+				log_known = cover.known;
+			}
+		};
+		const auto cover_pass = [&]()
+		{
+			if (!pass_done)
+			{
+				build_cover();
+				vd1_lr::builder_t cb(cover_scratch, e->whole != 0, &cover);
+				build_b(cb);
+				std::memcpy(unc, cb.uncovered, sizeof(unc));
+				pass_done = true;
+			}
+		};
 		for (u32 i = 0, n = std::max<u32>(mine.n, e->n); i < n; ++i)
 		{
 			const bool a_has = i < e->n, b_has = i < mine.n;
-			if (a_has && b_has && mine.ids[i] == e->ids[i] && mine.s[i].ea == e->s[i].ea && mine.s[i].len == e->s[i].len)
+			const bool same = a_has && b_has && mine.ids[i] == e->ids[i] && mine.s[i].ea == e->s[i].ea && mine.s[i].len == e->s[i].len;
+			if (same && mine.s[i].h == e->s[i].h)
 			{
-				if (mine.s[i].h == e->s[i].h)
-				{
-					continue;
-				}
+				continue;
 			}
-			else
+			if (!same)
 			{
 				ranges = true;
 			}
@@ -1651,10 +1683,38 @@ namespace rsx
 			bool own = false;
 			if (behind && shown == umax)
 			{
-				bool known_a = true, known_b = true;
-				own = (a_has && vd1_lr::b_wrote(e->b_at_a, key, e->s[i].ea, e->s[i].len, known_a)) ||
-					(b_has && vd1_lr::b_wrote(e->b_at_a, key, mine.s[i].ea, mine.s[i].len, known_b));
-				log_known &= known_a && known_b;
+				build_cover();
+				if (same)
+				{
+					u32 dmask = 0; // the parts that differ (none: only the self-test's spoil, or a fingerprint collision: not B's own)
+					for (u32 k = 0; k < vd1_lr::parts; ++k)
+					{
+						dmask |= e->fp[i][k] != mine.fp[i][k] ? 1u << k : 0u;
+					}
+					if (dmask)
+					{
+						cover_pass();
+						own = (dmask & unc[i]) == 0;
+					}
+				}
+				else if (a_has && b_has)
+				{
+					if (mine.ids[i] == e->ids[i] && (mine.ids[i] >> 4) == vd1_lr::s_vertex && idx_own)
+					{
+						own = true;
+					}
+					else if (e->s[i].ea && mine.s[i].ea)
+					{
+						const u64 lo = std::min<u64>(e->s[i].ea, mine.s[i].ea);
+						const u64 hi = std::max<u64>(u64{e->s[i].ea} + e->s[i].len, u64{mine.s[i].ea} + mine.s[i].len);
+						own = cover.covers(lo, hi);
+					}
+				}
+
+				if (a_has && e->ids[i] == vd1_lr::slot_id(vd1_lr::s_index, 0))
+				{
+					idx_own = own;
+				}
 			}
 			if (!own && shown == umax)
 			{

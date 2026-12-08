@@ -60,7 +60,9 @@ namespace rsx::vd1_at
 
 	// B, at the switch into mode 3 (on_task's loop point, outside a draw, after the mode is set, vd1_ev::enter_t1 and
 	// bind_t1(true)): A starts (the thread is made the first time) and runs the FIFO from A's own position
-	void start(thread* rsx);
+	// vanillad1: X548.3 T2 review L3: fresh = a new run (thr_enter: B drained and switched); false = a withdrawn park (B may still
+	// be running what A posted before it parked): A resets its pending list only at the take that follows a fresh start
+	void start(thread* rsx, bool fresh = false);
 
 	// B, at the switch out of mode 3 (or before a savestate, a capture, the debugger): A parks at its next quiet point (between
 	// two commands, outside a draw; a GET stop record first). B keeps draining (and serving flush requests) until a_parked(),
@@ -179,9 +181,10 @@ namespace rsx::vd1_at
 	// words, the look-ahead, the watched self-jump, the RET look, the acquire's word) A tests the read range against the live
 	// entries and fences only on overlap. A post whose range overlaps the FIFO packet A is still reading (fast mode reads its
 	// words from memory later) fences at once. NV308A's hooked words (B decides their writes) fence at once as before.
-	// VD1_LAZY=0: every fence as before (T, I, N after each post, Q at each acquire), no entries. The early-read net
-	// (VD1_LAZYNET=0 off; on by default with lazy): A's every word read in a packet, and every decision once taken, checked
-	// against the live entries; a read inside one without a fence is counted (0 by construction).
+	// vanillad1: X548.3 T2 review (s2t_brief.md (d) 5): lazy only with VD1_LAZY=1 (non-zero); unset or 0: every fence as before (T,
+	// I, N after each post, Q at each acquire), no entries. The early-read net (VD1_LAZYNET=0 off; on by default with lazy): A's
+	// every word read in a packet, and every decision once taken, checked against the live entries; a read inside one without a
+	// fence is counted (0 by construction; the real check is vd1_earlyread.h's, SP80=4).
 	// The test's fast path: g_lz_live, one bit per 16-MB region of the address space that a live entry touches (none with
 	// lazy off: every test is then two loads).
 	inline u64 g_lz_live[4]{}; // A only
@@ -240,6 +243,10 @@ namespace rsx::vd1_at
 	bool lz_fence_now(char cause);
 	// The RSX context area's range [dma_address, dma_address + 0x300000) for 'C' (vd1_athread.cpp: thread is incomplete here)
 	bool lz_add_context();
+	// vanillad1: X548.3 T2 review L2: A, right after posting a flip (GCM_FLIP_HEAD's flip_in_list, HLE flip_command): the flip's
+	// back half releases a held NV0039 copy (VKPresent.cpp vd1_release_held: "a held copy never outlives its frame") into the
+	// previous NV0039's destination: that range as an entry 'H' retired with the flip (it also stays in the next NV0039's hull)
+	bool lz_add_held();
 	// A only, read only: the cause of a live entry overlapping [lo, lo + len), 0 if none (for the late-read check, mode 4: an
 	// A hash taken inside a pending B write is expected to differ from B's; nothing here fences)
 	char lz_pending(u32 lo, u32 len);
@@ -263,6 +270,6 @@ namespace rsx::vd1_at
 	};
 	inline lazy_t g_lazy{}; // A only
 
-	// A, at the run's take (vd1_athread.cpp a_main): the list emptied, VD1_LAZY / VD1_LAZYNET read
+	// A, at the run's take after a fresh start (vd1_athread.cpp a_main; review L3): the list emptied, VD1_LAZY / VD1_LAZYNET read
 	void lz_reset(thread* rsx);
 }
