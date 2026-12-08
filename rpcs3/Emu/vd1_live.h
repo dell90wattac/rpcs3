@@ -28,7 +28,8 @@ namespace vd1
 	X(SP64) \
 	X(SP62) X(SP65) X(SP66) X(SP67) \
 	X(SP80) X(EXPWB) \
-	X(SP70) X(SP74)
+	X(SP70) X(SP74) \
+	X(SP81)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -47,6 +48,9 @@ namespace vd1
 	// pcs, the kept-out SPUs' OS wakes and the run after them (the line "JQOUT 10s"; 1 count, only with SP70=1).
 	// SP71, SP72 and SP73 are unused names (p42-x549's SPU sleep with no job and RSXIDLE, not joined).
 	// 143 of the 160 flags used: SP70 and SP74 are 141 and 142 (0-based places in the block)
+	// vanillad1: X548.3 (c) the flip hold (appended): SP81 = L in microseconds (0 = off, the default): each picture presented at
+	// its own frame start + L on the game's clock (VK/VKPresent.cpp vd1_fh, the line "PRESENT 10s"); 144 of the 160 used,
+	// SP81 is 143
 
 	enum class lf : u32
 	{

@@ -9,6 +9,9 @@
 #include "VKRenderPass.h" // vanillad1: X542
 #include "VKHelpers.h"    // vanillad1: X542
 #include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the flip's waits for the card
+#include "Emu/vd1_live.h"        // vanillad1: X548.3 (c) the flip hold (SP81)
+#include "Emu/Memory/vm.h"       // vanillad1: X548.3 (c): the pacer's state and the frame ids
+#include "Emu/Cell/timers.hpp"   // vanillad1: X548.3 (c): get_guest_system_time (the clock map)
 #include "Emu/Cell/Modules/cellVideoOut.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -18,6 +21,11 @@
 #include "upscalers/vd1_area_shrink.h" // vanillad1: X515.3
 #include "util/asm.hpp"
 #include "util/video_provider.h"
+
+#include <algorithm> // vanillad1: X548.3 (c)
+#include <bit>
+#include <cstdlib>
+#include <limits>
 
 extern atomic_t<bool> g_user_asked_for_screenshot;
 extern atomic_t<recording_mode> g_recording_mode;
@@ -87,10 +95,392 @@ namespace
 		c.no_candidate = 0;
 		c.last_ms = now;
 	}
+
+	// vanillad1: X548.3 (c) the flip hold (live SP81 = L us, 0 = off): each picture presented at its own frame start + L on the
+	// game's clock, the present made by the submit worker (VKCommandStream.cpp vd1_hold_*). The pairing and the clock map:
+	// re/notes/X548.3/t2hold_builder.md "Decision 1". Everything here runs on the RSX thread (its submits and its flips): no locks.
+	namespace vd1_fh
+	{
+		// Destiny 01.00 (re/notes/X548.1/pacer.py, re/notes/X527/vblank_handler.md)
+		constexpr u32 state_p = 0x018daa7c;    // -> the pacer's state: +0 scaled base, +8 raw base, +0x10 the last frame's start
+		                                       //    (scaled us), +0x28 f32 the time scale (now = [0] + (raw - [1]) / scale)
+		constexpr u32 config_p = 0x018daa74;   // -> the pacer's config: +0x28 the period (scaled us)
+		constexpr u32 id_built_p = 0x019334dc; // u16: the newest frame id gcm_frame_flip handed out (label 0x43's high half)
+		constexpr u32 id_flip_p = 0x019334de;  // u16: the id of the frame the vblank handler asked to flip (stable until the flip is done)
+
+		constexpr s64 ring = 64;
+		constexpr s64 s64_max = std::numeric_limits<s64>::max();
+
+		struct pairing_t
+		{
+			bool init = false;
+			s64 last_start = 0;     // the newest start seen (scaled guest us)
+			s64 ord = 0;            // its ordinal (one a start; a gap of n periods counts n)
+			s64 starts[ring]{};     // ordinal % ring -> start
+			u16 built16 = 0;
+			s64 built = 0;          // the newest id, unwrapped
+			s64 gmin_cur = s64_max; // the least of ordinal(newest start) - newest id in this bucket (= o0 when the newest is built)
+			s64 gmin_prev = s64_max;
+			u64 bucket_us = 0;      // 250-ms buckets: o0 = the least of two
+			s64 o0_last = s64_max;
+			s64 period = 16683;     // the pacer's period as last read (config +0x28)
+			double host_per_sc = 1.; // host us a scaled guest us, from the last clock map (review H6)
+		};
+
+		pairing_t s_pair;
+
+		// What flip() hands its present(): reset at each flip with SP81 on, set at an emu flip; present() clears it when used
+		struct plan_t
+		{
+			bool paired = false;
+			u64 target_us = 0;      // host time to present at (<= now: at once)
+			u64 own_start_us = 0;   // the own start on the host clock
+		};
+
+		plan_t s_next;
+
+		// A present posted to the worker at the last flip (emptied at the next flip's top)
+		struct posted_t
+		{
+			bool on = false;
+			u64 own_start_us = 0;
+			u64 posted_us = 0;
+		};
+
+		posted_t s_posted;
+
+		// A 0.1-ms histogram (the last bin: 51.1 ms and on)
+		struct hist_t
+		{
+			u32 n = 0;
+			u32 bins[512]{};
+			u64 max = 0;
+
+			void add(u64 us)
+			{
+				bins[std::min<u64>(us / 100, 511)]++;
+				max = std::max(max, us);
+				n++;
+			}
+		};
+
+		struct stats_t
+		{
+			u32 flips = 0;          // emu flips with SP81 on
+			u32 held = 0;           // presents held to their target by the worker
+			u32 cut = 0;            //   of them: presented early by the next flip (its target had not come)
+			u32 late = 0;           // the target had passed by the present: at once
+			u32 no_worker = 0;      // no submit worker (VANILLAD1_CS unset or 0, multithreaded RSX): at once, never held on the RSX thread
+			u32 unpaired = 0;       // no own start: sampler not ready, an id off the ring, a map that disagreed, not a WSI swapchain
+			u64 wait_sum = 0;       // held: how far the present moved past the moment it was ready (us)
+			u64 wait_max = 0;
+			hist_t own_flip;        // review H1: own start -> the RSX thread at this picture's flip (VKGSRender::flip's top)
+			u32 own_after_flip = 0; //   own starts mapped after the flip (should be 0)
+			hist_t newest_flip;     // review H1: the newest start -> the same moment: no pairing in it (P4's start -> flip)
+			u32 call_n = 0;         // the worker's vkQueuePresentKHR calls, timed (a blocking driver shows here)
+			u64 call_sum = 0;
+			u64 call_max = 0;
+			u32 newer[4]{};         // the own start was the newest start / 1 / 2 / 3+ older
+			u32 o0_moves = 0;
+			u32 n = 0;              // start -> present samples
+			u32 hist[512]{};        // start -> present in 0.1-ms bins (the last bin: 51.1 ms and on)
+			u64 sp_max = 0;
+			u32 iv_n = 0;           // present -> present intervals (paired presents in a row), P4's evenness on the present itself
+			u32 iv_1ms = 0;         //   within 1 ms of the pacer's period
+			u32 iv_2ms = 0;         //   within 2.1 ms
+			u32 iv_hist[512]{};     //   in 0.1-ms bins
+			u64 last_log = 0;
+			u64 last_present = 0;   // the last paired present (host us); 0: the next interval is not counted (kept across logs)
+		};
+
+		stats_t s_stats;
+
+		// Every paired present (held, late, or at once with no worker), in present order, at the moment it is made
+		void on_present(u64 t, u64 own_start_us)
+		{
+			auto& s = s_stats;
+			const u64 sp = t - std::min(t, own_start_us);
+			s.hist[std::min<u64>(sp / 100, 511)]++;
+			s.sp_max = std::max(s.sp_max, sp);
+			s.n++;
+
+			if (s.last_present && t > s.last_present)
+			{
+				const u64 iv = t - s.last_present;
+				const s64 dev = std::abs(static_cast<s64>(iv) - static_cast<s64>(s_pair.period * s_pair.host_per_sc)); // review H6: host us
+				s.iv_hist[std::min<u64>(iv / 100, 511)]++;
+				s.iv_1ms += dev <= 1000;
+				s.iv_2ms += dev <= 2100;
+				s.iv_n++;
+			}
+
+			s.last_present = t;
+		}
+
+		double percentile_ms(const u32* hist, u32 n, double p)
+		{
+			if (!n) return 0.;
+			const u32 want = std::max<u32>(1, static_cast<u32>(p * n + 0.999));
+			u32 seen = 0;
+			for (u32 i = 0; i < 512; i++)
+			{
+				seen += hist[i];
+				if (seen >= want) return i * 0.1 + 0.05;
+			}
+			return 51.15;
+		}
+
+		void maybe_log(u32 L, u64 now)
+		{
+			auto& s = s_stats;
+			if (!s.last_log)
+			{
+				s.last_log = now;
+				return;
+			}
+
+			if (now - s.last_log < 10'000'000)
+			{
+				return;
+			}
+
+			rsx_log.notice("vanillad1: PRESENT 10s: SP81=%u: held %u (mean %llu / max %llu wait us), late %u (past L), start->present p50 %.1f / p90 %.1f / max %.1f ms; "
+				"own start->RSX flip p50 %.1f / p90 %.1f / max %.1f ms (own start after the flip %u), newest start->RSX flip p50 %.1f / p90 %.1f / max %.1f ms; "
+				"present intervals %u: within 1 / 2.1 ms of %.3f ms %.1f / %.1f %%, p99 %.1f ms; "
+				"worker present call mean %llu / max %llu us (%u); held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
+				L, s.held, s.held ? s.wait_sum / s.held : 0ull, s.wait_max, s.late,
+				percentile_ms(s.hist, s.n, 0.5), percentile_ms(s.hist, s.n, 0.9), s.sp_max / 1000.,
+				percentile_ms(s.own_flip.bins, s.own_flip.n, 0.5), percentile_ms(s.own_flip.bins, s.own_flip.n, 0.9), s.own_flip.max / 1000., s.own_after_flip,
+				percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.5), percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.9), s.newest_flip.max / 1000.,
+				s.iv_n, s_pair.period * s_pair.host_per_sc / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
+				percentile_ms(s.iv_hist, s.iv_n, 0.99),
+				s.call_n ? s.call_sum / s.call_n : 0ull, s.call_max, s.call_n, s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
+
+			const u64 last_present = s.last_present;
+			s = {};
+			s.last_log = now;
+			s.last_present = last_present;
+		}
+
+		// One sample of the newest start and the newest id (the RSX thread: its submits and its flips). False: not readable yet
+		bool sample(u64 now)
+		{
+			if (!vm::check_addr(state_p, vm::page_readable, 4) || !vm::check_addr(id_built_p, vm::page_readable, 4))
+			{
+				return false;
+			}
+
+			const u32 st = vm::read32(state_p);
+			if (!st || !vm::check_addr(st, vm::page_readable, 0x30))
+			{
+				return false;
+			}
+
+			auto& p = s_pair;
+			const s64 start = static_cast<s64>(static_cast<u64>(vm::read64(st + 0x10)));
+			const u16 b16 = vm::read16(id_built_p);
+
+			if (p.init && start < p.last_start)
+			{
+				p.init = false; // the clock went back (a new session): start over
+			}
+
+			if (!p.init)
+			{
+				p = {};
+				p.init = true;
+				p.last_start = start;
+				p.starts[0] = start;
+				p.built16 = b16;
+				p.built = b16;
+				p.bucket_us = now;
+			}
+			else
+			{
+				if (start != p.last_start)
+				{
+					// A new start; a gap of n periods (starts between two samples) counts n, the missed ones placed on the grid
+					const s64 d = start - p.last_start;
+					s64 n = 1;
+					if (const u32 c = vm::check_addr(config_p, vm::page_readable, 4) ? static_cast<u32>(vm::read32(config_p)) : 0u;
+						c && vm::check_addr(c + 0x28, vm::page_readable, 8))
+					{
+						const s64 period = static_cast<s64>(static_cast<u64>(vm::read64(c + 0x28)));
+						if (period >= 1000 && period <= 200000)
+						{
+							n = std::clamp<s64>((d + period / 2) / period, 1, ring);
+							p.period = period;
+						}
+					}
+
+					for (s64 i = 1; i <= n; i++)
+					{
+						p.ord++;
+						p.starts[p.ord % ring] = i == n ? start : p.last_start + d * i / n;
+					}
+
+					p.last_start = start;
+				}
+
+				p.built += static_cast<u16>(b16 - p.built16);
+				p.built16 = b16;
+			}
+
+			if (now - p.bucket_us >= 250'000)
+			{
+				p.gmin_prev = p.gmin_cur;
+				p.gmin_cur = s64_max;
+				p.bucket_us = now;
+			}
+
+			p.gmin_cur = std::min(p.gmin_cur, p.ord - p.built);
+			return true;
+		}
+
+		// At an emu flip: this picture's own start, and its target on the host clock (L in scaled guest us, ~ host us)
+		plan_t pair_and_map(u32 L)
+		{
+			plan_t out{};
+			auto& s = s_stats;
+			const u64 h0 = get_system_time();
+
+			if (!sample(h0) || !vm::check_addr(id_flip_p, vm::page_readable, 2))
+			{
+				s.unpaired++;
+				return out;
+			}
+
+			auto& p = s_pair;
+			const u16 f16 = vm::read16(id_flip_p);
+			const s64 flipped = p.built - static_cast<u16>(p.built16 - f16);
+			const s64 o0 = std::min(p.gmin_cur, p.gmin_prev);
+			if (o0 != p.o0_last)
+			{
+				s.o0_moves++;
+				p.o0_last = o0;
+			}
+
+			const s64 own = flipped + o0;          // <= p.ord: o0 <= ord - built and flipped <= built
+			const s64 newer = p.ord - own;
+			if (own < 0 || newer < 0 || newer >= ring)
+			{
+				s.unpaired++;
+				return out;
+			}
+
+			s.newer[std::min<s64>(newer, 3)]++;
+			const s64 own_start = p.starts[own % ring];
+
+			// The clock map at this moment: the game's own "now" (time_control_loop 0x0029e488), the bases re-read once if they move
+			const u32 st = vm::read32(state_p);
+			s64 base_sc = 0, base_raw = 0;
+			for (int i = 0; i < 2; i++)
+			{
+				base_sc = static_cast<s64>(static_cast<u64>(vm::read64(st)));
+				base_raw = static_cast<s64>(static_cast<u64>(vm::read64(st + 8)));
+				if (static_cast<s64>(static_cast<u64>(vm::read64(st))) == base_sc)
+				{
+					break;
+				}
+			}
+
+			const f32 scale = std::bit_cast<f32>(static_cast<u32>(vm::read32(st + 0x28)));
+			const s64 clocks = g_cfg.core.clocks_scale;
+			if (!(scale > 0.01f && scale < 100.f) || clocks <= 0)
+			{
+				s.unpaired++;
+				return out;
+			}
+
+			const s64 raw = static_cast<s64>(get_guest_system_time(h0));
+			const double sc_now = static_cast<double>(base_sc) + static_cast<double>(raw - base_raw) / scale;
+
+			// A torn base pair (a rebase between the reads) is ~1 s off; a pause or a load has no start for long: no hold
+			if (sc_now < static_cast<double>(p.last_start) - 1000. || sc_now > static_cast<double>(p.last_start) + 250000.)
+			{
+				s.unpaired++;
+				return out;
+			}
+
+			const double host_per_sc = static_cast<double>(scale) * 100. / static_cast<double>(clocks);
+			p.host_per_sc = host_per_sc;
+			const double since_own = std::max(0., (sc_now - static_cast<double>(own_start)) * host_per_sc);
+			const double ahead = (static_cast<double>(own_start) + L - sc_now) * host_per_sc;
+
+			// Review H1: start->present reads L whatever start was paired; these two do not come from the target. Own start -> this
+			// flip is newest start -> this flip (P4: 3-4 ms light, 8.5-14 slow) plus a whole number of periods, that number being
+			// the pairing's claim (the line's "own start = the newest / 1 / ... older")
+			const double own_to_flip = (sc_now - static_cast<double>(own_start)) * host_per_sc;
+			if (own_to_flip < 0.)
+			{
+				s.own_after_flip++;
+			}
+			s.own_flip.add(static_cast<u64>(std::max(0., own_to_flip)));
+			s.newest_flip.add(static_cast<u64>(std::max(0., (sc_now - static_cast<double>(p.last_start)) * host_per_sc)));
+
+			out.paired = true;
+			out.own_start_us = h0 - std::min<u64>(h0, static_cast<u64>(since_own));
+			out.target_us = ahead > 0. ? h0 + static_cast<u64>(ahead) : h0;
+			return out;
+		}
+
+		VkResult present_thunk(void* swapchain, VkSemaphore wait, u32 image)
+		{
+			return static_cast<vk::swapchain_base*>(swapchain)->present(wait, image);
+		}
+
+		// The slot emptied (VKCommandStream.cpp vd1_hold_flush): the held present's numbers
+		void harvest(const vk::vd1_hold_outcome& o)
+		{
+			auto& h = s_posted;
+			if (!h.on)
+			{
+				return;
+			}
+
+			h.on = false;
+			if (!o.any)
+			{
+				s_stats.last_present = 0;
+				return; // nothing was presented (not reached since review H4)
+			}
+
+			auto& s = s_stats;
+			const u64 wait = o.done_us > h.posted_us ? o.done_us - h.posted_us : 0;
+			s.held++;
+			s.cut += o.cut;
+			s.wait_sum += wait;
+			s.wait_max = std::max(s.wait_max, wait);
+			if (o.by_worker)
+			{
+				s.call_n++;
+				s.call_sum += o.call_us;
+				s.call_max = std::max(s.call_max, o.call_us);
+			}
+			on_present(o.done_us, h.own_start_us);
+		}
+	}
+}
+
+namespace vk
+{
+	// vanillad1: X548.3 (c): the pairing's sampler at the RSX thread's submits (VKCommandStream.cpp queue_submit, SP81 != 0)
+	void vd1_hold_sample_on_submit()
+	{
+		if (rsx::get_current_renderer()->is_current_thread())
+		{
+			vd1_fh::sample(get_system_time());
+		}
+	}
 }
 
 bool VKGSRender::reinitialize_swapchain()
 {
+	if (vd1_fh::s_posted.on) [[unlikely]] // vanillad1: X548.3 (c): a held present goes before the swapchain changes (its result moot)
+	{
+		vd1_fh::harvest(vk::vd1_hold_flush());
+	}
+
 	m_swapchain_dims.width = m_frame->client_width();
 	m_swapchain_dims.height = m_frame->client_height();
 
@@ -214,6 +604,47 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		// vanillad1: X527 C1 (CSUB): the frame's queued submits reach the queue before the present (only the RSX thread queues,
 		// and it is here, so the worker stays idle during it; other threads' inline submits beside a present are stock behaviour)
 		vk::vd1_cs_help_drain();
+
+		// vanillad1: X548.3 (c) the flip hold (SP81): this picture at its own start + L. The frame's submit (it signals the present's
+		// semaphore) is in the queue now; a target still ahead goes to the submit worker and the RSX thread goes on (the next flip
+		// empties the slot before its acquire). Past the target, or no worker: at once, as stock (the RSX thread never waits here:
+		// that wait delays the next frame's start, P4)
+		if (vd1_fh::s_next.paired) [[unlikely]]
+		{
+			vd1_fh::s_next.paired = false;
+			const u64 vd1_now = get_system_time();
+			const u64 vd1_target = vd1_fh::s_next.target_us;
+			const u64 vd1_own = vd1_fh::s_next.own_start_us;
+
+			if (vd1_target <= vd1_now)
+			{
+				vd1_fh::s_stats.late++;
+				vd1_fh::on_present(vd1_now, vd1_own);
+			}
+			else if (!dynamic_cast<vk::swapchain_WSI*>(m_swapchain.get()))
+			{
+				vd1_fh::s_stats.unpaired++; // a native (CPU-copy) swapchain: not held
+				vd1_fh::s_stats.last_present = 0;
+			}
+			else if (vd1_fh::harvest(vk::vd1_hold_flush()); // the slot is empty here (the flip's top emptied it); kept as the guard
+				vk::vd1_hold_post(vd1_fh::present_thunk, m_swapchain.get(), ctx->present_wait_semaphore, ctx->present_image, vd1_target,
+					[&]() // the present queue is one vkQueueSubmit also uses: the worker presents under the submit lock (review H3)
+					{
+						const auto& vd1_dev = m_swapchain->get_device();
+						const VkQueue vd1_pq = vd1_dev.get_present_queue();
+						return vd1_pq == vd1_dev.get_graphics_queue() || vd1_pq == vd1_dev.get_transfer_queue();
+					}()))
+			{
+				vd1_fh::s_posted = { true, vd1_own, vd1_now };
+				ctx->present_image = -1; // as after a present: the slot carries the image and the semaphore by value
+				return;
+			}
+			else
+			{
+				vd1_fh::s_stats.no_worker++; // VANILLAD1_CS unset or 0, or multithreaded RSX: not held
+				vd1_fh::on_present(vd1_now, vd1_own);
+			}
+		}
 
 		// vanillad1: X548.1 instruments: vkQueuePresentKHR timed as a card wait (inside the driver)
 		const auto vd1_present = [&]()
@@ -556,6 +987,52 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 
 void VKGSRender::flip(const rsx::display_flip_info_t& info)
 {
+	// vanillad1: X548.3 (c) the flip hold (SP81). First: a present still held from the last flip is made now (cut short) or was
+	// made by the worker; its result counts here, before the swapchain checks and this flip's acquire (acquire and present
+	// never overlap). Then this picture's own start and target, for present()
+	if (vd1_fh::s_posted.on) [[unlikely]]
+	{
+		const vk::vd1_hold_outcome vd1_o = vk::vd1_hold_flush();
+		vd1_fh::harvest(vd1_o);
+
+		switch (vd1_o.any ? vd1_o.result : VK_SUCCESS)
+		{
+		case VK_SUCCESS:
+			break;
+		case VK_SUBOPTIMAL_KHR:
+#ifndef ANDROID
+			should_reinitialize_swapchain = true;
+#endif
+			break;
+		case VK_ERROR_OUT_OF_DATE_KHR:
+			swapchain_unavailable = true;
+			break;
+		default:
+			rsx_log.error("VkPresent (held, SP81) returned unexpected error code %lld. Will attempt to recreate the swapchain.", static_cast<s64>(vd1_o.result));
+			swapchain_unavailable = true;
+			break;
+		}
+	}
+
+	if (const u32 vd1_L = vd1::live(vd1::lf::SP81)) [[unlikely]]
+	{
+		vd1_fh::s_next = {};
+		if (info.emu_flip)
+		{
+			vd1_fh::s_stats.flips++;
+			vd1_fh::s_next = vd1_fh::pair_and_map(std::min<u32>(vd1_L, 200'000));
+			if (!vd1_fh::s_next.paired)
+			{
+				vd1_fh::s_stats.last_present = 0; // an unpaired present breaks the run of intervals
+			}
+			vd1_fh::maybe_log(vd1_L, get_system_time());
+		}
+	}
+	else
+	{
+		vd1_fh::s_next.paired = false; // review H5: a plan left by a flip that returned before its present is not used (a store, no load)
+	}
+
 	// vanillad1: X542: the game's flip is asynchronous (cellGcmSetFlipImmediate from its vblank handler) and is serviced
 	// wherever the RSX thread is, also inside a ZPASS bracket. Counted always (10 s, logged when any): flips that found the
 	// bracket's host query open (the present pass would be counted into it) or armed and not begun (the swap drops the arm).
