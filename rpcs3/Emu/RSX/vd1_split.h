@@ -77,6 +77,11 @@ namespace rsx::vd1_s2
 	};
 	inline a_tail_t g_a_tail{};
 
+	// A flip reached inside the executor: its flip work (the SP66=1 check, the 10-s lines) waits for the executor to finish
+	// (t1_review.md finding 1; on_flip, run_flip_tail below)
+	inline bool g_flip_due = false;
+	inline void run_flip_tail();
+
 	struct exec_scope_t
 	{
 		exec_scope_t() { g_exec_depth++; vd1_halves::g_in_b++; }
@@ -399,8 +404,10 @@ namespace rsx::vd1_s2
 			check_b();
 		}
 
-		// vanillad1: X548.3 T1: A's part of a frame end the event handed over, before the handler goes on
+		// vanillad1: X548.3 T1: A's part of a frame end the event handed over, before the handler goes on; then a flip's work
+		// held back inside the executor (this ticket's counters are booked: the 10-s lines may reset them now)
 		run_a_tail();
+		run_flip_tail();
 	}
 
 	// vanillad1: X548.3 T1: the post (declared in vd1_events.h). Mode 2 only, on A: one ticket of `kind` with the payload's
@@ -599,6 +606,7 @@ namespace rsx::vd1_s2
 					vd1_ev::apply_carry(&g_b_ctx, c);
 				}
 				run_a_tail();
+				run_flip_tail(); // vanillad1: X548.3 T1 (t1_review.md finding 1): a held-back flip's work, still in mode 2
 				vd1_ev::leave_t1();
 				vd1_ev::bind_t1(false);
 			}
@@ -614,6 +622,38 @@ namespace rsx::vd1_s2
 		static constexpr const char* names[] = { "inline (B reads the global)", "copy on one thread (tickets through the stream into B's own file)",
 			"the executor on one thread (handlers post events, B runs their back halves from the tickets)" };
 		rsx_log.notice("vanillad1: X548.3 S2: the split's mode %u -> %u (SP80): %s", from, want, names[std::min<u32>(want, 2)]);
+	}
+
+	// The flip's work in modes 1 and 2 (the check at the flip, the 10-s lines); vanillad1: X548.3 T1: out of on_flip so a flip
+	// inside the executor can run it after (run_flip_tail). B's file is complete here: the flip's ticket was taken, and a flip
+	// is never inside a draw.
+	inline void flip_work()
+	{
+		auto& c = vd1_ticket::g_ctr;
+		c.ev_flip++;
+		if (vd1_ticket::check_mode() == 1)
+		{
+			c.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
+			{
+				c.diff_events++;
+				c.diff_words += d;
+				resync_b();
+			}
+		}
+
+		vd1_ticket::tick_10s();
+
+		const u64 now = get_system_time();
+		auto& sc = vd1_stream::g_ctr;
+		if (!sc.t_last_us)
+		{
+			sc.t_last_us = now;
+		}
+		else if (now - sc.t_last_us >= 10'000'000)
+		{
+			log_10s(now);
+		}
 	}
 
 	// vanillad1: X548.3 T1: on_task's block wants loop_point: the net on (modes 1 and 2, SP66) or a switch pending (with the net off
@@ -687,30 +727,26 @@ namespace rsx::vd1_s2
 		// Anything the command side wrote since the last sync point goes now, so the check sees B complete
 		sync_slow(event::flip, false);
 
-		auto& c = vd1_ticket::g_ctr;
-		c.ev_flip++;
-		if (vd1_ticket::check_mode() == 1 && g_exec_depth == 0)
+		// vanillad1: X548.3 T1 (t1_review.md finding 1): a flip inside the executor (mode 2: GCM_FLIP_HEAD / the driver queue /
+		// flip_command -> sys_rsx -> handle_emu_flip) does its flip work once the executor is done (run_flip_tail, at the end
+		// of the outermost sync_slow, after that ticket's counters are booked): the SP66=1 check runs and the 10-s lines do not
+		// reset the counters in the middle of a ticket
+		if (g_exec_depth) [[unlikely]]
 		{
-			c.compares++;
-			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
-			{
-				c.diff_events++;
-				c.diff_words += d;
-				resync_b();
-			}
+			g_flip_due = true;
+			return;
 		}
 
-		vd1_ticket::tick_10s();
+		flip_work();
+	}
 
-		const u64 now = get_system_time();
-		auto& sc = vd1_stream::g_ctr;
-		if (!sc.t_last_us)
+	// vanillad1: X548.3 T1: the flip work held back by on_flip inside the executor, once no event runs
+	inline void run_flip_tail()
+	{
+		if (g_flip_due && g_exec_depth == 0) [[unlikely]]
 		{
-			sc.t_last_us = now;
-		}
-		else if (now - sc.t_last_us >= 10'000'000)
-		{
-			log_10s(now);
+			g_flip_due = false;
+			flip_work();
 		}
 	}
 }
