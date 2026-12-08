@@ -1351,6 +1351,9 @@
     <ClCompile Include="Emu\RSX\RSXFIFO.cpp">
       <Filter>Emu\GPU\RSX\Host Mini-Driver</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\RSX\vd1_athread.cpp">
+      <Filter>Emu\GPU\RSX\Host Mini-Driver</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\RSX\RSXDisAsm.cpp">
       <Filter>Emu\GPU\RSX\Utils</Filter>
     </ClCompile>

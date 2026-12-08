@@ -12,6 +12,7 @@
 #include "texture_cache_blit_helpers.h"
 #include "surface_utils.h" // vanillad1: RCB range (P13): vd1_rcb_covers
 #include "vd1_texrepl.h" // vanillad1: X515.1 texture replacement
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: RSXWAIT (the readback's address, the cache's lock)
 
 #include <unordered_map>
 #include <array> // vanillad1: X527.15 SP5
@@ -209,6 +210,81 @@ namespace rsx
 				g[r].fetch_add(1, std::memory_order_relaxed);
 			}
 		}
+	}
+
+	// vanillad1: X548.3 S2 census split: a game thread's fault books its own exclusive holds of the cache lock and the parts of
+	// them, thread-local (VKGSRender.cpp on_access_violation sets tl_on for a non-RSX thread with RSXWAIT SP62=1, and folds
+	// the numbers into the "RSXWAIT 10s holders" line). With tl_on false a part costs one thread-local
+	// test. Parts nest (classify holds a write-back and an unprotect when it flushes itself): each books its own time only.
+	namespace vd1_xc
+	{
+		enum part : u32
+		{
+			p_classify,       // invalidate_range_impl_base (the fault's classification; the stock retag path's re-classify)
+			p_writeback,      // flush_set: a transfer recorded (and submitted), imp_flush's event wait, the copy to guest memory
+			p_unprotect,      // unprotect_set without its page protection calls: the ranges, the sections discarded
+			p_protect,        // unprotect_set's page protection calls (mm_protect) under the exclusive lock
+			p_count
+		};
+
+		inline thread_local bool tl_on = false;
+		inline thread_local u64 tl_x0 = 0;   // the exclusive hold's start (RSXWAIT SP62=1 only: the census mutex's lock)
+		inline thread_local u64 tl_hold = 0; // exclusive holds summed over this fault (SP62=1 only)
+		inline thread_local u64 tl_inner = 0;
+		inline thread_local u64 tl_part[p_count]{};
+
+		inline void reset()
+		{
+			tl_x0 = 0;
+			tl_hold = 0;
+			tl_inner = 0;
+			for (u64& v : tl_part) v = 0;
+		}
+
+		inline void held()
+		{
+			if (tl_on) tl_x0 = utils::get_tsc();
+		}
+
+		inline void released()
+		{
+			if (tl_x0)
+			{
+				tl_hold += utils::get_tsc() - tl_x0;
+				tl_x0 = 0;
+			}
+		}
+
+		struct part_scope
+		{
+			u64 t0 = 0;
+			u64 saved = 0;
+			u32 k;
+
+			explicit part_scope(u32 kind) : k(kind)
+			{
+				// vanillad1: X548.3 s2b: the global gate first (s2c: SP62=1, RSXWAIT's bool): off, no thread-local test
+				if (rsx::vd1_wait::rsxwait_on() && tl_on) [[unlikely]]
+				{
+					t0 = utils::get_tsc();
+					saved = tl_inner;
+					tl_inner = 0;
+				}
+			}
+
+			~part_scope()
+			{
+				if (t0) [[unlikely]]
+				{
+					const u64 dt = utils::get_tsc() - t0;
+					tl_part[k] += dt - std::min(dt, tl_inner);
+					tl_inner = saved + dt;
+				}
+			}
+
+			part_scope(const part_scope&) = delete;
+			part_scope& operator=(const part_scope&) = delete;
+		};
 	}
 
 	// vanillad1: fault fast path (X300.3): VANILLAD1_FAULT_FAST_WAIT_US=<n> (decimal, read once; default 1000, 0 = never wait):
@@ -975,14 +1051,33 @@ namespace rsx
 		 * Variable declarations
 		 */
 
-		shared_mutex m_cache_mutex;
+		// vanillad1: X548.3 build W: the lock notes its exclusive holder for RSXWAIT's census (SP62=1 only; shared holders not)
+		// vanillad1: X548.3 s2c: SP62=1 read through the global set at the flip (rsxwait_on: one plain load a lock, was a live read)
+		// vanillad1: X548.3 S2 census split: with SP62=1 a game thread's fault also times its own exclusive hold (vd1_xc held /
+		// released, thread-local, only while its tl_on is set)
+		struct vd1_census_mutex // shared_mutex is final: held, not derived
+		{
+			shared_mutex m;
+			void lock() { m.lock(); if (rsx::vd1_wait::rsxwait_on()) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } }
+			bool try_lock() { if (!m.try_lock()) return false; if (rsx::vd1_wait::rsxwait_on()) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
+			void unlock() { if (rsx::vd1_wait::holder_noted()) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.unlock(); }
+			void lock_shared() { m.lock_shared(); }
+			bool try_lock_shared() { return m.try_lock_shared(); }
+			void unlock_shared() { m.unlock_shared(); }
+			operator shared_mutex&() { return m; } // reader_lock (shared: not noted)
+		};
+		vd1_census_mutex m_cache_mutex;
 
 		// vanillad1: RSX timers (P3): time the RSX thread blocked on m_cache_mutex (debug overlay only). A pre-wait:
 		// try the lock; only when it is taken, a timed lock / unlock, then the site locks as usual.
+		// vanillad1: X548.1 instruments: also with RSXWAIT (live SP62=1), booked there as a lock wait (an OS wait after a short spin)
 		void vd1_wait_cache_mutex(bool exclusive)
 		{
+			// vanillad1: X548.3 s2c: timed for FRAME / RSXWAIT only with SP62=1 again (build W had it whenever FRAME ran: a try-lock
+			// and unlock before every lock on the RSX thread, FRAME 5s' biggest cost); one plain global load first, as off is usual
+			const bool vd1_rw = rsx::vd1_wait::rsxwait_on() && rsx::vd1_wait::tl_rsx;
 			auto* rsxthr = rsx::get_current_renderer();
-			if (!rsxthr || !rsxthr->profiling_enabled() || !rsxthr->is_current_thread()) [[likely]]
+			if (!rsxthr || !(rsxthr->profiling_enabled() || vd1_rw) || !rsxthr->is_current_thread()) [[likely]]
 			{
 				return;
 			}
@@ -993,6 +1088,11 @@ namespace rsx
 				return;
 			}
 
+			// vanillad1: X548.3 s2c: booked only with SP62=1 (the profiler alone times it for its own stat, not for FRAME)
+			const bool vd1_pushed = vd1_rw && rsx::vd1_wait::push(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_texcache, rsx::vd1_wait::m_sleep, 0);
+			const bool vd1_census = vd1_rw; // vanillad1: X548.3 build W: who holds it, as noted now (s2c: SP62=1 as of the flip)
+			const rsx::vd1_wait::holder_snap vd1_h = vd1_census ? rsx::vd1_wait::snap_holder() : rsx::vd1_wait::holder_snap{};
+			const u64 vd1_c0 = vd1_census ? utils::get_tsc() : 0;
 			const u64 t0 = get_system_time();
 			if (exclusive)
 			{
@@ -1004,7 +1104,9 @@ namespace rsx
 				m_cache_mutex.lock_shared();
 				m_cache_mutex.unlock_shared();
 			}
-			rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0);
+			if (vd1_census) rsx::vd1_wait::count_holder(vd1_h, utils::get_tsc() - vd1_c0); // vanillad1: X548.3 build W
+			if (vd1_pushed) rsx::vd1_wait::pop(); // vanillad1: X548.3 s2c: the scope's end, as before (after the census' count)
+			if (rsxthr->profiling_enabled()) rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0); // vanillad1: X548.1: the profiler's own
 		}
 		ranged_storage m_storage;
 		std::unordered_multimap<u32, std::pair<deferred_subresource, image_view_type>> m_temporary_subresource_cache;
@@ -1163,6 +1265,8 @@ namespace rsx
 		void flush_set(commandbuffer_type& cmd, thrashed_set& data, std::function<void()> on_data_transfer_completed, Args&&... extras)
 		{
 			AUDIT(!data.flushed);
+			rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_readback, data.fault_range.start); // vanillad1: X548.1 instruments: the RSX thread's own readback
+			const vd1_xc::part_scope vd1_xps(vd1_xc::p_writeback); // vanillad1: X548.3 S2 census split
 
 			if (data.sections_to_flush.size() > 1)
 			{
@@ -1298,6 +1402,8 @@ namespace rsx
 		//       Otherwise the page protections will end up incorrect and things will break!
 		void unprotect_set(thrashed_set& data)
 		{
+			const vd1_xc::part_scope vd1_xps(vd1_xc::p_unprotect); // vanillad1: X548.3 S2 census split
+
 			auto protect_ranges = [](address_range_vector32& _set, utils::protection _prot)
 			{
 				//u32 count = 0;
@@ -1405,8 +1511,11 @@ namespace rsx
 			AUDIT(!ranges_to_protect_ro.overlaps(ranges_to_unprotect));
 
 			// Unprotect and discard
-			protect_ranges(ranges_to_unprotect, utils::protection::rw);
-			protect_ranges(ranges_to_protect_ro, utils::protection::ro);
+			{
+				const vd1_xc::part_scope vd1_xpp(vd1_xc::p_protect); // vanillad1: X548.3 S2 census split
+				protect_ranges(ranges_to_unprotect, utils::protection::rw);
+				protect_ranges(ranges_to_protect_ro, utils::protection::ro);
+			}
 			discard_set(data.sections_to_unprotect);
 			discard_set(data.sections_to_flush);
 
@@ -1536,6 +1645,7 @@ namespace rsx
 			Args&&... extras)
 		{
 			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(cause)); // vanillad1: X527.15 SP24
+			const vd1_xc::part_scope vd1_xps(vd1_xc::p_classify); // vanillad1: X548.3 S2 census split
 #ifdef TEXTURE_CACHE_DEBUG
 			// Check that the cache has the correct protections
 			tex_cache_checker.verify();
@@ -2811,7 +2921,7 @@ namespace rsx
 
 			// X301: live switch FFTRY: the write-back is opportunistic, so a cache lock held elsewhere (an SPU's fault fast
 			// path waiting on the GPU) skips this round instead of parking the RSX thread behind it
-			std::unique_lock<shared_mutex> lock(m_cache_mutex, std::defer_lock);
+			std::unique_lock lock(m_cache_mutex, std::defer_lock); // vanillad1: X548.3 build W: the census mutex's own lock()
 			if (vd1::live(vd1::lf::FFTRY))
 			{
 				if (!lock.try_lock())
@@ -2921,7 +3031,7 @@ namespace rsx
 				return false;
 			}
 
-			std::unique_lock<shared_mutex> lock(m_cache_mutex, std::defer_lock);
+			std::unique_lock lock(m_cache_mutex, std::defer_lock); // vanillad1: X548.3 build W: the census mutex's own lock()
 			if (!lock.try_lock())
 			{
 				return false;
@@ -4785,6 +4895,7 @@ namespace rsx
 
 			// Do direct upload from CPU as the last resort
 			m_texture_upload_misses_this_frame++;
+			const vd1_textime::miss_scope vd1_textime_scope(attributes.address, attributes.width, attributes.height, attributes.gcm_format); // vanillad1: X548.1 TEXTIME (SP65)
 			if (vd1::live(vd1::lf::UPLOADS)) vd1_upload_note(attributes.address, attributes.width, attributes.height, attributes.depth, attributes.pitch, attributes.gcm_format); // vanillad1: CPU uploads by address (X302)
 
 			const auto subresources_layout = get_subresources_layout(tex);

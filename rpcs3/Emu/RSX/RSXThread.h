@@ -513,8 +513,55 @@ namespace rsx
 		// word into main memory (sdsm's start label when the address is its sync word). The self-jump hook: the FIFO spins on a
 		// jump-to-self at ea (spinning = still a jump); the backend may finish sdsm there and zero the block.
 		bool m_vd1_sdsm_on = false;
+		u32 m_vd1_sdsm_wait_ea = 0; // vanillad1: X548.1 instruments: sdsm's self-jump block (set at its label), for FRAME / RSXWAIT
 		virtual void vd1_sdsm_label(u32 /*ea*/, u32 /*value*/) {}
 		virtual void vd1_sdsm_selfjump(u32 /*ea*/, bool /*spinning*/) {}
+		// vanillad1: X548.3 T2 I-cut (re/notes/X548.3/icut_builder.md): what the hooks above (NV308A's vd1_color_back: the
+		// lighting word, then sdsm's label) write in guest memory for ONE 32-bit word `value` into ea, decided from guest memory
+		// now by the backend, next to the hooks and with their tests: [lo, hi) a range a hook may write (lo >= hi: none); held =
+		// the held NV0039 copy is released (its range is the previous NV0039's, A's own). false = not knowable before the hook
+		// runs (sdsm's label: B's surface write-backs, a late frame's outputs; a backend without the rule): the word keeps its
+		// fence. Called on A (mode 3, before the post) and on B (the check, right before the hooks): const, guest reads only.
+		struct vd1_hook_writes_t
+		{
+			u64 lo = 0, hi = 0;
+			bool held = false;
+		};
+		virtual bool vd1_hook_writes(u32 /*ea*/, u32 /*value*/, vd1_hook_writes_t& /*out*/) const { return false; }
+		// vanillad1: X548.3 T2 review I2: the hooks' REAL writes. While vd1_color_back (on B) runs the hooks of a word A posted
+		// without its stop, A's ranges are here; each hook write site (the lighting swap's tile counter, vd1_release_held's
+		// copy, sdsm's guest writes) reports its write, and one outside every range is counted (nv308a.cpp books it with the
+		// I-cut's check): a write the rule above does not name shows up as a measured miss. Off (on = false) everywhere else.
+		struct vd1_hook_cut_t
+		{
+			bool on = false;
+			u64 lo[2]{}, hi[2]{};        // A's ranges [lo, hi) (lo >= hi: none): the hook's own, the held copy's
+			u32 writes = 0, outside = 0; // writes reported, of them outside every range
+			u64 out_lo = 0, out_hi = 0;  // the first one outside
+		};
+		static inline thread_local vd1_hook_cut_t tl_vd1_hook_cut{};
+		static void vd1_hook_note_write(u64 lo, u64 len)
+		{
+			auto& c = tl_vd1_hook_cut;
+			if (!c.on || !len)
+			{
+				return;
+			}
+			c.writes++;
+			const u64 hi = lo + len;
+			for (u32 i = 0; i < 2; i++)
+			{
+				if (lo >= c.lo[i] && hi <= c.hi[i])
+				{
+					return;
+				}
+			}
+			if (!c.outside++)
+			{
+				c.out_lo = lo;
+				c.out_hi = hi;
+			}
+		}
 
 
 		// Program public "get" handlers
@@ -534,6 +581,24 @@ namespace rsx
 		void pause();
 		void unpause();
 		void wait_pause();
+
+		// vanillad1: X548.3 T2 (SP80=3 / 4, the two threads; re/notes/X548.3/t2tb_builder.md "The interface"). B = this thread.
+		// B's draw flag: in modes 3-4 B's own (vd1_s2::g_b.in_draw, set from the events in stream order), in modes 0-2
+		// in_begin_end as before (B's tests of the draw state: the local tasks, the flip)
+		bool vd1_b_in_draw() const;
+	protected:
+		// B's loop in modes 3-4 (on_task calls it; it returns when the mode leaves 3-4 or the thread stops)
+		void vd1_b_run();
+		// B's answer to a pause request, modes 3-4: only with A quiet (vd1_at::a_quiet) and the stream run to A's stop (the ack
+		// then means both halves stopped, B drained: s2_plan constraint 1). False: not yet (the caller keeps taking the stream).
+		bool vd1_b_try_pause();
+		// The RSX thread stops (on_exit): A is told to exit, B throws away what A still posts and answers A's fault until A's loop
+		// ended, then A's thread is joined (vd1_at::shutdown)
+		void vd1_b_shutdown();
+		// B's local work in modes 3-4 (on_task's block, B's parts): local tasks, the zcull unit, the host DMA control
+		void vd1_b_local(FIFO::state st);
+		u32 m_vd1_b_cycles = 0;
+	public:
 
 		// Get RSX approximate load in %
 		u32 get_load();

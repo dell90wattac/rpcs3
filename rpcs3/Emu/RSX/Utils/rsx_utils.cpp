@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "rsx_utils.h"
 #include "Emu/RSX/rsx_methods.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/system_config.h"
 
@@ -82,21 +83,22 @@ namespace rsx
 	std::array<float, 4> get_constant_blend_colors()
 	{
 		//TODO: check another color formats (probably all integer formats with > 8-bits wide channels)
-		if (rsx::method_registers.surface_color() == rsx::surface_color_format::w16z16y16x16)
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		if (regs.surface_color() == rsx::surface_color_format::w16z16y16x16)
 		{
-			u16 blend_color_r = rsx::method_registers.blend_color_16b_r();
-			u16 blend_color_g = rsx::method_registers.blend_color_16b_g();
-			u16 blend_color_b = rsx::method_registers.blend_color_16b_b();
-			u16 blend_color_a = rsx::method_registers.blend_color_16b_a();
+			u16 blend_color_r = regs.blend_color_16b_r();
+			u16 blend_color_g = regs.blend_color_16b_g();
+			u16 blend_color_b = regs.blend_color_16b_b();
+			u16 blend_color_a = regs.blend_color_16b_a();
 
 			return { decode_fp16(blend_color_r), decode_fp16(blend_color_g), decode_fp16(blend_color_b), decode_fp16(blend_color_a) };
 		}
 		else
 		{
-			u8 blend_color_r = rsx::method_registers.blend_color_8b_r();
-			u8 blend_color_g = rsx::method_registers.blend_color_8b_g();
-			u8 blend_color_b = rsx::method_registers.blend_color_8b_b();
-			u8 blend_color_a = rsx::method_registers.blend_color_8b_a();
+			u8 blend_color_r = regs.blend_color_8b_r();
+			u8 blend_color_g = regs.blend_color_8b_g();
+			u8 blend_color_b = regs.blend_color_8b_b();
+			u8 blend_color_a = regs.blend_color_8b_a();
 
 			return { blend_color_r / 255.f, blend_color_g / 255.f, blend_color_b / 255.f, blend_color_a / 255.f };
 		}

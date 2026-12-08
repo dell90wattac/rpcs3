@@ -9,6 +9,8 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/Cell/SPURecompiler.h"
 #include "Emu/perf_meter.hpp"
+#include "Emu/vd1_live.h" // vanillad1: X549.2 SPUOUT (SP70): the notify stamp
+#include "util/tsc.hpp"
 #include <deque>
 #include <span>
 
@@ -592,6 +594,10 @@ namespace vm
 		}
 	}
 
+	// vanillad1: X549.2 SPUOUT (SP70): both live in SPUThread.cpp (the waiters' array, and each one's last notify TSC)
+	extern std::array<atomic_t<reservation_waiter_t, 128>, 1024> g_resrv_waiters_count;
+	extern u64 g_vd1_notify_tsc[1024];
+
 	atomic_t<u32>* reservation_notifier_notify(u32 raddr, u64 rtime, bool postpone)
 	{
 		const auto waiter = reservation_notifier(raddr, rtime);
@@ -611,6 +617,12 @@ namespace vm
 			}).second)
 			{
 				return nullptr;
+			}
+
+			// vanillad1: X549.2 SPUOUT (SP70): when this waiter variable was told of a change (the waiter's lateness)
+			if (vd1::live(vd1::lf::SP70)) [[unlikely]]
+			{
+				g_vd1_notify_tsc[waiter - g_resrv_waiters_count.data()] = utils::get_tsc();
 			}
 
 			if (postpone)

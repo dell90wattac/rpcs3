@@ -161,6 +161,10 @@ namespace rsx
 			u32 get_primitive() const { return deferred_primitive; }
 			bool is_enabled() const { return enabled; }
 			u32 get_collapsed() const { return num_collapsed; } // vanillad1: flatten repeat draws (P8)
+			// vanillad1: X548.3 T2 review R1: the state is final: off, and stock's evaluation keeps it off (unoptimizable: only a
+			// frame of <= 2000 draws moves the hint to load_low, which turns nothing on; not compatible: never again). SP40's DMERGE
+			// modes 1 / 3 / 4 force it on whatever this says: the caller tests vd1m_mode() too.
+			bool vd1_settled() const { return !enabled && (fifo_hint == load_unoptimizable || fifo_hint == application_not_compatible); }
 
 			void force_disable();
 			void evaluate_performance(u32 total_draw_count);
@@ -182,6 +186,7 @@ namespace rsx
 
 			u32 m_memwatch_addr = 0;
 			u32 m_memwatch_cmp = 0;
+			u32 m_vd1_spin_ea = 0; // vanillad1: X548.1 instruments: the self-jump's address while read() spins on it
 
 			u32 m_command_reg = 0;
 			u32 m_command_inc = 0;
@@ -204,6 +209,8 @@ namespace rsx
 
 			u32 get_pos() const { return m_internal_get; }
 			u32 last_cmd() const { return m_cmd; }
+			// vanillad1: X548.1 instruments: after read() gave FIFO_EMPTY, the address (ea) of the jump-to-self it spins on, else 0
+			u32 vd1_spin_ea() const { return m_memwatch_addr ? m_vd1_spin_ea : 0; }
 			void sync_get() const;
 			std::span<const u32> get_current_arg_ptr(u32 length_in_words) const;
 			u32 get_remaining_args_count() const { return m_remaining_commands; }

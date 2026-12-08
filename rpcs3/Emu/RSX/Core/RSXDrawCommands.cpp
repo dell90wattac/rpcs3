@@ -8,6 +8,8 @@
 #include "Emu/RSX/Program/GLSLCommon.h"
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S2.1: rsx::back_ctx() (the back-half methods read the back half's context)
+#include "Emu/RSX/vd1_events.h" // vanillad1: X548.3 T2 review finding 5: VD1_GS (A's graphics-state flags in mode 3)
 
 #include "Emu/Memory/vm.h"
 
@@ -28,7 +30,8 @@ namespace rsx
 
 	void draw_command_processor::analyse_inputs_interleaved(vertex_input_layout& result, const vertex_program_metadata_t& vp_metadata)
 	{
-		const rsx_state& state = *REGS(m_ctx);
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
+		const rsx_state& state = *REGS(vd1_b);
 		const u32 input_mask = state.vertex_attrib_input_mask() & vp_metadata.referenced_inputs_mask;
 
 		result.clear();
@@ -72,7 +75,7 @@ namespace rsx
 			return;
 		}
 
-		const u32 frequency_divider_mask = REGS(m_ctx)->frequency_divider_operation_mask();
+		const u32 frequency_divider_mask = REGS(vd1_b)->frequency_divider_operation_mask();
 		result.interleaved_blocks.reserve(16);
 		result.referenced_registers.reserve(16);
 
@@ -90,8 +93,8 @@ namespace rsx
 			result.attribute_placement[index] = attribute_buffer_placement::none;
 
 			// Check for interleaving
-			if (REGS(m_ctx)->current_draw_clause.is_immediate_draw &&
-				REGS(m_ctx)->current_draw_clause.command != rsx::draw_command::indexed)
+			if (REGS(vd1_b)->current_draw_clause.is_immediate_draw &&
+				REGS(vd1_b)->current_draw_clause.command != rsx::draw_command::indexed)
 			{
 				// NOTE: In immediate rendering mode, all vertex setup is ignored
 				// Observed with GT5, immediate render bypasses array pointers completely, even falling back to fixed-function register defaults
@@ -205,17 +208,18 @@ namespace rsx
 
 	std::span<const std::byte> draw_command_processor::get_raw_index_array(const draw_clause& draw_indexed_clause) const
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
 		if (!m_element_push_buffer.empty()) [[ unlikely ]]
 		{
 			// Indices provided via immediate mode
 			return { reinterpret_cast<const std::byte*>(m_element_push_buffer.data()), ::narrow<u32>(m_element_push_buffer.size() * sizeof(u32)) };
 		}
 
-		const rsx::index_array_type type = REGS(m_ctx)->index_type();
+		const rsx::index_array_type type = REGS(vd1_b)->index_type();
 		const u32 type_size = get_index_type_size(type);
 
 		// Force aligned indices as realhw
-		const u32 address = (0 - type_size) & get_address(REGS(m_ctx)->index_array_address(), REGS(m_ctx)->index_array_location());
+		const u32 address = (0 - type_size) & get_address(REGS(vd1_b)->index_array_address(), REGS(vd1_b)->index_array_location());
 
 		const u32 first = draw_indexed_clause.min_index();
 		const u32 count = draw_indexed_clause.get_elements_count();
@@ -227,7 +231,8 @@ namespace rsx
 	std::variant<draw_array_command, draw_indexed_array_command, draw_inlined_array>
 		draw_command_processor::get_draw_command(const rsx::rsx_state& state) const
 	{
-		if (REGS(m_ctx)->current_draw_clause.command == rsx::draw_command::indexed) [[ likely ]]
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
+		if (REGS(vd1_b)->current_draw_clause.command == rsx::draw_command::indexed) [[ likely ]]
 		{
 			return draw_indexed_array_command
 			{
@@ -235,12 +240,12 @@ namespace rsx
 			};
 		}
 
-		if (REGS(m_ctx)->current_draw_clause.command == rsx::draw_command::array)
+		if (REGS(vd1_b)->current_draw_clause.command == rsx::draw_command::array)
 		{
 			return draw_array_command{};
 		}
 
-		if (REGS(m_ctx)->current_draw_clause.command == rsx::draw_command::inlined_array)
+		if (REGS(vd1_b)->current_draw_clause.command == rsx::draw_command::inlined_array)
 		{
 			return draw_inlined_array{};
 		}
@@ -259,7 +264,9 @@ namespace rsx
 		// This whole thing becomes a mess if we don't have a provoking attribute.
 		const auto vertex_id = m_vertex_push_buffers[0].get_vertex_id();
 		m_vertex_push_buffers[attribute].set_vertex_data(attribute, vertex_id, subreg_index, type, size, value);
-		RSX(m_ctx)->m_graphics_state |= rsx::pipeline_state::push_buffer_arrays_dirty;
+		// vanillad1: X548.3 T2 review finding 5: on A in mode 3 (push_vertex_data) the flag is A's own, carried to B in stream
+		// order as the handlers' flags (B's local tasks and draws write the thread's member meanwhile); else the member as before
+		VD1_GS(m_ctx) |= rsx::pipeline_state::push_buffer_arrays_dirty;
 	}
 
 	u32 draw_command_processor::get_push_buffer_vertex_count() const
@@ -309,12 +316,13 @@ namespace rsx
 		u32 persistent_offset_base,
 		u32 volatile_offset_base) const
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
 		std::array<s32, 16> offset_in_block = {};
 		u32 volatile_offset = volatile_offset_base;
 		u32 persistent_offset = persistent_offset_base;
 
 		// NOTE: Order is important! Transient ayout is always push_buffers followed by register data
-		if (REGS(m_ctx)->current_draw_clause.is_immediate_draw)
+		if (REGS(vd1_b)->current_draw_clause.is_immediate_draw)
 		{
 			for (const auto& info : layout.volatile_blocks)
 			{
@@ -329,13 +337,13 @@ namespace rsx
 			volatile_offset += 16;
 		}
 
-		if (REGS(m_ctx)->current_draw_clause.command == rsx::draw_command::inlined_array)
+		if (REGS(vd1_b)->current_draw_clause.command == rsx::draw_command::inlined_array)
 		{
 			const auto& block = layout.interleaved_blocks[0];
 			u32 inline_data_offset = volatile_offset;
 			for (const auto& attrib : block->locations)
 			{
-				auto& info = REGS(m_ctx)->vertex_arrays_info[attrib.index];
+				auto& info = REGS(vd1_b)->vertex_arrays_info[attrib.index];
 
 				offset_in_block[attrib.index] = inline_data_offset;
 				inline_data_offset += rsx::get_vertex_type_size_on_host(info.type(), info.size());
@@ -347,7 +355,7 @@ namespace rsx
 			{
 				for (const auto& attrib : block->locations)
 				{
-					const u32 local_address = (REGS(m_ctx)->vertex_arrays_info[attrib.index].offset() & 0x7fffffff);
+					const u32 local_address = (REGS(vd1_b)->vertex_arrays_info[attrib.index].offset() & 0x7fffffff);
 					offset_in_block[attrib.index] = persistent_offset + (local_address - block->base_offset);
 				}
 
@@ -373,7 +381,7 @@ namespace rsx
 		const s32 volatile_storage_mask = (1 << 30);
 		const s32 modulo_op_frequency_mask = smin;
 
-		const u32 modulo_mask = REGS(m_ctx)->frequency_divider_operation_mask();
+		const u32 modulo_mask = REGS(vd1_b)->frequency_divider_operation_mask();
 		const auto max_index = (first_vertex + vertex_count) - 1;
 
 		for (u16 ref_mask = vp_metadata.referenced_inputs_mask, index = 0; ref_mask; ++index, ref_mask >>= 1)
@@ -398,14 +406,14 @@ namespace rsx
 
 			if (layout.attribute_placement[index] == attribute_buffer_placement::transient)
 			{
-				if (REGS(m_ctx)->current_draw_clause.command == rsx::draw_command::inlined_array)
+				if (REGS(vd1_b)->current_draw_clause.command == rsx::draw_command::inlined_array)
 				{
-					const auto& info = REGS(m_ctx)->vertex_arrays_info[index];
+					const auto& info = REGS(vd1_b)->vertex_arrays_info[index];
 
 					if (!info.size())
 					{
 						// Register
-						const auto& reginfo = REGS(m_ctx)->register_vertex_info[index];
+						const auto& reginfo = REGS(vd1_b)->register_vertex_info[index];
 						type = reginfo.type;
 						size = reginfo.size;
 
@@ -425,7 +433,7 @@ namespace rsx
 					// Data is either from an immediate render or register input
 					// Immediate data overrides register input
 
-					if (REGS(m_ctx)->current_draw_clause.is_immediate_draw &&
+					if (REGS(vd1_b)->current_draw_clause.is_immediate_draw &&
 						m_vertex_push_buffers[index].vertex_count > 1)
 					{
 						// Push buffer
@@ -438,7 +446,7 @@ namespace rsx
 					else
 					{
 						// Register
-						const auto& info = REGS(m_ctx)->register_vertex_info[index];
+						const auto& info = REGS(vd1_b)->register_vertex_info[index];
 						type = info.type;
 						size = info.size;
 
@@ -450,7 +458,7 @@ namespace rsx
 			}
 			else
 			{
-				auto& info = REGS(m_ctx)->vertex_arrays_info[index];
+				auto& info = REGS(vd1_b)->vertex_arrays_info[index];
 				type = info.type();
 				size = info.size();
 
@@ -520,10 +528,11 @@ namespace rsx
 		void* persistent_data,
 		void* volatile_data) const
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
 		auto transient = static_cast<char*>(volatile_data);
 		auto persistent = static_cast<char*>(persistent_data);
 
-		auto& draw_call = REGS(m_ctx)->current_draw_clause;
+		auto& draw_call = REGS(vd1_b)->current_draw_clause;
 
 		if (transient != nullptr)
 		{
@@ -531,7 +540,7 @@ namespace rsx
 			{
 				for (const u8 index : layout.referenced_registers)
 				{
-					memcpy(transient, REGS(m_ctx)->register_vertex_info[index].data.data(), 16);
+					memcpy(transient, REGS(vd1_b)->register_vertex_info[index].data.data(), 16);
 					transient += 16;
 				}
 
@@ -553,7 +562,7 @@ namespace rsx
 
 			for (const u8 index : layout.referenced_registers)
 			{
-				memcpy(transient, REGS(m_ctx)->register_vertex_info[index].data.data(), 16);
+				memcpy(transient, REGS(vd1_b)->register_vertex_info[index].data.data(), 16);
 				transient += 16;
 			}
 		}
@@ -575,21 +584,22 @@ namespace rsx
 
 	void draw_command_processor::fill_scale_offset_data(void* buffer, bool flip_y) const
 	{
-		const int clip_w = REGS(m_ctx)->surface_clip_width();
-		const int clip_h = REGS(m_ctx)->surface_clip_height();
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
+		const int clip_w = REGS(vd1_b)->surface_clip_width();
+		const int clip_h = REGS(vd1_b)->surface_clip_height();
 
-		const float scale_x = REGS(m_ctx)->viewport_scale_x() / (clip_w / 2.f);
-		float offset_x = REGS(m_ctx)->viewport_offset_x() - (clip_w / 2.f);
+		const float scale_x = REGS(vd1_b)->viewport_scale_x() / (clip_w / 2.f);
+		float offset_x = REGS(vd1_b)->viewport_offset_x() - (clip_w / 2.f);
 		offset_x /= clip_w / 2.f;
 
-		float scale_y = REGS(m_ctx)->viewport_scale_y() / (clip_h / 2.f);
-		float offset_y = (REGS(m_ctx)->viewport_offset_y() - (clip_h / 2.f));
+		float scale_y = REGS(vd1_b)->viewport_scale_y() / (clip_h / 2.f);
+		float offset_y = (REGS(vd1_b)->viewport_offset_y() - (clip_h / 2.f));
 		offset_y /= clip_h / 2.f;
 		if (flip_y) scale_y *= -1;
 		if (flip_y) offset_y *= -1;
 
-		const float scale_z = REGS(m_ctx)->viewport_scale_z();
-		const float offset_z = REGS(m_ctx)->viewport_offset_z();
+		const float scale_z = REGS(vd1_b)->viewport_scale_z();
+		const float offset_z = REGS(vd1_b)->viewport_offset_z();
 		const float one = 1.f;
 
 		utils::stream_vector(buffer, std::bit_cast<u32>(scale_x), 0, 0, std::bit_cast<u32>(offset_x));
@@ -600,7 +610,8 @@ namespace rsx
 
 	void draw_command_processor::fill_user_clip_data(void* buffer) const
 	{
-		if (REGS(m_ctx)->clip_planes_mask() == 0) [[ likely ]]
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
+		if (REGS(vd1_b)->clip_planes_mask() == 0) [[ likely ]]
 		{
 			*reinterpret_cast<u32*>(buffer) = 0b0101010101010101;
 			return;
@@ -608,12 +619,12 @@ namespace rsx
 
 		const rsx::user_clip_plane_op clip_plane_control[6] =
 		{
-			REGS(m_ctx)->clip_plane_0_enabled(),
-			REGS(m_ctx)->clip_plane_1_enabled(),
-			REGS(m_ctx)->clip_plane_2_enabled(),
-			REGS(m_ctx)->clip_plane_3_enabled(),
-			REGS(m_ctx)->clip_plane_4_enabled(),
-			REGS(m_ctx)->clip_plane_5_enabled(),
+			REGS(vd1_b)->clip_plane_0_enabled(),
+			REGS(vd1_b)->clip_plane_1_enabled(),
+			REGS(vd1_b)->clip_plane_2_enabled(),
+			REGS(vd1_b)->clip_plane_3_enabled(),
+			REGS(vd1_b)->clip_plane_4_enabled(),
+			REGS(vd1_b)->clip_plane_5_enabled(),
 		};
 
 		/**
@@ -660,23 +671,25 @@ namespace rsx
 	*/
 	void draw_command_processor::fill_vertex_program_constants_data(void* buffer, const std::span<const u16>& reloc_table) const
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
 		if (!reloc_table.empty()) [[ likely ]]
 		{
 			char* dst = reinterpret_cast<char*>(buffer);
 			for (const auto& index : reloc_table)
 			{
-				utils::stream_vector_from_memory(dst, &REGS(m_ctx)->transform_constants[index]);
+				utils::stream_vector_from_memory(dst, &REGS(vd1_b)->transform_constants[index]);
 				dst += 16;
 			}
 		}
 		else
 		{
-			memcpy(buffer, REGS(m_ctx)->transform_constants.data(), 468 * 4 * sizeof(float));
+			memcpy(buffer, REGS(vd1_b)->transform_constants.data(), 468 * 4 * sizeof(float));
 		}
 	}
 
 	void draw_command_processor::fill_fragment_state_buffer(void* buffer, const RSXFragmentProgram& fragment_program) const
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
 #pragma pack(push, 1)
 		struct fragment_context_t
 		{
@@ -694,18 +707,18 @@ namespace rsx
 		alignas(16) fragment_context_t payload{};
 
 		// Always encode the alpha function. Toggling alpha-test is not guaranteed to trigger context param reload anymore.
-		const u32 alpha_func = static_cast<u32>(REGS(m_ctx)->alpha_func());
+		const u32 alpha_func = static_cast<u32>(REGS(vd1_b)->alpha_func());
 		rop_control.set_alpha_test_func(alpha_func);
 
 		if (fragment_program.ctrl & RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP)
 		{
-			const u32 remap_index = get_ROP_output_shuffle_index(REGS(m_ctx)->surface_color());
+			const u32 remap_index = get_ROP_output_shuffle_index(REGS(vd1_b)->surface_color());
 			rop_control.set_output_remap(remap_index);
 		}
 
 		if (fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
 		{
-			const auto blend_enable_mask = REGS(m_ctx)->blend_enabled_mask() & REGS(m_ctx)->surface_color_target_mask();
+			const auto blend_enable_mask = REGS(vd1_b)->blend_enabled_mask() & REGS(vd1_b)->surface_color_target_mask();
 			rop_control.set_blend_target_mask(blend_enable_mask);
 		}
 
@@ -715,25 +728,25 @@ namespace rsx
 		// wpos.x = (frag_coord / resolution_scale)
 		// wpos.zw = frag_coord.zw
 
-		payload.fog_param0 = REGS(m_ctx)->fog_params_0();
-		payload.fog_param1 = REGS(m_ctx)->fog_params_1();
-		payload.fog_mode = static_cast<u32>(REGS(m_ctx)->fog_equation());
+		payload.fog_param0 = REGS(vd1_b)->fog_params_0();
+		payload.fog_param1 = REGS(vd1_b)->fog_params_1();
+		payload.fog_mode = static_cast<u32>(REGS(vd1_b)->fog_equation());
 		payload.rop_control = rop_control.value;
-		payload.alpha_ref = REGS(m_ctx)->alpha_ref();
+		payload.alpha_ref = REGS(vd1_b)->alpha_ref();
 
-		const auto window_origin = REGS(m_ctx)->shader_window_origin();
-		const u32 window_height = REGS(m_ctx)->shader_window_height();
-		const auto pixel_center = REGS(m_ctx)->pixel_center();
+		const auto window_origin = REGS(vd1_b)->shader_window_origin();
+		const u32 window_height = REGS(vd1_b)->shader_window_height();
+		const auto pixel_center = REGS(vd1_b)->pixel_center();
 		// vanillad1: X467.2 p28 (a): VANILLAD1_WPOS_RULE=1 (read once, logged once; 0 / unset = stock): WPOS is divided by the
 		// resolution scale when the raster is scaled, by the surfaces' own rule (rsx_utils.h apply_resolution_scale: the longer
 		// side > Minimum Scalable Dimension; set_viewport scales by the surface clip's), not by the window height alone. Stock
 		// leaves a wide, short target (Destiny's 256x16 grading LUT, 320x20 on the host at 125 %) with an unscaled WPOS.
 		// get_framebuffer_layout marks the fragment state dirty when the clip's side of the rule flips (the window height may not).
 		const u32 vd1_wpos_ref = vd1_wpos_rule() ?
-			std::max<u32>(REGS(m_ctx)->surface_clip_width(), REGS(m_ctx)->surface_clip_height()) : window_height;
-		const f32 resolution_scale = (vd1_wpos_ref <= RSX(m_ctx)->resolution_scaling_config.min_scalable_dimension)
+			std::max<u32>(REGS(vd1_b)->surface_clip_width(), REGS(vd1_b)->surface_clip_height()) : window_height;
+		const f32 resolution_scale = (vd1_wpos_ref <= RSX(vd1_b)->resolution_scaling_config.min_scalable_dimension)
 			? 1.f
-			: RSX(m_ctx)->resolution_scaling_config.scale_factor();
+			: RSX(vd1_b)->resolution_scaling_config.scale_factor();
 
 		payload.wpos_scale = (window_origin == rsx::window_origin::top) ? (1.f / resolution_scale) : (-1.f / resolution_scale);
 		payload.wpos_bias[0] = 0.f;
@@ -753,7 +766,8 @@ namespace rsx
 
 	void draw_command_processor::fill_constants_instancing_buffer(rsx::io_buffer& indirection_table_buf, rsx::io_buffer& constants_data_array_buffer, const VertexProgramBase* prog) const
 	{
-		auto& draw_call = REGS(m_ctx)->current_draw_clause;
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: the back half's context (mode 0: the thread's m_ctx)
+		auto& draw_call = REGS(vd1_b)->current_draw_clause;
 
 		// Only call this for instanced draws!
 		ensure(draw_call.is_trivial_instanced_draw);
@@ -799,7 +813,7 @@ namespace rsx
 
 			// Decode next draw state
 			instance_config = {};
-			draw_call.execute_pipeline_dependencies(m_ctx, &instance_config);
+			draw_call.execute_pipeline_dependencies(vd1_b, &instance_config);
 
 			if (!instance_config.transform_constants_data_changed)
 			{
@@ -815,7 +829,7 @@ namespace rsx
 				// Trivially patchable in bulk
 				const u32 redirection_loc = ::size32(constants_data);
 				constants_data.resize(::size32(constants_data) + instance_config.patch_load_count);
-				std::memcpy(constants_data.data() + redirection_loc, &REGS(m_ctx)->transform_constants[instance_config.patch_load_offset], instance_config.patch_load_count * sizeof(u128));
+				std::memcpy(constants_data.data() + redirection_loc, &REGS(vd1_b)->transform_constants[instance_config.patch_load_offset], instance_config.patch_load_count * sizeof(u128));
 
 				// Update indirection table
 				for (auto i = translated_offset, count = 0;
@@ -844,7 +858,7 @@ namespace rsx
 
 				const u32 redirection_loc = ::size32(constants_data);
 				constants_data.resize(::size32(constants_data) + 1);
-				std::memcpy(constants_data.data() + redirection_loc, &REGS(m_ctx)->transform_constants[read_index], sizeof(u128));
+				std::memcpy(constants_data.data() + redirection_loc, &REGS(vd1_b)->transform_constants[read_index], sizeof(u128));
 
 				instancing_indirection_table[i] = redirection_loc;
 			}

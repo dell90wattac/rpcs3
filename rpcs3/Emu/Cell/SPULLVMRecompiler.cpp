@@ -5729,6 +5729,9 @@ public:
 						// TODO
 						auto spu_memcpy = [](u8* dst, const u8* src, u32 size)
 						{
+							// vanillad1 (X549 build 2): JQSW (SP85): the compiled code's own GET / PUT of a size not known at compile time
+							vd1::sw_scope vd1_sw_s(vd1::sw_memcpy);
+							vd1_sw_s.arg = size;
 							std::memcpy(dst, src, size);
 						};
 						call("spu_memcpy", +spu_memcpy, dst, src, zext<u32>(size).eval(m_ir));

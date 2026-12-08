@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "rsx_methods.h"
 #include "RSXThread.h"
+#include "vd1_ticket.h" // vanillad1: X548.3 S1
+#include "vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 
@@ -40,6 +42,7 @@ namespace rsx
 	void flip_command(context* ctx, u32, u32 arg)
 	{
 		ensure(RSX(ctx)->isHLE);
+		vd1_s2::sync(vd1_ticket::event::flip_in_list); // vanillad1: X548.3 S2.1: a sync point (HLE only: cold in play)
 
 		if (RSX(ctx)->vblank_at_flip != umax)
 		{
@@ -60,6 +63,7 @@ namespace rsx
 		}
 
 		RSX(ctx)->reset();
+		vd1_s2::sync(vd1_ticket::event::full_copy); // vanillad1: X548.3 S2.1: reset() marked the whole file: B takes it before the flip
 		RSX(ctx)->on_frame_end(arg);
 		RSX(ctx)->request_emu_flip(arg);
 		vm::_ptr<atomic_t<u128>>(RSX(ctx)->label_addr + 0x10)->store(u128{});
@@ -67,6 +71,7 @@ namespace rsx
 
 	void user_command(context* ctx, u32, u32 arg)
 	{
+		vd1_s2::sync(vd1_ticket::event::user_command); // vanillad1: X548.3 S2.1: a sync point
 		// USER_COMMAND induces a full drain of the backend and frontend.
 		RSX(ctx)->sync();
 
@@ -97,6 +102,7 @@ namespace rsx
 		{
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
+				vd1_s2::sync(vd1_ticket::event::flip_in_list); // vanillad1: X548.3 S2.1: a sync point (GCM_FLIP_HEAD)
 				sys_rsx_context_attribute(0x55555555, 0x102, index, arg, 0, 0);
 			}
 		};
@@ -106,6 +112,7 @@ namespace rsx
 		{
 			static void impl(context* ctx, u32 /*reg*/, u32 arg)
 			{
+				vd1_s2::sync(vd1_ticket::event::queue_event); // vanillad1: X548.3 S2.1: a sync point (GCM_DRIVER_QUEUE)
 				if (RSX(ctx)->vblank_at_flip != umax)
 				{
 					RSX(ctx)->flip_notification_count++;
@@ -129,6 +136,157 @@ namespace rsx
 				}
 			}
 		}
+	}
+
+	// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): mode 2's handlers for this file's methods, bound by vd1_ev::bind_t1 (below)
+	// in place of the ones above, which stay as they are (modes 0 and 1). Every act here is guest-visible: all of it is B's.
+	namespace vd1_t1
+	{
+		void flip_command(context* ctx, u32, u32 arg)
+		{
+			ensure(RSX(ctx)->isHLE);
+
+			// B: the flip notification count and the queue handler's call (stock's acts before reset())
+			vd1_s2::post(vd1_ticket::event::flip_in_list, vd1_ev::flip_in_list_t{ 1, 0, arg });
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+			}
+
+			// A: the register file's reset (HLE only, cold in play: thread::reset is a mixed function, its B part still runs
+			// here on the one thread in T1; it marks the whole file, so the next ticket is a full copy)
+			RSX(ctx)->reset();
+
+			// B, with the whole file: on_frame_end, the flip request, the flip label cleared
+			vd1_s2::post(vd1_ticket::event::flip_command, vd1_ev::flip_command_t{ arg });
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+				vd1_at::lz_add_held(); // vanillad1: X548.3 T2 review L2: the flip (request_emu_flip on B) releases a held NV0039 copy
+			}
+
+			// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the event's place (vd1_athread.h frame_end_stop)
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::frame_end_stop();
+			}
+		}
+
+		void user_command(context* /*ctx*/, u32, u32 arg)
+		{
+			vd1_s2::post(vd1_ticket::event::user_command, vd1_ev::user_command_t{ arg }); // B: sync, then the user command
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+			}
+		}
+
+		template<u32 index>
+		struct driver_flip
+		{
+			static void impl(context*, u32 /*reg*/, u32 arg)
+			{
+				vd1_s2::post(vd1_ticket::event::flip_in_list, vd1_ev::flip_in_list_t{ 0, index, arg }); // B: GCM_FLIP_HEAD's lv1 call
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+					vd1_at::lz_add_held(); // vanillad1: X548.3 T2 review L2: the flip (0x102 -> handle_emu_flip on B) releases a held NV0039 copy
+				}
+				// vanillad1: X548.3 T2 review, Added: no frame-end stop here: B's back half is the whole flip (handle_emu_flip: the
+				// present and the frame limiter), which a fence would make A wait out every frame (Destiny flips this way after
+				// its driver queue); its A part comes only from the forced path (no queued frame), left to A's loop-top run
+			}
+		};
+
+		template<u32 index>
+		struct queue_flip
+		{
+			static void impl(context*, u32 /*reg*/, u32 arg)
+			{
+				vd1_s2::post(vd1_ticket::event::queue_event, vd1_ev::queue_event_t{ index, arg }); // B: the count, the queue event
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+				}
+
+				// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the queue event's place (sys_rsx 0x103 runs on_frame_end) (vd1_athread.h frame_end_stop)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::frame_end_stop();
+				}
+			}
+		};
+	}
+
+	// vanillad1: X548.3 T1: B's halves (ctx = B's context)
+	void vd1_ev::exec_flip_in_list(context* ctx, const flip_in_list_t& p)
+	{
+		if (p.what == 0)
+		{
+			sys_rsx_context_attribute(0x55555555, 0x102, p.index, p.arg, 0, 0);
+			return;
+		}
+
+		// flip_command's first half (HLE)
+		if (RSX(ctx)->vblank_at_flip != umax)
+		{
+			RSX(ctx)->flip_notification_count++;
+		}
+
+		if (auto ptr = RSX(ctx)->queue_handler)
+		{
+			RSX(ctx)->intr_thread->cmd_list
+			({
+				{ ppu_cmd::set_args, 1 }, u64{1},
+				{ ppu_cmd::lle_call, ptr },
+				{ ppu_cmd::sleep, 0 }
+			});
+
+			RSX(ctx)->intr_thread->cmd_notify.store(1);
+			RSX(ctx)->intr_thread->cmd_notify.notify_one();
+		}
+	}
+
+	void vd1_ev::exec_flip_command(context* ctx, const flip_command_t& p)
+	{
+		RSX(ctx)->on_frame_end(p.arg);
+		RSX(ctx)->request_emu_flip(p.arg);
+		vm::_ptr<atomic_t<u128>>(RSX(ctx)->label_addr + 0x10)->store(u128{});
+	}
+
+	void vd1_ev::exec_user_command(context* ctx, const user_command_t& p)
+	{
+		// USER_COMMAND induces a full drain of the backend and frontend.
+		RSX(ctx)->sync();
+
+		if (!RSX(ctx)->isHLE)
+		{
+			sys_rsx_context_attribute(0x55555555, 0xFEF, 0, p.arg, 0, 0);
+			return;
+		}
+
+		if (auto ptr = RSX(ctx)->user_handler)
+		{
+			RSX(ctx)->intr_thread->cmd_list
+			({
+				{ ppu_cmd::set_args, 1 }, u64{p.arg},
+				{ ppu_cmd::lle_call, ptr },
+				{ ppu_cmd::sleep, 0 }
+			});
+
+			RSX(ctx)->intr_thread->cmd_notify.store(1);
+			RSX(ctx)->intr_thread->cmd_notify.notify_one();
+		}
+	}
+
+	void vd1_ev::exec_queue_event(context* ctx, const queue_event_t& p)
+	{
+		if (RSX(ctx)->vblank_at_flip != umax)
+		{
+			RSX(ctx)->flip_notification_count++;
+		}
+
+		sys_rsx_context_attribute(0x55555555, 0x103, p.index, p.arg, 0, 0);
 	}
 
 	void rsx_state::init()
@@ -797,6 +955,7 @@ namespace rsx
 
 	void rsx_state::reset()
 	{
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_full(); // vanillad1: X548.3 S1: the next ticket is the whole state
 		// TODO: Name unnamed registers and constants, better group methods
 		registers[NV406E_SET_CONTEXT_DMA_SEMAPHORE] = 0x56616661;
 
@@ -1745,4 +1904,119 @@ namespace rsx
 
 		return true;
 	}();
+
+	// vanillad1: X548.3 T1 (vd1_events.h): the switch's table swap. On: the stock table kept aside, then every method whose
+	// handler reaches B's state or does a guest-visible act gets mode 2's handler (A's part and an event); off: the stock
+	// table back. Called only at the switch (a quiet point: no handler running). Modes 0 and 1 never see these handlers.
+	static std::array<rsx_method_t, 0x10000 / 4> s_vd1_stock{}; // the stock table while mode 2's is bound
+	static bool s_vd1_bound = false;
+
+	const std::array<rsx_method_t, 0x10000 / 4>& vd1_ev::stock_methods()
+	{
+		return s_vd1_bound ? s_vd1_stock : methods;
+	}
+
+	void vd1_ev::bind_t1(bool on)
+	{
+		using namespace method_detail;
+
+		auto& s_stock = s_vd1_stock;
+		auto& s_bound = s_vd1_bound;
+
+		if (on == s_bound)
+		{
+			return;
+		}
+
+		if (!on)
+		{
+			methods = s_stock;
+			s_bound = false;
+			return;
+		}
+
+		s_stock = methods;
+
+		auto bind = [](u32 id, rsx_method_t func)
+		{
+			::at32(methods, id) = func;
+		};
+
+		auto bind_array = [](u32 id, u32 step, u32 count, rsx_method_t func)
+		{
+			ensure(step && count && id + u64{step} * (count - 1) < 0x10000 / 4);
+
+			for (u32 i = id; i < id + count * step; i += step)
+			{
+				methods[i] = func;
+			}
+		};
+
+		// NV4097: the draw, the clear, the labels, the reports, conditional rendering, zcull, notify, wait-for-idle
+		bind(NV4097_TEXTURE_READ_SEMAPHORE_RELEASE, nv4097::vd1_t1::texture_read_semaphore_release);
+		bind(NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE, nv4097::vd1_t1::back_end_write_semaphore_release);
+		bind(NV4097_SET_BEGIN_END, nv4097::vd1_t1::set_begin_end);
+		bind(NV4097_CLEAR_SURFACE, nv4097::vd1_t1::clear);
+		bind(NV4097_GET_REPORT, nv4097::vd1_t1::get_report);
+		bind(NV4097_CLEAR_REPORT_VALUE, nv4097::vd1_t1::clear_report_value);
+		bind(NV4097_NOTIFY, nv4097::vd1_t1::set_notify);
+		bind(NV4097_SET_RENDER_ENABLE, nv4097::vd1_t1::set_render_mode);
+		bind(NV4097_SET_ZCULL_EN, nv4097::vd1_t1::set_zcull_enable);
+		bind(NV4097_SET_ZCULL_STATS_ENABLE, nv4097::vd1_t1::set_zcull_enable);
+		bind(NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE, nv4097::vd1_t1::set_zcull_enable);
+		bind(NV4097_WAIT_FOR_IDLE, nv4097::vd1_t1::sync);
+
+		// NV4097: the texture units' dirty marks (B decides at the next ticket: the carry)
+		bind_range<NV4097_SET_TEXTURE_OFFSET, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_FORMAT, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_ADDRESS, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_CONTROL0, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_CONTROL1, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_FILTER, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_IMAGE_RECT, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_BORDER_COLOR, 8, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_CONTROL2, 1, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_TEXTURE_CONTROL3, 1, 16, nv4097::vd1_t1::set_fragment_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_OFFSET, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_FORMAT, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_ADDRESS, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_CONTROL0, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_CONTROL3, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_FILTER, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_IMAGE_RECT, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+		bind_range<NV4097_SET_VERTEX_TEXTURE_BORDER_COLOR, 8, 4, nv4097::vd1_t1::set_vertex_texture_dirty_bit>();
+
+		// NV4097: the surface options (on_framebuffer_options_changed is B's: an event per changed word)
+		bind(NV4097_SET_DEPTH_TEST_ENABLE, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_DEPTH_FUNC, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_DEPTH_MASK, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_COLOR_MASK, nv4097::vd1_t1::set_color_mask);
+		bind(NV4097_SET_COLOR_MASK_MRT, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_STENCIL_TEST_ENABLE, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_STENCIL_MASK, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_STENCIL_OP_ZPASS, nv4097::vd1_t1::set_stencil_op);
+		bind(NV4097_SET_STENCIL_OP_FAIL, nv4097::vd1_t1::set_stencil_op);
+		bind(NV4097_SET_STENCIL_OP_ZFAIL, nv4097::vd1_t1::set_stencil_op);
+		bind(NV4097_SET_BACK_STENCIL_MASK, nv4097::vd1_t1::set_surface_options_dirty_bit);
+		bind(NV4097_SET_BACK_STENCIL_OP_ZPASS, nv4097::vd1_t1::set_stencil_op);
+		bind(NV4097_SET_BACK_STENCIL_OP_FAIL, nv4097::vd1_t1::set_stencil_op);
+		bind(NV4097_SET_BACK_STENCIL_OP_ZFAIL, nv4097::vd1_t1::set_stencil_op);
+
+		// NV406E, NV308A, NV3089, NV0039
+		bind(NV406E_SET_REFERENCE, nv406e::vd1_t1::set_reference);
+		bind(NV406E_SEMAPHORE_ACQUIRE, nv406e::vd1_t1::semaphore_acquire);
+		bind(NV406E_SEMAPHORE_RELEASE, nv406e::vd1_t1::semaphore_release);
+		bind_array(NV308A_COLOR, 1, 256 * 7, nv308a::vd1_t1::color);
+		bind(NV3089_IMAGE_IN, nv3089::vd1_t1::image_in);
+		bind(NV0039_BUFFER_NOTIFY, nv0039::vd1_t1::buffer_notify);
+
+		// lv1 hypervisor, custom methods
+		bind_array(GCM_SET_USER_COMMAND, 1, 2, vd1_t1::user_command);
+		bind_range<GCM_FLIP_HEAD, 1, 2, vd1_t1::driver_flip>();
+		bind_range<GCM_DRIVER_QUEUE, 1, 8, vd1_t1::queue_flip>();
+		bind(GCM_FLIP_COMMAND, vd1_t1::flip_command);
+
+		s_bound = true;
+	}
 }

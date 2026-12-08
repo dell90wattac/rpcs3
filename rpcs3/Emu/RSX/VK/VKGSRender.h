@@ -511,6 +511,7 @@ protected:
 	// vanillad1: sdsm on the GPU (X301.2): VANILLAD1_GPU_SDSM (VKGSRender.cpp)
 	void vd1_sdsm_label(u32 ea, u32 value) override;
 	void vd1_sdsm_selfjump(u32 ea, bool spinning) override;
+	bool vd1_hook_writes(u32 ea, u32 value, vd1_hook_writes_t& out) const override; // vanillad1: X548.3 T2 I-cut (VKGSRender.cpp)
 	void vd1_sdsm_retire(bool timed_out_ok);
 	struct vd1_sdsm_pending_t
 	{

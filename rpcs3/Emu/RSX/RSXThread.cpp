@@ -31,10 +31,24 @@
 #include "Utilities/date_time.h"
 
 #include "util/asm.hpp"
+#include "util/tsc.hpp" // vanillad1: X548.3 NV308A 10s
 
 #include <span>
 #include <thread>
 #include <unordered_set>
+#include "vd1_ticket.h" // vanillad1: X548.3 S1
+#include "vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME 5s, RSXWAIT 10s (SP62)
+#include "Common/vd1_textime.h" // vanillad1: X548.1 instruments: TEXTIME 10s (SP65)
+#include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
+#include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80), its sync points and the stream
+#include "vd1_lateread.h" // vanillad1: X548.3 T2: the late-read check (SP80=4)
+#include "vd1_earlyread.h" // vanillad1: X548.3 T2 early-read: the early-read check's B side (SP80=4)
+
+namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
+{
+	extern thread_local bool vd1_in_copy;
+	void vd1_fault(u64 tsc);
+}
 
 class GSRender;
 
@@ -439,8 +453,9 @@ namespace rsx
 		u32 _max_index = 0;
 		u32 _min_index = first;
 
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 frequencies[rsx::limits::vertex_count];
-		u32 freq_count = rsx::method_registers.current_draw_clause.command == rsx::draw_command::indexed ? 0 : u32{umax};
+		u32 freq_count = regs.current_draw_clause.command == rsx::draw_command::indexed ? 0 : u32{umax};
 		u32 max_result_by_division = 0; // Guaranteed maximum
 
 		for (const auto &attrib : locations)
@@ -503,9 +518,9 @@ namespace rsx
 
 		while (freq_count > 0 && freq_count != umax)
 		{
-			const rsx::index_array_type index_type = rsx::method_registers.current_draw_clause.is_immediate_draw ?
+			const rsx::index_array_type index_type = regs.current_draw_clause.is_immediate_draw ?
 				rsx::index_array_type::u32 :
-				rsx::method_registers.index_type();
+				regs.index_type();
 
 			const u32 index_size = index_type == rsx::index_array_type::u32 ? 4 : 2;
 
@@ -529,7 +544,7 @@ namespace rsx
 
 			const auto re_evaluate = [&] <typename T> (const std::byte* ptr, T)
 			{
-				const u64 restart = rsx::method_registers.restart_index_enabled() ? rsx::method_registers.restart_index() : u64{umax};
+				const u64 restart = regs.restart_index_enabled() ? regs.restart_index() : u64{umax};
 
 				for (u32 _index = first; _index < first + count; _index++)
 				{
@@ -562,7 +577,7 @@ namespace rsx
 				}
 				else
 				{
-					const u32 address = (0 - index_size) & get_address(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location());
+					const u32 address = (0 - index_size) & get_address(regs.index_array_address(), regs.index_array_location());
 					re_evaluate(vm::get_super_ptr<std::byte>(address), u32{});
 				}
 			}
@@ -575,7 +590,7 @@ namespace rsx
 				}
 				else
 				{
-					const u32 address = (0 - index_size) & get_address(rsx::method_registers.index_array_address(), rsx::method_registers.index_array_location());
+					const u32 address = (0 - index_size) & get_address(regs.index_array_address(), regs.index_array_location());
 					re_evaluate(vm::get_super_ptr<std::byte>(address), u16{});
 				}
 			}
@@ -826,6 +841,13 @@ namespace rsx
 	{
 		g_access_violation_handler = [this](u32 address, bool is_writing)
 		{
+			if (rsx::nv308a::vd1_in_copy) [[unlikely]] // vanillad1: X548.3 NV308A 10s: a fault inside the inline image copy
+			{
+				const u64 t0 = utils::get_tsc();
+				const bool r = on_access_violation(address, is_writing);
+				rsx::nv308a::vd1_fault(utils::get_tsc() - t0);
+				return r;
+			}
 			return on_access_violation(address, is_writing);
 		};
 
@@ -839,6 +861,9 @@ namespace rsx
 		// TODO: Proper context management in the driver
 		s_ctx.rsxthr = this;
 		m_ctx = &s_ctx;
+		vd1_halves::g_back_ctx = m_ctx; // vanillad1: X548.3 S1: the back half's context (inline = the thread's; S2: B's own)
+		vd1_halves::g_a_ctx = m_ctx;    // vanillad1: X548.3 S2.1: the command side's (mode 1 -> 0 comes back to it)
+		vd1_halves::g_b_ctx.rsxthr = this; // vanillad1: X548.3 S2.1: B's own context (its register_state is B's file)
 
 		m_draw_processor.init(m_ctx);
 
@@ -910,6 +935,11 @@ namespace rsx
 
 	void thread::begin()
 	{
+		// vanillad1: X548.3 S1 (S1's event, mode 0: on_event returns at once in modes 1 and 2). T2 cut: mode 2's B draw flag is
+		// set by the executor from the begin event (vd1_s2::execute), no longer here
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin);
+
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (cond_render_ctrl.hw_cond_active)
 		{
 			if (!cond_render_ctrl.eval_pending())
@@ -944,7 +974,7 @@ namespace rsx
 		{
 			// Check for mode change between rasterized polys vs lines and points
 			// Luckily this almost never happens in real games
-			const auto current_mode = rsx::method_registers.current_draw_clause.classify_mode();
+			const auto current_mode = regs.current_draw_clause.classify_mode();
 			if (current_mode != m_current_draw_mode)
 			{
 				m_graphics_state |= (rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty);
@@ -952,11 +982,18 @@ namespace rsx
 			}
 		}
 
-		in_begin_end = true;
+		// vanillad1: X548.3 T2: modes 3-4: in_begin_end is A's (A's handlers set it on A's thread); B's flag is set by the
+		// executor from the event (vd1_s2::execute)
+		if (!vd1_halves::threaded()) [[likely]] in_begin_end = true;
 	}
 
 	void thread::end()
 	{
+		// vanillad1: X548.3 S1 (S1's event, mode 0: on_event returns at once in modes 1 and 2). T2 cut: mode 2's B draw flag is
+		// cleared by the executor from the end / abort_draw event (vd1_s2::execute), no longer here
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end);
+
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (capture_current_frame)
 		{
 			capture::capture_draw_memory(this);
@@ -992,7 +1029,7 @@ namespace rsx
 			static volatile u32 s_vd1_draw_sync_sink = 0;
 			u32 acc = 0;
 
-			for (const auto& tex : method_registers.fragment_textures)
+			for (const auto& tex : regs.fragment_textures)
 			{
 				if (!tex.enabled())
 				{
@@ -1016,10 +1053,10 @@ namespace rsx
 			s_vd1_draw_sync_sink = acc;
 		}
 
-		in_begin_end = false;
+		if (!vd1_halves::threaded()) [[likely]] in_begin_end = false; // vanillad1: X548.3 T2: modes 3-4: A's member (as begin)
 		m_frame_stats.draw_calls++;
 
-		method_registers.current_draw_clause.post_execute_cleanup(m_ctx);
+		regs.current_draw_clause.post_execute_cleanup(rsx::back_ctx()); // vanillad1: X548.3 S1
 
 		m_graphics_state |= rsx::pipeline_state::framebuffer_reads_dirty;
 		m_eng_interrupt_mask |= rsx::backend_interrupt;
@@ -1031,19 +1068,1099 @@ namespace rsx
 
 		if (capture_current_frame)
 		{
-			const u32 element_count = rsx::method_registers.current_draw_clause.get_elements_count();
-			capture_frame(fmt::format("Draw %s %d", rsx::method_registers.current_draw_clause.primitive, element_count));
+			const u32 element_count = regs.current_draw_clause.get_elements_count();
+			capture_frame(fmt::format("Draw %s %d", regs.current_draw_clause.primitive, element_count));
 		}
 	}
 
 	void thread::execute_nop_draw()
 	{
-		method_registers.current_draw_clause.begin();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		regs.current_draw_clause.begin();
 		do
 		{
-			method_registers.current_draw_clause.execute_pipeline_dependencies(m_ctx);
+			regs.current_draw_clause.execute_pipeline_dependencies(rsx::back_ctx()); // vanillad1: X548.3 S1
 		}
-		while (method_registers.current_draw_clause.next());
+		while (regs.current_draw_clause.next());
+	}
+
+	// vanillad1: X548.3 S2.1 (vd1_halves.h): mode 1's safety net. back_regs() / back_ctx() reached while the command side holds
+	// marks no ticket carried = a sync point missed: counted with its site (TICKET 10s; the first 32 also logged one by one) and,
+	// on the RSX thread, repaired by a ticket of kind "missed" (B's copy then reads what a sync point here would have given it).
+	// On another thread it is only counted (the marks are the RSX thread's).
+	// vanillad1: X548.3 s2b: reached only with the net's bool set (mode 1, or SP66 on). In mode 0 the reads are named, not
+	// repaired: an upper bound (B's own in-draw barrier replays mark the global in mode 0, so a read after one inside the same
+	// draw counts too; q1: ~0 in play); mode 1's count is the exact one.
+	void vd1_halves::missed_sync(const std::source_location& where, bool via_ctx)
+	{
+		const auto thr = get_current_renderer();
+		if (!thr || !thr->is_current_thread())
+		{
+			vd1_ticket::g_missed_foreign.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+
+		auto& c = vd1_ticket::g_ctr;
+		const u32 reg = vd1_ticket::first_marked_word();
+		c.missed++;
+		vd1_ticket::g_missed_total++;
+
+		// The file's name without its folders
+		const char* file = where.file_name();
+		for (const char* p = file; *p; ++p)
+		{
+			if (*p == '/' || *p == 0x5c) // a slash or a backslash
+			{
+				file = p + 1;
+			}
+		}
+
+		if (c.missed_n < 4)
+		{
+			c.missed_file[c.missed_n] = file;
+			c.missed_line[c.missed_n] = static_cast<u32>(where.line());
+			c.missed_reg[c.missed_n] = reg;
+			c.missed_n++;
+		}
+
+		if (vd1_ticket::g_missed_total <= 32)
+		{
+			rsx_log.warning("vanillad1: X548.3 S2: missed sync (mode %u%s): %s read with marks pending at %s:%u (%s); first marked register 0x%x%s",
+				vd1_halves::g_mode, vd1_halves::g_mode ? ", repaired" : ", SP66's net: named, not repaired", via_ctx ? "back_ctx()" : "back_regs()",
+				file, static_cast<u32>(where.line()), where.function_name(), reg, vd1_ticket::g_marks.full ? " (a full copy pending)" : "");
+		}
+
+		// vanillad1: X548.3 s2b: mode 0 (the net on by SP66): B is the global, nothing to carry; the flag only, so a run of reads
+		// counts once
+		// vanillad1: X548.3 T1: mode 2: repaired as in mode 1 (the ticket also carries A's carry when due)
+		vd1_s2::sync_net(vd1_ticket::event::missed, false);
+	}
+
+	// vanillad1: X548.3 T1 (vd1_halves.h): mode 2's second net. A back-half read on the RSX thread outside B (the executor and
+	// B's own work, g_in_b) = command-side code still calling the back half itself: counted with its site (TICKET 10s; the
+	// first 32 since boot also one by one). Nothing to repair on one thread (B's file is current at every ticket); the count
+	// is what T2 must bring to 0. On other threads: counted only.
+	void vd1_halves::outside_b(const std::source_location& where, bool via_ctx)
+	{
+		const auto thr = get_current_renderer();
+		if (!thr || !thr->is_current_thread())
+		{
+			vd1_ticket::g_outside_foreign.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+
+		auto& c = vd1_ticket::g_ctr;
+		c.outside++;
+		vd1_ticket::g_outside_total++;
+
+		const char* file = where.file_name();
+		for (const char* p = file; *p; ++p)
+		{
+			if (*p == '/' || *p == 0x5c) // a slash or a backslash
+			{
+				file = p + 1;
+			}
+		}
+
+		if (c.outside_n < 4)
+		{
+			c.outside_file[c.outside_n] = file;
+			c.outside_line[c.outside_n] = static_cast<u32>(where.line());
+			c.outside_n++;
+		}
+
+		if (vd1_ticket::g_outside_total <= 32)
+		{
+			rsx_log.warning("vanillad1: X548.3 T1: back-half read outside the executor (mode 2): %s at %s:%u (%s)",
+				via_ctx ? "back_ctx()" : "back_regs()", file, static_cast<u32>(where.line()), where.function_name());
+		}
+	}
+
+	// vanillad1: X548.3 T1: the executor's cases for B's own kinds (vd1_split.h execute, flag_b; dispatch() has A's): what stock
+	// ran inline at the same point
+	void vd1_s2::exec_b(context* ctx, vd1_ticket::event kind)
+	{
+		thread* const thr = ctx->rsxthr;
+		switch (kind)
+		{
+		case vd1_ticket::event::abort_draw:
+			// recover_fifo's open clause (the ticket carried it): the nop draw on B's copy, then the shell's end
+			thr->execute_nop_draw();
+			thr->rsx::thread::end();
+			break;
+		default:
+			rsx_log.error("vanillad1: X548.3 T1: an event of B's own of kind %s has no case in exec_b: not run",
+				vd1_ticket::event_names[std::min<u32>(static_cast<u32>(kind), static_cast<u32>(vd1_ticket::event::count) - 1)]);
+			break;
+		}
+	}
+
+	// ---- vanillad1: X548.3 T2 (SP80=3 / 4, the two threads; s2t_brief.md "T2, the threads"; re/notes/X548.3/t2tb_builder.md) ----
+
+	bool thread::vd1_b_in_draw() const
+	{
+		return vd1_halves::threaded() ? vd1_s2::g_b.in_draw : in_begin_end;
+	}
+
+	// B's local work (on_task's block, B's parts): the local tasks (flush requests, async flips, the invalidation queue, the
+	// pipe flush; not the FIFO reset), the zcull unit, the host DMA control
+	void thread::vd1_b_local(FIFO::state st)
+	{
+		rsx::vd1_wait::local_scope vd1_local;
+		{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_local); do_local_task(st); }
+		zcull_ctrl->update(this);
+		if (m_host_dma_ctrl)
+		{
+			m_host_dma_ctrl->update();
+		}
+	}
+
+	// B's pause ack in modes 3-4 (vd1_athread.h: "load a_quiet() FIRST, then drain the stream to empty, then set the ack;
+	// re-check a_quiet() before every ack"): A is parked (for this pause or for a switch) and posts nothing; B has run the stream.
+	// Then stock's wait_pause, but a second ack (the lock taken again at once) only if A is still quiet and the stream still run;
+	// else B returns to its loop and acks on a later turn. False: not now (A not yet quiet, or the stream not run).
+	// vanillad1: X548.3 T2 review finding 3: inside an event (g_exec_depth > 0: cpu_wait called mid-event, e.g. a transfer's
+	// reservation stripe an iomap holds while it waits for this ack) B cannot drain the stream, so it acks with A quiet whatever
+	// the ring holds: the entries behind the running event have not run, stock's own state when its RSX thread acks mid-handler
+	// (the later commands not yet read). At B's loop top (depth 0) the ring must still be empty.
+	bool thread::vd1_b_try_pause()
+	{
+		const bool vd1_mid_event = vd1_s2::g_exec_depth != 0;
+		if (!vd1_at::a_quiet() || (!vd1_mid_event && !vd1_s2::b_caught_up()))
+		{
+			return false;
+		}
+
+		rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
+		for (;;)
+		{
+			if (g_cfg.video.multithreaded_rsx)
+			{
+				g_fxo->get<rsx::dma_manager>().sync();
+			}
+
+			external_interrupt_ack.store(true);
+
+			while (external_interrupt_lock && (cpu_flag::ret - state))
+			{
+				utils::pause();
+			}
+
+			external_interrupt_ack.store(false);
+
+			if (!(external_interrupt_lock && (cpu_flag::ret - state)) || !vd1_at::a_quiet() || (!vd1_mid_event && !vd1_s2::b_caught_up()))
+			{
+				return true;
+			}
+		}
+	}
+
+	// B's loop in modes 3-4 (the RSX thread, after loop_point switched; returns when the mode leaves 3-4 or the thread stops).
+	// Each turn: the pause (acked only with A parked and the stream run), a switch out (once A parked and the stream run), up to
+	// eight entries taken and run, then (caught up) A's fault and A's stop answered, and the local work every 64th turn or when
+	// the interrupt mask asks (a game thread's flush request, a flip, the invalidation queue), or B waits for A (spin, yield).
+	void thread::vd1_b_run()
+	{
+		auto& t = vd1_s2::g_thr;
+		auto& sc = vd1_stream::g_ctr;
+		vd1_halves::tl_role = vd1_halves::role_b;
+		u32 idle_n = 0;
+		bool switch_asked = false;
+
+		// vanillad1: X548.3 T2 review finding 4: B never leaves its loop with A running. When the thread stops (the emulator's
+		// stop, or cpu_flag::ret from sys_rsx_context_free, which is_stopped() and so A's give-up do not include) or the context
+		// is gone after a pause: A is told to exit and joined (vd1_b_shutdown: A may sit quiet in a_pause under the freeing
+		// thread's pause, which only ends after this thread leaves, so A cannot be asked to park and waited for), whatever A
+		// still posted is thrown away (stock reads no further command once ret is seen), then the split goes to mode 0, so
+		// on_task's loop (and a later on_task after a new context) runs inline with no second FIFO reader.
+		const auto vd1_leave = [&]()
+		{
+			vd1_b_shutdown();
+			vd1_s2::b_take_some(1u << 16); // discard is still set: posts A made after vd1_b_shutdown's last take
+			vd1_s2::g_switch_want = vd1_s2::no_switch;
+			vd1_s2::switch_mode(0, ctrl ? +ctrl->get : 0u);
+		};
+
+		while (vd1_halves::threaded())
+		{
+			if (test_stopped())
+			{
+				vd1_leave();
+				return;
+			}
+
+			if (external_interrupt_lock) [[unlikely]]
+			{
+				if (vd1_b_try_pause())
+				{
+					if (!rsx_thread_running)
+					{
+						vd1_leave();
+						return; // on_task returns as stock does after this pause
+					}
+					continue;
+				}
+			}
+
+			if (switch_asked && vd1_s2::g_switch_want == vd1_s2::no_switch) [[unlikely]]
+			{
+				// SP80 went back to this mode before A parked (on_flip cleared the wish): A runs on (start again: A's cmd_run)
+				vd1_at::start(this);
+				switch_asked = false;
+			}
+
+			if (vd1_s2::g_switch_want != vd1_s2::no_switch) [[unlikely]]
+			{
+				// vd1_athread.h: ask A to park; keep taking until A is parked, take once more, then switch
+				if (!switch_asked)
+				{
+					vd1_at::ask_park();
+					switch_asked = true;
+				}
+
+				if (vd1_at::a_parked() && vd1_s2::b_caught_up() && !t.fault_req.load(std::memory_order_acquire))
+				{
+					const u32 want = vd1_s2::g_switch_want;
+					vd1_s2::g_switch_want = vd1_s2::no_switch;
+					switch_asked = false;
+					vd1_s2::switch_mode(want, ctrl ? +ctrl->get : 0u);
+					if (!vd1_halves::threaded())
+					{
+						return; // modes 0-2: on_task's loop runs the FIFO on this thread again
+					}
+					continue; // 3 <-> 4 went through 0: A runs again
+				}
+			}
+
+			const u32 n = vd1_s2::b_take_some(8);
+
+			if (!n)
+			{
+				// Caught up: A's fault (A is stopped in it, so this is A's place)
+				if (t.fault_req.load(std::memory_order_acquire)) [[unlikely]]
+				{
+					sc.b_faults++;
+					const bool handled = on_access_violation(t.fault_addr, t.fault_write);
+					t.fault_res.store(handled ? 1u : 0u, std::memory_order_relaxed);
+					t.fault_req.store(0, std::memory_order_release);
+				}
+			}
+
+			// vanillad1: X548.3 T2 review finding 11: the FIFO-reset bit is A's (do_local_task leaves it set in 3-4 until A's loop
+			// top takes it): not a reason for B's local work on every turn
+			// vanillad1: X548.3 T2 (e) (STREAM "B waiting for A"): with the ring empty, B's wait (the local tasks below and the idle
+			// step) is booked by what A is doing (vd1_athread.h a_doing_t: A's own word, read once a turn)
+			const u32 vd1_doing = n ? 0u : std::min<u32>(vd1_at::g_a_doing.load(std::memory_order_relaxed), 7u);
+
+			if ((++m_vd1_b_cycles & 63) == 0 || (static_cast<u32>(m_eng_interrupt_mask.load()) & ~static_cast<u32>(rsx::dma_control_interrupt)))
+			{
+				const u64 tl = utils::get_tsc();
+				vd1_b_local(n ? FIFO::state::running : FIFO::state::empty);
+				sc.b_locals++;
+				const u64 dl = utils::get_tsc() - tl;
+				sc.tsc_b_local += dl;
+				if (!n)
+				{
+					sc.tsc_b_local_idle += dl;
+					sc.tsc_b_wait_by[vd1_doing] += dl;
+				}
+			}
+
+			if (n)
+			{
+				idle_n = 0;
+				continue;
+			}
+
+			// Waiting for A: spin, then yield (B's core is its own; A's posts are microseconds apart in play)
+			const u64 ti = utils::get_tsc();
+			sc.b_idle++;
+			if (idle_n++ < 256)
+			{
+				utils::pause();
+			}
+			else
+			{
+				std::this_thread::yield();
+			}
+			const u64 di = utils::get_tsc() - ti;
+			sc.tsc_b_idle += di;
+			sc.tsc_b_wait_by[vd1_doing] += di;
+		}
+	}
+
+	// The RSX thread stops (on_exit): A is told to exit (A's waits give up; a full ring's wait drops A's posts from then on);
+	// meanwhile B throws away what A still posts and answers A's fault (A never gives that up), until A's loop has ended; then
+	// A's thread is joined (vd1_at::shutdown)
+	void thread::vd1_b_shutdown()
+	{
+		auto& t = vd1_s2::g_thr;
+		if (!t.a_started)
+		{
+			return;
+		}
+
+		t.discard.store(true, std::memory_order_release);
+		vd1_at::ask_exit(); // vanillad1: X548.3 T2 review finding 1: the one word (command half)
+		for (u32 st = vd1_at::a_state(); st != vd1_at::st_exited && st != vd1_at::st_none; st = vd1_at::a_state())
+		{
+			vd1_s2::b_take_some(1u << 16);
+			if (t.fault_req.load(std::memory_order_acquire))
+			{
+				const bool handled = on_access_violation(t.fault_addr, t.fault_write);
+				t.fault_res.store(handled ? 1u : 0u, std::memory_order_relaxed);
+				t.fault_req.store(0, std::memory_order_release);
+			}
+			std::this_thread::yield();
+		}
+
+		vd1_at::shutdown();
+		t.a_started = false;
+	}
+
+	// vanillad1: X548.3 T2 review (the lead): the threaded modes refuse under "Accurate RSX reservation access" (vd1_split.h
+	// threaded_gate). The lock rule's proof (t2_review.md) needs B's reservation-stripe waits (nv0039 / nv3089 / nv308a, the
+	// texture flush) and iomap's own stripe lock gated off; with them on, finding 3's family of hangs is live.
+	u32 vd1_s2::threaded_gate(u32 sp, u32 want)
+	{
+		u32& refused = vd1_s2::g_refused_sp; // the flip's thread only
+		if (!g_cfg.core.rsx_accurate_res_access)
+		{
+			refused = 0;
+			return want;
+		}
+
+		const u32 from = vd1_halves::g_mode;
+		const u32 keep = vd1_halves::threaded() ? 0u : from;
+		if (refused != sp)
+		{
+			refused = sp;
+			rsx_log.warning("vanillad1: X548.3 split: SP80=%u refused: the two threads (modes 3-4) do not run with \"Accurate RSX reservation access\" on "
+				"(the lock rule holds only with it off); %s mode %u", sp, keep == from ? "staying in" : "leaving to", keep);
+		}
+
+		return keep;
+	}
+
+	// B at A's fence (vd1_split.h execute, before exec_fence lets A go on; A waits there, so the global and in_begin_end are
+	// still): SP66 on and no marks pending (post_raw sends them with the fence then) = B's file against the global; and B's
+	// draw flag against A's
+	void vd1_s2::b_check_at_fence(context* ctx)
+	{
+		auto& sc = vd1_stream::g_ctr;
+		sc.flag_checks++;
+		sc.flag_diffs += g_b.in_draw != ctx->rsxthr->in_begin_end;
+
+		if (vd1_ticket::check_mode() && !vd1_halves::g_pending.load(std::memory_order_acquire)) [[unlikely]]
+		{
+			const u64 t0 = utils::get_tsc();
+			sc.b_bar_compares++;
+			vd1_ticket::g_ctr.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
+			{
+				sc.b_bar_diffs += d;
+				vd1_ticket::g_ctr.diff_events++;
+				vd1_ticket::g_ctr.diff_words += d;
+				resync_b();
+			}
+			sc.tsc_compare += utils::get_tsc() - t0;
+		}
+	}
+
+	// ---- vanillad1: X548.3 T2 (mode 4): the late-read check's two sides (vd1_lateread.h) ----
+	// vanillad1: X548.3 T2 late-read (s2t_brief.md "T2's next pieces" (a); t2lr_builder.md): slots with their ranges, whole
+	// ranges within a budget, the counts by kind, B's own writes (to tell a difference B was behind for), the first three
+	// unexplained differences, the self-test
+
+	// What the budget does, for the lines
+	static std::string vd1_lr_budget()
+	{
+		const u64 rate = vd1_lr::g_q.rate;
+		return rate == umax ? std::string("on every entry (VD1_LRFULL=all)") : !rate ? std::string("off (VD1_LRFULL=0: windows only)") :
+			fmt::format("within %llu MB a second (VD1_LRFULL)", rate >> 20);
+	}
+
+	// A slot's name: what, and the unit where there are several
+	static std::string vd1_lr_slot(u8 id)
+	{
+		const u32 what = id >> 4;
+		if (what >= vd1_lr::s_count)
+		{
+			return "?";
+		}
+		if (what == vd1_lr::s_vertex || what == vd1_lr::s_ftex || what == vd1_lr::s_vtex)
+		{
+			return fmt::format("%s %u", vd1_lr::slot_names[what], id & 15u);
+		}
+		return vd1_lr::slot_names[what];
+	}
+
+	// The switch into mode 4 (thr_enter, on the RSX thread, before A starts): the queue new, the knobs read, the counters zero
+	void vd1_s2::lr_init()
+	{
+		vd1_lr::g_q.init();
+		vd1_lr::reset_counters();
+		rsx_log.notice("vanillad1: LATEREAD: mode 4 on: whole ranges %s; self-test %s; a difference B was behind for is B's own only when writes of "
+			"events B ran in between lie over every differing part of the slot (16 parts by bytes read; ranges differ: its whole span, or an "
+			"indexed draw's vertex array after its own index slot)", vd1_lr_budget(),
+			vd1_lr::g_q.test_n ? fmt::format("on: every %u hashed events spoiled on purpose (VD1_LRTEST)", vd1_lr::g_q.test_n) : std::string("off"));
+
+		// vanillad1: X548.3 T2 early-read (vd1_earlyread.h): its queue and counters new, its self-test read (A parked or not started)
+		vd1_er::reset(vd1_er::test_knob());
+		rsx_log.notice("vanillad1: EARLYREAD: mode 4 on: A's reads of guest memory (packet words, handler spans, the cache refill, the "
+			"look-ahead, the RET look; pointers: the self-jump header, the acquire's word) compared by B at their stream position; self-test %s",
+			vd1_er::g_a.test_n ? fmt::format("on: every %u records spoiled on purpose (VD1_ERTEST)", vd1_er::g_a.test_n) : std::string("off"));
+	}
+
+	// A, at the post (the stock moment of the back half): the event's guest reads hashed into the queue's next entry for B
+	void vd1_s2::lr_note_a(vd1_ticket::event kind, const void* payload, u32 words)
+	{
+		// vanillad1: X548.3 T2 early-read (vd1_earlyread.h): every post in mode 4 comes here first: A's open record (its reads at
+		// the position this post ends) goes to B's queue before the post can be run
+		vd1_er::a_close();
+
+		const u32 ki = vd1_lr::kind_index(kind);
+		if (ki == vd1_lr::k_count)
+		{
+			return;
+		}
+
+		auto& q = vd1_lr::g_q;
+		auto& c = vd1_lr::g_ca;
+		const u64 t0 = utils::get_tsc();
+		const u64 seq = ++q.a_seq; // every hashed event counts, a dropped one too (the self-test's spacing)
+
+		// The event's stream position (A's own head: nothing else is posted between here and the post) and B's at A's moment,
+		// read BEFORE the hash: B behind = something A posted before this has not been run (B's own guest writes may still
+		// come); read after, B could have run (and written) while A was hashing and the entry would pass as caught up
+		const u64 key = vd1_stream::g_ring.head.load(std::memory_order_relaxed);
+		const u64 b_at = g_thr.retired.load(std::memory_order_acquire);
+
+		const u64 w = q.w.load(std::memory_order_relaxed);
+		if (w - q.r.load(std::memory_order_acquire) >= vd1_lr::queue_size)
+		{
+			c.dropped[ki]++; // not hashed: B finds no entry for it ("missing")
+			c.tsc += utils::get_tsc() - t0;
+			return;
+		}
+
+		// Built in place: B reads the entry only once w has moved past it
+		vd1_lr::entry_t& e = q.data[w % vd1_lr::queue_size];
+		const bool whole = q.take_whole(t0);
+		vd1_lr::builder_t b(e, whole);
+		thread* const thr = get_current_renderer();
+		if (kind == vd1_ticket::event::end)
+		{
+			vd1_lr::hash_draw(b, thr, rsx::method_registers);
+		}
+		else
+		{
+			vd1_lr::hash_payload(b, thr, kind, static_cast<const u32*>(payload), words);
+		}
+		if (whole)
+		{
+			q.spend(b.bytes);
+		}
+
+		e.key = key;
+		e.a_seq = seq;
+		e.b_at_a = b_at;
+		e.kind = ki;
+		e.bytes = static_cast<u32>(std::min<u64>(b.bytes, u32{umax}));
+		e.behind = b_at != key;
+		e.whole = whole;
+
+		// The self-test (VD1_LRTEST=N): every Nth hashed event's first slot spoiled (every entry has one: the program, the source)
+		e.forced = q.test_n && seq % q.test_n == 0 && e.n;
+		if (e.forced)
+		{
+			e.s[0].h ^= 0x5e1f7e575e1f7e57ull;
+		}
+
+		q.w.store(w + 1, std::memory_order_release);
+
+		c.noted[ki]++;
+		c.whole[ki] += whole;
+		c.bytes[ki] += b.bytes;
+		c.forced[ki] += e.forced;
+		c.capped[ki] += b.capped;
+		c.tsc += utils::get_tsc() - t0;
+	}
+
+	// B, at its moment (execute, before the back half; called for every payload event in mode 4): the event's own guest write
+	// logged; for a hashed kind the same reads from B's file, slot by slot against A's entry
+	void vd1_s2::lr_check_b(vd1_ticket::event kind, const u32* payload, u32 words)
+	{
+		// This event's stream position: B's retired (B's own: stored after each entry b_take_some ran, so it is the end of the
+		// entry before this one, i.e. A's head before this event's post: vd1_lateread.h "The queue")
+		const u64 key = g_thr.retired.load(std::memory_order_relaxed);
+		thread* const thr = get_current_renderer();
+		vd1_lr::note_b_write(thr, kind, payload, words, key);
+
+		const u32 ki = vd1_lr::kind_index(kind);
+		if (ki == vd1_lr::k_count)
+		{
+			return;
+		}
+
+		auto& q = vd1_lr::g_q;
+		auto& c = vd1_lr::g_cb;
+		const u64 t0 = utils::get_tsc();
+
+		// A's entry for this event (A pushed it before the post; a dropped one leaves a gap: the next key is higher)
+		u64 r = q.r.load(std::memory_order_relaxed);
+		const vd1_lr::entry_t* e = nullptr;
+		while (r != q.w.load(std::memory_order_acquire))
+		{
+			const vd1_lr::entry_t& x = q.data[r % vd1_lr::queue_size];
+			if (x.key < key)
+			{
+				q.r.store(++r, std::memory_order_release); // stale: A hashed it, the post never reached B (the RSX thread stopping)
+				c.stale++;
+				continue;
+			}
+			if (x.key == key)
+			{
+				e = &x;
+			}
+			break;
+		}
+
+		if (!e)
+		{
+			c.missing[ki]++;
+			c.tsc += utils::get_tsc() - t0;
+			return;
+		}
+
+		// B's own slots, the way A chose (whole or windows)
+		const auto build_b = [&](vd1_lr::builder_t& bb)
+		{
+			if (kind == vd1_ticket::event::end)
+			{
+				vd1_lr::hash_draw(bb, thr, vd1_halves::g_b_regs);
+			}
+			else
+			{
+				vd1_lr::hash_payload(bb, thr, kind, payload, words);
+			}
+		};
+		thread_local vd1_lr::entry_t mine;
+		vd1_lr::builder_t b(mine, e->whole != 0);
+		build_b(b);
+
+		// The slots that differ: in their ranges (what, where, how long) or else in their bytes. A difference B was behind for
+		// is B's own when, for every differing slot, the writes of the events B ran between A's moment and this one ([b_at_a,
+		// key)) lie over the differing bytes; else it is unexplained, as a clean one is.
+		// vanillad1: X548.3 T2 review L8: "over the differing bytes" = every byte B read in every part whose fingerprint differs
+		// (B's second pass, cover); a slot whose ranges differ: A's and B's whole span under the writes, or an indexed draw's vertex
+		// array whose index slot was B's own (its ranges come from the index data). Before L8 one write overlapping the slot was
+		// enough, which also filed a game write elsewhere in the slot as B's own
+		const bool behind = e->behind != 0;
+		u32 first = umax; // the first differing slot
+		u32 shown = umax; // the first differing slot no write of B's own covers
+		bool ranges = false;
+		bool log_known = true;
+		thread_local vd1_lr::cover_t cover;
+		thread_local vd1_lr::entry_t cover_scratch;
+		bool cover_built = false, pass_done = false, idx_own = false;
+		u16 unc[vd1_lr::max_slots]{};
+		const auto build_cover = [&]()
+		{
+			if (!cover_built)
+			{
+				cover.build(e->b_at_a, key);
+				cover_built = true;
+				log_known = cover.known;
+			}
+		};
+		const auto cover_pass = [&]()
+		{
+			if (!pass_done)
+			{
+				build_cover();
+				vd1_lr::builder_t cb(cover_scratch, e->whole != 0, &cover);
+				build_b(cb);
+				std::memcpy(unc, cb.uncovered, sizeof(unc));
+				pass_done = true;
+			}
+		};
+		for (u32 i = 0, n = std::max<u32>(mine.n, e->n); i < n; ++i)
+		{
+			const bool a_has = i < e->n, b_has = i < mine.n;
+			const bool same = a_has && b_has && mine.ids[i] == e->ids[i] && mine.s[i].ea == e->s[i].ea && mine.s[i].len == e->s[i].len;
+			if (same && mine.s[i].h == e->s[i].h)
+			{
+				continue;
+			}
+			if (!same)
+			{
+				ranges = true;
+			}
+
+			if (first == umax)
+			{
+				first = i;
+			}
+
+			bool own = false;
+			if (behind && shown == umax)
+			{
+				build_cover();
+				if (same)
+				{
+					u32 dmask = 0; // the parts that differ (none: only the self-test's spoil, or a fingerprint collision: not B's own)
+					for (u32 k = 0; k < vd1_lr::parts; ++k)
+					{
+						dmask |= e->fp[i][k] != mine.fp[i][k] ? 1u << k : 0u;
+					}
+					if (dmask)
+					{
+						cover_pass();
+						own = (dmask & unc[i]) == 0;
+					}
+				}
+				else if (a_has && b_has)
+				{
+					if (mine.ids[i] == e->ids[i] && (mine.ids[i] >> 4) == vd1_lr::s_vertex && idx_own)
+					{
+						own = true;
+					}
+					else if (e->s[i].ea && mine.s[i].ea)
+					{
+						const u64 lo = std::min<u64>(e->s[i].ea, mine.s[i].ea);
+						const u64 hi = std::max<u64>(u64{e->s[i].ea} + e->s[i].len, u64{mine.s[i].ea} + mine.s[i].len);
+						own = cover.covers(lo, hi);
+					}
+				}
+
+				if (a_has && e->ids[i] == vd1_lr::slot_id(vd1_lr::s_index, 0))
+				{
+					idx_own = own;
+				}
+			}
+			if (!own && shown == umax)
+			{
+				shown = i;
+			}
+		}
+
+		c.compared[ki]++;
+		c.bytes[ki] += b.bytes;
+		const bool forced = e->forced != 0;
+		if (first != umax)
+		{
+			const bool own = shown == umax;
+			(behind ? c.behind : c.clean)[ki]++;
+			c.behind_own[ki] += own;
+			c.ranges[ki] += ranges;
+			c.wlog_short += behind && !own && !log_known;
+			if (forced)
+			{
+				c.forced_seen++;
+			}
+			else if (q.test_n)
+			{
+				c.off_spacing++;
+			}
+
+			// The slot named: the first one B's own writes do not explain (or the first differing one when they all are)
+			const u32 at = own ? first : shown;
+			const u64 a_head = vd1_stream::g_ring.head.load(std::memory_order_acquire);
+			const bool a_has = at < e->n, b_has = at < mine.n;
+			const u8 id = a_has ? e->ids[at] : mine.ids[at];
+			const u32 a_ea = a_has ? e->s[at].ea : 0, a_len = a_has ? e->s[at].len : 0;
+			const u32 b_ea = b_has ? mine.s[at].ea : 0, b_len = b_has ? mine.s[at].len : 0;
+			if (!own && vd1_lr::g_first_n < std::size(vd1_lr::g_first))
+			{
+				vd1_lr::g_first[vd1_lr::g_first_n++] = { key, e->b_at_a, a_head, e->a_seq, ki, a_ea, a_len, b_ea, b_len, id, a_has, b_has, e->forced,
+					static_cast<u8>(ranges) };
+			}
+
+			// vanillad1: X548.3 (f) 2: an unexplained one (not the self-test's): its slot's type, the texture cache over the slot's
+			// range now (B's moment: before this event's back half), and the window's tally by address
+			if (!own && !forced)
+			{
+				if (const u32 what = id >> 4u; what < vd1_lr::s_count)
+				{
+					c.unexpl_slot[what]++;
+				}
+				const u32 t_ea = b_has && b_ea ? b_ea : a_ea, t_len = b_has && b_ea ? b_len : a_len;
+				u32 tcr = 0;
+				if (t_ea && t_len && rsx::vd1_tcq::g_owner.load(std::memory_order_acquire) == thr)
+				{
+					if (const auto probe = rsx::vd1_tcq::g_probe.load(std::memory_order_relaxed))
+					{
+						tcr = probe(thr, t_ea, t_len);
+					}
+				}
+				if (!(tcr & rsx::vd1_tcq::r_ran))
+				{
+					c.tc_unasked++;
+				}
+				else if (!(tcr & rsx::vd1_tcq::r_ctx_mask))
+				{
+					c.tc_none++;
+				}
+				else
+				{
+					((tcr & rsx::vd1_tcq::r_inside) ? c.tc_inside : c.tc_overlap)++;
+					c.tc_target += (tcr & (rsx::texture_upload_context::framebuffer_storage | rsx::texture_upload_context::blit_engine_dst)) != 0;
+					c.tc_flushable += (tcr & rsx::vd1_tcq::r_flushable) != 0;
+					c.tc_locked += (tcr & rsx::vd1_tcq::r_locked) != 0;
+				}
+				vd1_lr::g_lr_tally.add((u64{t_ea} << 32) | (u64{id} << 8) | (u64{ki} << 4) | 1u, t_len, tcr, behind ? 1u : 0u);
+			}
+
+			static u32 s_logged = 0;
+			if (s_logged++ < 16)
+			{
+				rsx_log.warning("vanillad1: X548.3 T2: late read differs: %s, %s (%s): A 0x%x+0x%x, B 0x%x+0x%x; %s; A posted at stream position %llu "
+					"with B at %llu, B ran it with A at %llu; hashed event %llu%s",
+					vd1_lr::kind_names[ki], vd1_lr_slot(id), ranges ? "ranges differ" : "bytes differ", a_ea, a_len, b_ea, b_len,
+					!behind ? "B caught up at A's moment" : own ? "B behind at A's moment, its own writes in between cover it" :
+					"B behind at A's moment, no write of its own in between covers it", key, e->b_at_a, a_head, e->a_seq,
+					forced ? " (the self-test's)" : "");
+			}
+		}
+		else if (forced)
+		{
+			c.forced_missed++;
+		}
+
+		q.r.store(r + 1, std::memory_order_release);
+		c.tsc += utils::get_tsc() - t0;
+	}
+
+	// B's 10-s line (log_10s, on B): A's counters since the last line (A writes them on its thread: at worst a field a step
+	// behind), B's own, by kind; nothing outside mode 4 once both are quiet
+	// ---- vanillad1: X548.3 T2 early-read (s2t_brief.md "T2's next pieces" (d); vd1_earlyread.h): B's side ----
+
+	// One difference named (the first three since mode 4, and the first 16 as warnings)
+	static std::string vd1_er_name(const vd1_er::first_t& f)
+	{
+		static constexpr const char* cls_names[3] = { "early: B's own write in between lies over it", "clean: B had run everything before (another thread, or B's work outside the stream)",
+			"behind: no write of B's own in between lies over it" };
+		return fmt::format("%s 0x%08x (word %u of %u at 0x%08x): A 0x%08x, B 0x%08x; %s%s; A read at stream position %llu with B at %llu (%llu words behind), "
+			"B compared it there with A at %llu (%llu words on); record %llu%s", vd1_er::site_names[std::min<u32>(f.site, vd1_er::s_count - 1)], f.ea,
+			(f.ea - f.rec_ea) / 4, u32{f.n}, f.rec_ea, f.a_val, f.b_val, f.forced ? "the self-test's" : cls_names[std::min<u32>(f.cls, 2)],
+			f.w_pos ? fmt::format(" (%s at stream position %llu)", vd1_ticket::event_names[std::min<u32>(f.w_kind, static_cast<u32>(vd1_ticket::event::count) - 1)],
+			f.w_pos) : std::string(), f.key, f.b_at_a, f.key - f.b_at_a, f.a_head, f.a_head - f.key, f.a_seq, f.forced ? " (spoiled on purpose)" : "");
+	}
+
+	// B at stream position pos (b_take_some: before the entry that starts there, and when the batch ends): every record A made of
+	// its reads at pos is compared with guest memory now. Records below pos arrived after B had passed them (late, not compared)
+	void vd1_s2::er_check_b(u64 pos)
+	{
+		auto& q = vd1_er::g_q;
+		u64 r = q.r.load(std::memory_order_relaxed);
+		const u64 w = q.w.load(std::memory_order_acquire);
+		if (r == w || !q.data) [[likely]]
+		{
+			return;
+		}
+
+		auto& c = vd1_er::g_cb;
+		const u64 t0 = utils::get_tsc();
+		thread_local vd1_lr::cover_t cover;
+		for (; r != w; ++r)
+		{
+			const vd1_er::rec_t& x = q.data[r % vd1_er::queue_size];
+			if (x.key > pos)
+			{
+				break;
+			}
+			if (x.key < pos)
+			{
+				c.late++;
+				continue;
+			}
+
+			const u32 site = std::min<u32>(x.site, vd1_er::s_count - 1);
+			c.compared[site]++;
+			const u32 bytes = u32{x.n} * 4;
+			if (!x.n || !vm::check_addr(x.ea, 0, bytes))
+			{
+				c.unmapped++;
+				continue;
+			}
+
+			const u8* const p = vm::get_super_ptr<u8>(x.ea);
+			u32 diff = 0, first_i = umax, b_val = 0;
+			for (u32 i = 0; i < x.n; ++i)
+			{
+				const u32 v = vd1_er::be_word(p + i * 4);
+				if (v != x.v[i])
+				{
+					diff |= 1u << i;
+					if (first_i == umax)
+					{
+						first_i = i;
+						b_val = v;
+					}
+				}
+			}
+
+			if (!diff)
+			{
+				c.forced_missed += x.forced;
+				continue;
+			}
+
+			// The class (the self-test's spoiled ones only counted as seen): B caught up at A's read = not B's; else B's own
+			// when the writes of the events B ran in between ([b_at_a, key), by their named ranges) lie over every differing word
+			u8 cls = 1;
+			const vd1_lr::b_write_t* wr = nullptr;
+			if (x.b_at_a < x.key)
+			{
+				cover.build(x.b_at_a, x.key);
+				bool all = true;
+				for (u32 i = 0; i < x.n && all; ++i)
+				{
+					all = !((diff >> i) & 1) || cover.covers(u64{x.ea} + i * 4, u64{x.ea} + i * 4 + 4);
+				}
+				cls = all ? 0 : 2;
+				if (all)
+				{
+					wr = vd1_lr::b_write_over(x.b_at_a, x.key, u64{x.ea} + first_i * 4, u64{x.ea} + first_i * 4 + 4);
+				}
+				else if (!cover.known && !x.forced)
+				{
+					c.wlog_short++;
+				}
+			}
+
+			if (x.forced)
+			{
+				c.forced_seen++;
+			}
+			else
+			{
+				(cls == 0 ? c.early : cls == 1 ? c.clean : c.behind)[site]++;
+				c.off_spacing += vd1_er::g_a.test_n != 0;
+				// vanillad1: X548.3 (f) 2: the window's tally by the first differing word, the gate's and the pointers' apart
+				vd1_lr::g_er_tally.add((u64{x.ea + first_i * 4} << 32) | (u64{site} << 8) | (vd1_er::gated(site, cls) ? 2u : 0u) | 1u, x.v[first_i], b_val, cls);
+			}
+
+			const vd1_er::first_t f{ x.key, x.b_at_a, vd1_stream::g_ring.head.load(std::memory_order_acquire), x.a_seq, wr ? wr->pos : 0,
+				static_cast<u32>(x.ea + first_i * 4), x.ea, x.v[first_i], b_val, wr ? wr->kind : 0u, static_cast<u8>(site), x.n, cls, x.forced };
+			if (vd1_er::g_first_n < std::size(vd1_er::g_first))
+			{
+				vd1_er::g_first[vd1_er::g_first_n++] = f;
+			}
+			static u32 s_logged = 0;
+			if (s_logged++ < 16)
+			{
+				rsx_log.warning("vanillad1: X548.3 T2: early read differs: %s", vd1_er_name(f));
+			}
+		}
+		q.r.store(r, std::memory_order_release);
+		c.tsc += utils::get_tsc() - t0;
+	}
+
+	// The EARLYREAD 10s line (B, from lr_log: log_10s): A's counters since the last line, B's own, by site; nothing outside mode
+	// 4 once both are quiet
+	static void vd1_er_log(f64 secs)
+	{
+		using vd1_er::a_ctr_t;
+		constexpr usz nw = sizeof(a_ctr_t) / sizeof(u64);
+		static_assert(sizeof(a_ctr_t) % sizeof(u64) == 0 && std::is_trivially_copyable_v<a_ctr_t>);
+		u64 cur[nw], last[nw], diff[nw];
+		std::memcpy(cur, &vd1_er::g_ca, sizeof(cur));
+		std::memcpy(last, &vd1_er::g_ca_last, sizeof(last));
+		for (usz i = 0; i < nw; ++i)
+		{
+			diff[i] = cur[i] - last[i];
+		}
+		std::memcpy(&vd1_er::g_ca_last, cur, sizeof(cur));
+		a_ctr_t a;
+		std::memcpy(&a, diff, sizeof(diff));
+		const vd1_er::b_ctr_t bc = vd1_er::g_cb;
+		vd1_er::g_cb = {};
+
+		u64 activity = a.dropped + bc.late + bc.unmapped;
+		for (u32 s = 0; s < vd1_er::s_count; ++s)
+		{
+			activity += a.recs[s] + bc.compared[s];
+		}
+		if (vd1_halves::g_mode != vd1_halves::mode_lateread && !activity)
+		{
+			return;
+		}
+
+		u64 gate = 0, pointers = 0;
+		std::string sites;
+		for (u32 s = 0; s < vd1_er::s_count; ++s)
+		{
+			const u64 d = bc.early[s] + bc.clean[s] + bc.behind[s];
+			// vanillad1: X548.3 T2 review E1: by vd1_er::gated (the acquire's "behind" gates; only its "clean" is the game's own)
+			const u64 g = (vd1_er::gated(s, 0) ? bc.early[s] : 0) + (vd1_er::gated(s, 1) ? bc.clean[s] : 0) + (vd1_er::gated(s, 2) ? bc.behind[s] : 0);
+			gate += g;
+			pointers += d - g;
+			if (a.recs[s] || bc.compared[s])
+			{
+				fmt::append(sites, "; %s%s: A recorded %llu (%llu words), B compared %llu: different %llu (early %llu, clean %llu, behind %llu)",
+					vd1_er::site_names[s], vd1_er::is_pointer(s) ? " (a pointer)" : "", a.recs[s], a.words[s], bc.compared[s], d, bc.early[s],
+					bc.clean[s], bc.behind[s]);
+			}
+		}
+
+		const u32 test_n = vd1_er::g_a.test_n;
+		const std::string test = test_n ? fmt::format("every %u: forced %llu, seen %llu, missed %llu, differences off the spacing %llu", test_n, a.forced,
+			bc.forced_seen, bc.forced_missed, bc.off_spacing) : std::string("off");
+
+		std::string first;
+		for (u32 i = 0; i < vd1_er::g_first_n; ++i)
+		{
+			fmt::append(first, " [%u] %s;", i + 1, vd1_er_name(vd1_er::g_first[i]));
+		}
+
+		// vanillad1: X548.3 (f) 2: this window's addresses (the first differing word of each record), the gate's and the pointers'
+		// apart, the top 8 by count: the word, its site, A's and B's values (the first pair seen; "pairs varied" = later ones with
+		// another pair), the class of the first one
+		static constexpr const char* er_cls[3] = { "early", "clean", "behind" };
+		auto& t = vd1_lr::g_er_tally;
+		const auto er_top = [&](bool gated)
+		{
+			const vd1_lr::tally_t::cell_t* top[8]{};
+			const u32 n = t.top(8, top, [&](const vd1_lr::tally_t::cell_t& x) { return ((x.key & 2u) != 0) == gated; });
+			std::string out;
+			for (u32 i = 0; i < n; ++i)
+			{
+				const auto& x = *top[i];
+				fmt::append(out, " 0x%08x %s: A 0x%08x, B 0x%08x, x%u%s (%s);", static_cast<u32>(x.key >> 32),
+					vd1_er::site_names[std::min<u32>(static_cast<u32>(x.key >> 8) & 0xffu, vd1_er::s_count - 1)], x.a, x.b, x.count,
+					x.varied ? fmt::format(", pairs varied %u", x.varied) : std::string(), er_cls[std::min<u32>(x.c, 2)]);
+			}
+			return out.empty() ? std::string(" none") : out;
+		};
+		const std::string addrs = fmt::format("; this window's addresses (%u, untallied %llu): the gate's top 8:%s the pointers' top 8:%s", t.used, t.untallied,
+			er_top(true), er_top(false));
+		t.clear();
+
+		rsx_log.notice("vanillad1: EARLYREAD 10s: SP80 mode %u; the gate (every difference of the words, spans, cache, look-ahead and RET look; the "
+			"self-jump header's early ones; the acquire's early and behind ones) %llu; the pointers' other differences (the game's own) %llu; self-test %s%s; dropped %llu, not mapped at A %llu; late "
+			"%llu, not mapped at B %llu; B's write log too short %llu; B %.2f ms a second%s; the first differences since mode 4:%s",
+			vd1_halves::g_mode, gate, pointers, test, sites.empty() ? std::string("; nothing recorded") : sites, a.dropped, a.unmapped, bc.late, bc.unmapped,
+			bc.wlog_short, static_cast<f64>(bc.tsc) * 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs, addrs, first.empty() ? std::string(" none") : first);
+	}
+
+	void vd1_s2::lr_log(f64 secs)
+	{
+		vd1_er_log(secs); // vanillad1: X548.3 T2 early-read: its own line, beside this one
+
+		using vd1_lr::a_ctr_t;
+		constexpr usz nw = sizeof(a_ctr_t) / sizeof(u64);
+		u64 cur[nw], last[nw], diff[nw];
+		std::memcpy(cur, &vd1_lr::g_ca, sizeof(cur));
+		std::memcpy(last, &vd1_lr::g_ca_last, sizeof(last));
+		for (usz i = 0; i < nw; ++i)
+		{
+			diff[i] = cur[i] - last[i];
+		}
+		std::memcpy(&vd1_lr::g_ca_last, cur, sizeof(cur));
+		a_ctr_t a;
+		std::memcpy(&a, diff, sizeof(diff));
+		const vd1_lr::b_ctr_t bc = vd1_lr::g_cb;
+		vd1_lr::g_cb = {};
+
+		u64 activity = bc.stale;
+		u64 forced = 0;
+		for (u32 k = 0; k < vd1_lr::k_count; ++k)
+		{
+			activity += a.noted[k] + a.dropped[k] + bc.compared[k] + bc.missing[k];
+			forced += a.forced[k];
+		}
+		if (vd1_halves::g_mode != vd1_halves::mode_lateread && !activity)
+		{
+			return;
+		}
+
+		const f64 mb = 1. / (1024. * 1024.) / secs;
+		const f64 ms = 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs;
+		const u32 test_n = vd1_lr::g_q.test_n;
+
+		std::string kinds;
+		for (u32 k = 0; k < vd1_lr::k_count; ++k)
+		{
+			fmt::append(kinds, "; %s: A hashed %llu (whole %llu, slots capped %llu, %.1f MB a second; dropped %llu), B compared %llu (%.1f MB a second): "
+				"different %llu clean, %llu behind (of those B's own writes in between cover %llu, the rest %llu unexplained; of all ranges differ "
+				"%llu); missing %llu",
+				vd1_lr::kind_names[k], a.noted[k], a.whole[k], a.capped[k], static_cast<f64>(a.bytes[k]) * mb, a.dropped[k], bc.compared[k],
+				static_cast<f64>(bc.bytes[k]) * mb, bc.clean[k], bc.behind[k], bc.behind_own[k], bc.behind[k] - bc.behind_own[k], bc.ranges[k],
+				bc.missing[k]);
+		}
+
+		const std::string test = test_n ? fmt::format("every %u: forced %llu, seen %llu, missed %llu, differences off the spacing %llu", test_n, forced,
+			bc.forced_seen, bc.forced_missed, bc.off_spacing) : std::string("off");
+
+		// vanillad1: X548.3 (f) 2: the unexplained ones (the self-test's left out) by slot type, the texture cache over them at B's
+		// moment, and this window's top 8 addresses (kind, slot, B's range else A's, count, of them behind, the cache's answer at the
+		// first one)
+		std::string by_slot;
+		u64 unexpl = 0;
+		for (u32 k = 0; k < vd1_lr::s_count; ++k)
+		{
+			unexpl += bc.unexpl_slot[k];
+			fmt::append(by_slot, "%s %s %llu", k ? "," : "", vd1_lr::slot_names[k], bc.unexpl_slot[k]);
+		}
+		const auto tc_name = [](u32 r) -> std::string
+		{
+			if (!(r & rsx::vd1_tcq::r_ran))
+			{
+				return "not asked";
+			}
+			if (!(r & rsx::vd1_tcq::r_ctx_mask))
+			{
+				return "no section";
+			}
+			static constexpr const char* ctx[6] = { "texture", "blit source", "blit destination", "render target", "DMA", "vertex watch" };
+			std::string out = (r & rsx::vd1_tcq::r_inside) ? "inside a section (" : "sections over part (";
+			bool any = false;
+			for (u32 b = 0; b < 6; ++b)
+			{
+				if (r & (1u << b))
+				{
+					fmt::append(out, "%s%s", any ? " + " : "", ctx[b]);
+					any = true;
+				}
+			}
+			fmt::append(out, "%s%s)", (r & rsx::vd1_tcq::r_locked) ? ", locked" : "", (r & rsx::vd1_tcq::r_flushable) ? ", flushable" : "");
+			return out;
+		};
+		auto& lt = vd1_lr::g_lr_tally;
+		const vd1_lr::tally_t::cell_t* top[8]{};
+		const u32 top_n = lt.top(8, top, [](const vd1_lr::tally_t::cell_t&) { return true; });
+		std::string addrs;
+		for (u32 i = 0; i < top_n; ++i)
+		{
+			const auto& x = *top[i];
+			fmt::append(addrs, " %s, %s 0x%x+0x%x x%u (the first with %s%s), texture cache %s;", vd1_lr::kind_names[std::min<u32>(static_cast<u32>(x.key >> 4) & 0xfu, vd1_lr::k_count - 1)],
+				vd1_lr_slot(static_cast<u8>(x.key >> 8)), static_cast<u32>(x.key >> 32), x.a, x.count, x.c ? "B behind" : "B caught up",
+				x.varied ? fmt::format(", %u others differ in length or cache answer", x.varied) : std::string(), tc_name(x.b));
+		}
+		const std::string unexpl_line = fmt::format("; the unexplained ones (not the self-test's) %llu by slot:%s; the texture cache over their slot at B's moment: "
+			"no section %llu, over part %llu, the whole range inside one %llu (of those a render target or blit destination %llu, flushable %llu, locked %llu), "
+			"not asked %llu; this window's addresses (%u, untallied %llu), the top 8:%s", unexpl, by_slot, bc.tc_none, bc.tc_overlap, bc.tc_inside,
+			bc.tc_target, bc.tc_flushable, bc.tc_locked, bc.tc_unasked, lt.used, lt.untallied, addrs.empty() ? std::string(" none") : addrs);
+		lt.clear();
+
+		std::string first;
+		for (u32 i = 0; i < vd1_lr::g_first_n; ++i)
+		{
+			const auto& f = vd1_lr::g_first[i];
+			fmt::append(first, " [%u] %s, %s (%s): A 0x%x+0x%x, B 0x%x+0x%x; A posted at stream position %llu with B at %llu (%llu words behind), B "
+				"ran it with A at %llu (%llu words on); hashed event %llu%s;", i + 1, vd1_lr::kind_names[f.kind], vd1_lr_slot(f.id),
+				f.ranges ? "ranges differ" : "bytes differ", f.a_ea, f.a_len, f.b_ea, f.b_len, f.key, f.b_at_a, f.key - f.b_at_a, f.a_head,
+				f.a_head - f.key, f.a_seq, f.forced ? " (the self-test's)" : "");
+		}
+
+		rsx_log.notice("vanillad1: LATEREAD 10s: SP80 mode %u; whole ranges %s (caps: program %u KB, index %u KB, vertex array %u KB, texture %u KB, "
+			"transfer source %u KB; else %u-byte windows); self-test %s%s; stale entries %llu; B's write log too short %llu; ms a second: A %.2f, "
+			"B %.2f%s; the first unexplained differences since mode 4 (clean, or behind with no write of B's own there):%s",
+			vd1_halves::g_mode, vd1_lr_budget(), vd1_lr::cap_program >> 10, vd1_lr::cap_index >> 10, vd1_lr::cap_vertex >> 10,
+			vd1_lr::cap_texture >> 10, vd1_lr::cap_source >> 10, vd1_lr::win, test, kinds, bc.stale, bc.wlog_short, static_cast<f64>(a.tsc) * ms,
+			static_cast<f64>(bc.tsc) * ms, unexpl_line, first.empty() ? std::string(" none") : first);
 	}
 
 	void thread::cpu_task()
@@ -1051,6 +2168,20 @@ namespace rsx
 		while (Emu.IsReady())
 		{
 			Emu.WaitReady();
+		}
+
+		// vanillad1: X548.3 (the lead): the split's boot line, once when the RSX thread starts, whatever SP80 is: which split
+		// source this exe carries, SP80 at the start, the compile-time switches (VD1_NOINSTR: "not defined" in a source without
+		// the V1 guards), and whether the threaded modes may run (refused under accurate reservation access)
+		{
+#ifdef VD1_NOINSTR
+			const std::string vd1_noinstr = std::to_string(VD1_NOINSTR);
+#else
+			const std::string vd1_noinstr = "not defined";
+#endif
+			rsx_log.notice("vanillad1: X548.3 split: T2 review fixes; SP80 %u at the start; VD1_NOSPLIT %d, VD1_NOINSTR %s as compiled; "
+				"accurate RSX reservation access %s (modes 3-4 %s)", vd1::live(vd1::lf::SP80), VD1_NOSPLIT, vd1_noinstr,
+				g_cfg.core.rsx_accurate_res_access ? "on" : "off", g_cfg.core.rsx_accurate_res_access ? "refused" : "allowed");
 		}
 
 		do
@@ -1066,15 +2197,31 @@ namespace rsx
 
 	void thread::cpu_wait(bs_t<cpu_flag> old)
 	{
+		vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the local task below is back-half work (mode 1 only)
+		// vanillad1: X548.3 T2 cut: mode 2: the sync above builds no ticket for A's carry alone; the thread waits here, so a GET
+		// A recorded goes to the guest now (a stop record; one test with SP80=0)
+		vd1_s2::stop_get('C');
+
 		if (external_interrupt_lock)
 		{
-			wait_pause();
+			if (vd1_halves::threaded()) [[unlikely]]
+			{
+				// vanillad1: X548.3 T2: modes 3-4: the ack only with A parked and the stream run (else the caller asks again; B does
+				// not take the stream here: this thread is held by check_state)
+				vd1_b_try_pause();
+			}
+			else
+			{
+				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
+				wait_pause();
+			}
 		}
 
 		if ((state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause)
 		{
 			// Wait 16ms during emulation pause. This reduces cpu load while still giving us the chance to render overlays.
 			do_local_task(rsx::FIFO::state::paused);
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_emu_pause, rsx::vd1_wait::m_sleep); // vanillad1: X548.1 instruments
 			thread_ctrl::wait_on(state, old, 16000);
 		}
 		else
@@ -1116,6 +2263,9 @@ namespace rsx
 
 	void thread::on_task()
 	{
+		rsx::vd1_wait::tl_rsx = true; // vanillad1: X548.1 instruments: FRAME / RSXWAIT / TEXTIME count on this thread only
+		vd1_halves::tl_role = vd1_halves::role_b; // vanillad1: X548.3 T2: this thread is B in modes 3-4 (read only there)
+
 		g_tls_log_prefix = []
 		{
 			const auto rsx = get_current_renderer();
@@ -1313,7 +2463,11 @@ namespace rsx
 			// Wait for external pause events
 			if (external_interrupt_lock)
 			{
-				wait_pause();
+				// vanillad1: X548.3 T2 cut: mode 2: a GET A recorded goes to the guest before the thread pauses (t1_review.md finding
+				// 7's window: the pausing thread may read ctrl->get; a stop record, between two commands; nothing with SP80=0)
+				vd1_s2::stop_get('P');
+
+				{ rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); wait_pause(); } // vanillad1: X548.1 instruments
 
 				if (!rsx_thread_running)
 				{
@@ -1324,7 +2478,8 @@ namespace rsx
 			// Note a possible rollback address
 			if (sync_point_request && !in_begin_end)
 			{
-				restore_point = ctrl->get;
+				// vanillad1: X548.3 T1: mode 2 publishes GET late (B, from the next ticket's carry): A's own position is the rollback
+				restore_point = vd1_ev::t1() ? fifo_ctrl->get_pos() : +ctrl->get;
 				saved_fifo_ret = fifo_ret_addr;
 				sync_point_request.release(false);
 			}
@@ -1334,6 +2489,37 @@ namespace rsx
 			// If something is going on in the backend that requires an update, set the interrupt bit explicitly.
 			if ((m_cycles_counter++ & 63) == 0 || m_eng_interrupt_mask)
 			{
+				// vanillad1: X548.1 instruments: while an idle wait is open, this block is work taken out of it
+				rsx::vd1_wait::local_scope vd1_local;
+
+				// vanillad1: X548.3 S2.1: the local task (flush requests, async flips, the zcull unit) is back-half work: the
+				// command side's writes since the last sync point go first (mode 1 only; one branch with SP80=0)
+				// vanillad1: X548.3 T1: loop_point in place of that sync: also the switch into / out of mode 2 (made here, between
+				// two commands, never inside a handler) and mode 2's B draw flag check (vd1_split.h); with SP80=0 and SP66=0 two
+				// loads and a branch
+				if (vd1_s2::loop_due()) [[unlikely]]
+				{
+					vd1_s2::loop_point(in_begin_end, ctrl ? +ctrl->get : 0u);
+
+					// vanillad1: X548.3 T2: switched into modes 3-4 just now (SP80=3 / 4): A runs the FIFO on its own thread from here;
+					// this thread is B (vd1_b_run returns when the mode leaves 3-4, or the thread stops)
+					if (vd1_halves::threaded()) [[unlikely]]
+					{
+						vd1_b_run();
+
+						// vanillad1: X548.3 T2 review finding 4: B left after a pause with the context gone (A joined, mode 0): as
+						// stock's return after its pause above
+						if (!rsx_thread_running)
+						{
+							return;
+						}
+						continue;
+					}
+				}
+
+				// vanillad1: X548.3 T1: B's own work (mode 2's net counts back-half reads outside it; one branch otherwise)
+				const vd1_halves::b_scope vd1_bs;
+
 				// Execute backend-local tasks first
 				{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_local); do_local_task(performance_counters.state); } // vanillad1: RSX timers (P3)
 
@@ -1353,6 +2539,8 @@ namespace rsx
 
 	void thread::on_exit()
 	{
+		vd1_b_shutdown(); // vanillad1: X548.3 T2: A's thread leaves first (nothing if it never ran)
+
 		if (zcull_ctrl)
 		{
 			zcull_ctrl->sync(this);
@@ -1421,7 +2609,7 @@ namespace rsx
 
 		if (state != FIFO::state::lock_wait)
 		{
-			if (!in_begin_end && atomic_storage<u32>::load(m_invalidated_memory_range.end) != 0)
+			if (!vd1_b_in_draw() && atomic_storage<u32>::load(m_invalidated_memory_range.end) != 0) // vanillad1: X548.3 T2: B's flag in modes 3-4
 			{
 				std::lock_guard lock(m_mtx_task);
 
@@ -1431,7 +2619,8 @@ namespace rsx
 				}
 			}
 
-			if (m_eng_interrupt_mask & rsx::dma_control_interrupt && !is_stopped())
+			// vanillad1: X548.3 T2: modes 3-4: the FIFO reset is A's (run_FIFO's mode-3 block on A, after a fence); the bit stays for A
+			if (m_eng_interrupt_mask & rsx::dma_control_interrupt && !is_stopped() && !vd1_halves::threaded())
 			{
 				if (const u64 get_put = new_get_put.exchange(u64{umax});
 					get_put != umax)
@@ -1464,19 +2653,20 @@ namespace rsx
 
 	std::array<u32, 4> thread::get_color_surface_addresses() const
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 offset_color[] =
 		{
-			rsx::method_registers.surface_offset(0),
-			rsx::method_registers.surface_offset(1),
-			rsx::method_registers.surface_offset(2),
-			rsx::method_registers.surface_offset(3),
+			regs.surface_offset(0),
+			regs.surface_offset(1),
+			regs.surface_offset(2),
+			regs.surface_offset(3),
 		};
 		u32 context_dma_color[] =
 		{
-			rsx::method_registers.surface_dma(0),
-			rsx::method_registers.surface_dma(1),
-			rsx::method_registers.surface_dma(2),
-			rsx::method_registers.surface_dma(3),
+			regs.surface_dma(0),
+			regs.surface_dma(1),
+			regs.surface_dma(2),
+			regs.surface_dma(3),
 		};
 		return
 		{
@@ -1489,18 +2679,20 @@ namespace rsx
 
 	u32 thread::get_zeta_surface_address() const
 	{
-		u32 m_context_dma_z = rsx::method_registers.surface_z_dma();
-		u32 offset_zeta = rsx::method_registers.surface_z_offset();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		u32 m_context_dma_z = regs.surface_z_dma();
+		u32 offset_zeta = regs.surface_z_offset();
 		return rsx::get_address(offset_zeta, m_context_dma_z);
 	}
 
 	void thread::get_framebuffer_layout(rsx::framebuffer_creation_context context, framebuffer_layout &layout)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		layout = {};
 
 		layout.ignore_change = true;
-		layout.width = rsx::method_registers.surface_clip_width();
-		layout.height = rsx::method_registers.surface_clip_height();
+		layout.width = regs.surface_clip_width();
+		layout.height = regs.surface_clip_height();
 
 		m_graphics_state.clear(rsx::rtt_config_contested | rsx::rtt_config_valid);
 		m_current_framebuffer_context = context;
@@ -1524,51 +2716,51 @@ namespace rsx
 			return;
 		}
 
-		//const u16 clip_x = rsx::method_registers.surface_clip_origin_x();
-		//const u16 clip_y = rsx::method_registers.surface_clip_origin_y();
+		//const u16 clip_x = regs.surface_clip_origin_x();
+		//const u16 clip_y = regs.surface_clip_origin_y();
 
 		layout.color_addresses = get_color_surface_addresses();
 		layout.zeta_address = get_zeta_surface_address();
-		layout.zeta_pitch = rsx::method_registers.surface_z_pitch();
+		layout.zeta_pitch = regs.surface_z_pitch();
 		layout.color_pitch =
 		{
-			rsx::method_registers.surface_pitch(0),
-			rsx::method_registers.surface_pitch(1),
-			rsx::method_registers.surface_pitch(2),
-			rsx::method_registers.surface_pitch(3),
+			regs.surface_pitch(0),
+			regs.surface_pitch(1),
+			regs.surface_pitch(2),
+			regs.surface_pitch(3),
 		};
 
-		layout.color_format = rsx::method_registers.surface_color();
-		layout.depth_format = rsx::method_registers.surface_depth_fmt();
-		layout.target = rsx::method_registers.surface_color_target();
+		layout.color_format = regs.surface_color();
+		layout.depth_format = regs.surface_depth_fmt();
+		layout.target = regs.surface_color_target();
 
 		const auto mrt_buffers = rsx::utility::get_rtt_indexes(layout.target);
-		const auto aa_mode = rsx::method_registers.surface_antialias();
+		const auto aa_mode = regs.surface_antialias();
 		const u32 aa_factor_u = (aa_mode == rsx::surface_antialiasing::center_1_sample) ? 1 : 2;
 		const u32 aa_factor_v = (aa_mode == rsx::surface_antialiasing::center_1_sample || aa_mode == rsx::surface_antialiasing::diagonal_centered_2_samples) ? 1 : 2;
 		const u8 sample_count = get_format_sample_count(aa_mode);
 
 		const auto depth_texel_size = get_format_block_size_in_bytes(layout.depth_format) * aa_factor_u;
 		const auto color_texel_size = get_format_block_size_in_bytes(layout.color_format) * aa_factor_u;
-		const bool stencil_test_enabled = is_depth_stencil_format(layout.depth_format) && rsx::method_registers.stencil_test_enabled();
-		const bool depth_test_enabled = rsx::method_registers.depth_test_enabled();
+		const bool stencil_test_enabled = is_depth_stencil_format(layout.depth_format) && regs.stencil_test_enabled();
+		const bool depth_test_enabled = regs.depth_test_enabled();
 
 		// Check write masks
-		layout.zeta_write_enabled = (depth_test_enabled && rsx::method_registers.depth_write_enabled());
+		layout.zeta_write_enabled = (depth_test_enabled && regs.depth_write_enabled());
 		if (!layout.zeta_write_enabled && stencil_test_enabled)
 		{
 			// Check if stencil data is modified
-			auto mask = rsx::method_registers.stencil_mask();
-			bool active_write_op = (rsx::method_registers.stencil_op_zpass() != rsx::stencil_op::keep ||
-				rsx::method_registers.stencil_op_fail() != rsx::stencil_op::keep ||
-				rsx::method_registers.stencil_op_zfail() != rsx::stencil_op::keep);
+			auto mask = regs.stencil_mask();
+			bool active_write_op = (regs.stencil_op_zpass() != rsx::stencil_op::keep ||
+				regs.stencil_op_fail() != rsx::stencil_op::keep ||
+				regs.stencil_op_zfail() != rsx::stencil_op::keep);
 
-			if ((!mask || !active_write_op) && rsx::method_registers.two_sided_stencil_test_enabled())
+			if ((!mask || !active_write_op) && regs.two_sided_stencil_test_enabled())
 			{
-				mask |= rsx::method_registers.back_stencil_mask();
-				active_write_op |= (rsx::method_registers.back_stencil_op_zpass() != rsx::stencil_op::keep ||
-					rsx::method_registers.back_stencil_op_fail() != rsx::stencil_op::keep ||
-					rsx::method_registers.back_stencil_op_zfail() != rsx::stencil_op::keep);
+				mask |= regs.back_stencil_mask();
+				active_write_op |= (regs.back_stencil_op_zpass() != rsx::stencil_op::keep ||
+					regs.back_stencil_op_fail() != rsx::stencil_op::keep ||
+					regs.back_stencil_op_zfail() != rsx::stencil_op::keep);
 			}
 
 			layout.zeta_write_enabled = (mask && active_write_op);
@@ -1578,7 +2770,7 @@ namespace rsx
 		bool color_write_enabled = false;
 		for (uint i = 0; i < mrt_buffers.size(); ++i)
 		{
-			if (rsx::method_registers.color_write_enabled(i))
+			if (regs.color_write_enabled(i))
 			{
 				const auto real_index = mrt_buffers[i];
 				layout.color_write_enabled[real_index] = true;
@@ -1608,10 +2800,10 @@ namespace rsx
 				{
 					depth_buffer_unused = true;
 				}
-				else if (!rsx::method_registers.depth_write_enabled())
+				else if (!regs.depth_write_enabled())
 				{
 					// Depth test is enabled but depth write is disabled
-					switch (rsx::method_registers.depth_func())
+					switch (regs.depth_func())
 					{
 					default:
 						break;
@@ -1627,8 +2819,8 @@ namespace rsx
 				{
 					// Check if depth bounds is active. Depth bounds test does NOT need depth test to be enabled to access the Z buffer
 					// Bind Z buffer in read mode for bounds check in this case
-					if (rsx::method_registers.depth_bounds_test_enabled() &&
-						(rsx::method_registers.depth_bounds_min() > 0.f || rsx::method_registers.depth_bounds_max() < 1.f))
+					if (regs.depth_bounds_test_enabled() &&
+						(regs.depth_bounds_min() > 0.f || regs.depth_bounds_max() < 1.f))
 					{
 						depth_buffer_unused = false;
 					}
@@ -1650,7 +2842,7 @@ namespace rsx
 		u32 minimum_color_pitch = 64u;
 		u32 minimum_zeta_pitch = 64u;
 
-		switch (layout.raster_type = rsx::method_registers.surface_type())
+		switch (layout.raster_type = regs.surface_type())
 		{
 		default:
 			rsx_log.error("Unknown raster mode 0x%x", static_cast<u32>(layout.raster_type));
@@ -1666,7 +2858,7 @@ namespace rsx
 		{
 			// Well, this is a write operation either way (clearing or drawing)
 			// We can deduce a minimum pitch for which this operation is guaranteed to require by checking for the lesser of scissor or clip
-			const u32 write_limit_x = std::min<u32>(layout.width, rsx::method_registers.scissor_origin_x() + rsx::method_registers.scissor_width());
+			const u32 write_limit_x = std::min<u32>(layout.width, regs.scissor_origin_x() + regs.scissor_width());
 
 			minimum_color_pitch = color_texel_size * write_limit_x;
 			minimum_zeta_pitch = depth_texel_size * write_limit_x;
@@ -1837,17 +3029,17 @@ namespace rsx
 		m_graphics_state.set(rsx::rtt_config_valid);
 
 		// Window (raster) offsets
-		const auto window_offset_x = rsx::method_registers.window_offset_x();
-		const auto window_offset_y = rsx::method_registers.window_offset_y();
-		const auto window_clip_width = rsx::method_registers.window_clip_horizontal();
-		const auto window_clip_height = rsx::method_registers.window_clip_vertical();
+		const auto window_offset_x = regs.window_offset_x();
+		const auto window_offset_y = regs.window_offset_y();
+		const auto window_clip_width = regs.window_clip_horizontal();
+		const auto window_clip_height = regs.window_clip_vertical();
 
 		if (window_offset_x || window_offset_y)
 		{
 			// Window offset is what affects the raster position!
 			// Tested with Turbo: Super stunt squad that only changes the window offset to declare new framebuffers
 			// Sampling behavior clearly indicates the addresses are expected to have changed
-			if (auto clip_type = rsx::method_registers.window_clip_type())
+			if (auto clip_type = regs.window_clip_type())
 				rsx_log.error("Unknown window clip type 0x%X", clip_type);
 
 			for (const auto &index : rsx::utility::get_rtt_indexes(layout.target))
@@ -1922,6 +3114,7 @@ namespace rsx
 
 	void thread::on_framebuffer_options_changed(u32 opt)
 	{
+		const rsx_state& vd1_r = vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4 (exec_fb_options runs on B); the global before
 		if (m_graphics_state & rsx::rtt_config_dirty)
 		{
 			// Nothing to do
@@ -1944,28 +3137,28 @@ namespace rsx
 
 		auto evaluate_depth_buffer_state = [&]()
 		{
-			const bool zeta_write_en = (rsx::method_registers.depth_test_enabled() && rsx::method_registers.depth_write_enabled());
+			const bool zeta_write_en = (vd1_r.depth_test_enabled() && vd1_r.depth_write_enabled());
 			set_zeta_write_enabled(zeta_write_en);
 		};
 
 		auto evaluate_stencil_buffer_state = [&]()
 		{
 			if (!m_framebuffer_layout.zeta_write_enabled &&
-				rsx::method_registers.stencil_test_enabled() &&
+				vd1_r.stencil_test_enabled() &&
 				is_depth_stencil_format(m_framebuffer_layout.depth_format))
 			{
 				// Check if stencil data is modified
-				auto mask = rsx::method_registers.stencil_mask();
-				bool active_write_op = (rsx::method_registers.stencil_op_zpass() != rsx::stencil_op::keep ||
-					rsx::method_registers.stencil_op_fail() != rsx::stencil_op::keep ||
-					rsx::method_registers.stencil_op_zfail() != rsx::stencil_op::keep);
+				auto mask = vd1_r.stencil_mask();
+				bool active_write_op = (vd1_r.stencil_op_zpass() != rsx::stencil_op::keep ||
+					vd1_r.stencil_op_fail() != rsx::stencil_op::keep ||
+					vd1_r.stencil_op_zfail() != rsx::stencil_op::keep);
 
-				if ((!mask || !active_write_op) && rsx::method_registers.two_sided_stencil_test_enabled())
+				if ((!mask || !active_write_op) && vd1_r.two_sided_stencil_test_enabled())
 				{
-					mask |= rsx::method_registers.back_stencil_mask();
-					active_write_op |= (rsx::method_registers.back_stencil_op_zpass() != rsx::stencil_op::keep ||
-						rsx::method_registers.back_stencil_op_fail() != rsx::stencil_op::keep ||
-						rsx::method_registers.back_stencil_op_zfail() != rsx::stencil_op::keep);
+					mask |= vd1_r.back_stencil_mask();
+					active_write_op |= (vd1_r.back_stencil_op_zpass() != rsx::stencil_op::keep ||
+						vd1_r.back_stencil_op_fail() != rsx::stencil_op::keep ||
+						vd1_r.back_stencil_op_zfail() != rsx::stencil_op::keep);
 				}
 
 				set_zeta_write_enabled(mask && active_write_op);
@@ -1979,7 +3172,7 @@ namespace rsx
 
 			for (uint i = 0; i < mrt_buffers.size(); ++i)
 			{
-				if (REGS(m_ctx)->color_write_enabled(i))
+				if (vd1_r.color_write_enabled(i))
 				{
 					const auto real_index = mrt_buffers[i];
 					m_framebuffer_layout.color_write_enabled[real_index] = true;
@@ -2001,14 +3194,14 @@ namespace rsx
 
 			// Check if depth read/write is enabled
 			if (m_framebuffer_layout.zeta_write_enabled ||
-				rsx::method_registers.depth_test_enabled())
+				vd1_r.depth_test_enabled())
 			{
 				return true;
 			}
 
 			// Check if stencil read is enabled
 			if (is_depth_stencil_format(m_framebuffer_layout.depth_format) &&
-				rsx::method_registers.stencil_test_enabled())
+				vd1_r.stencil_test_enabled())
 			{
 				return true;
 			}
@@ -2088,12 +3281,13 @@ namespace rsx
 
 	void thread::on_framebuffer_layout_updated()
 	{
+		const rsx_state& vd1_r = vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4 (exec_fb_options runs on B); the global before
 		if (m_graphics_state.test(rsx::fragment_program_state_dirty))
 		{
 			return;
 		}
 
-		const auto target = REGS(m_ctx)->surface_color_target();
+		const auto target = vd1_r.surface_color_target();
 		if (rsx::utility::get_mrt_buffers_count(target) == current_fragment_program.mrt_buffers_count)
 		{
 			return;
@@ -2117,17 +3311,18 @@ namespace rsx
 
 		u16 x1, x2, y1, y2;
 
-		u16 scissor_x = rsx::method_registers.scissor_origin_x();
-		u16 scissor_w = rsx::method_registers.scissor_width();
-		u16 scissor_y = rsx::method_registers.scissor_origin_y();
-		u16 scissor_h = rsx::method_registers.scissor_height();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		u16 scissor_x = regs.scissor_origin_x();
+		u16 scissor_w = regs.scissor_width();
+		u16 scissor_y = regs.scissor_origin_y();
+		u16 scissor_h = regs.scissor_height();
 
 		if (clip_viewport)
 		{
-			u16 raster_x = rsx::method_registers.viewport_origin_x();
-			u16 raster_w = rsx::method_registers.viewport_width();
-			u16 raster_y = rsx::method_registers.viewport_origin_y();
-			u16 raster_h = rsx::method_registers.viewport_height();
+			u16 raster_x = regs.viewport_origin_x();
+			u16 raster_w = regs.viewport_width();
+			u16 raster_y = regs.viewport_origin_y();
+			u16 raster_h = regs.viewport_height();
 
 			// Get the minimum area between these two
 			x1 = std::max(scissor_x, raster_x);
@@ -2147,8 +3342,8 @@ namespace rsx
 
 		if (x2 <= x1 ||
 			y2 <= y1 ||
-			x1 >= rsx::method_registers.window_clip_horizontal() ||
-			y1 >= rsx::method_registers.window_clip_vertical())
+			x1 >= regs.window_clip_horizontal() ||
+			y1 >= regs.window_clip_vertical())
 		{
 			m_graphics_state |= rsx::pipeline_state::scissor_setup_invalid;
 			m_graphics_state.clear(rsx::rtt_config_valid);
@@ -2169,6 +3364,7 @@ namespace rsx
 
 	rsx::flags32_t thread::get_fragment_program_export_config()
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
 		u32 expected_ctrl = 0;
 
 		// Programmable blending
@@ -2178,13 +3374,13 @@ namespace rsx
 
 			if (m_graphics_state.test(rsx::pipeline_config_dirty))
 			{
-				evaluate_programmable_blending_state(m_ctx, expected_ctrl);
+				evaluate_programmable_blending_state(vd1_b, expected_ctrl); // vanillad1: X548.3 S1
 			}
 		}
 
 		// Resolve MSAA here if needed
 		if (!!(expected_ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) &&
-			REGS(m_ctx)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
 			backend_config.supports_hw_msaa)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
@@ -2196,21 +3392,21 @@ namespace rsx
 			return expected_ctrl;
 		}
 
-		if (REGS(m_ctx)->current_draw_clause.classify_mode() != primitive_class::polygon)
+		if (REGS(vd1_b)->current_draw_clause.classify_mode() != primitive_class::polygon)
 		{
 			return expected_ctrl;
 		}
 
 		if (m_framebuffer_layout.zeta_address &&
-			REGS(m_ctx)->depth_test_enabled() &&
-			REGS(m_ctx)->depth_func() == rsx::comparison_function::equal)
+			REGS(vd1_b)->depth_test_enabled() &&
+			REGS(vd1_b)->depth_func() == rsx::comparison_function::equal)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE;
 		}
 
 		// Resolve MSAA here if needed
 		if ((expected_ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_ROP_MULTISAMPLED)) == RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE &&
-			REGS(m_ctx)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
 			backend_config.supports_hw_msaa)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
@@ -2229,26 +3425,27 @@ namespace rsx
 	// at a per-frame constant block holding a clock, which RPCS3 compiled as a new program every tick.
 	bool thread::fragment_program_output_is_unused()
 	{
-		const u32 mrt_count = rsx::utility::get_mrt_buffers_count(REGS(m_ctx)->surface_color_target());
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
+		const u32 mrt_count = rsx::utility::get_mrt_buffers_count(REGS(vd1_b)->surface_color_target());
 		for (u32 i = 0; i < mrt_count; ++i)
 		{
-			if (REGS(m_ctx)->color_mask_r(i) || REGS(m_ctx)->color_mask_g(i) || REGS(m_ctx)->color_mask_b(i) || REGS(m_ctx)->color_mask_a(i))
+			if (REGS(vd1_b)->color_mask_r(i) || REGS(vd1_b)->color_mask_g(i) || REGS(vd1_b)->color_mask_b(i) || REGS(vd1_b)->color_mask_a(i))
 			{
 				return false;
 			}
 		}
 
-		if ((REGS(m_ctx)->shader_control() & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL)) ||
-			REGS(m_ctx)->alpha_test_enabled() ||
-			REGS(m_ctx)->msaa_alpha_to_coverage_enabled() ||
-			REGS(m_ctx)->polygon_stipple_enabled())
+		if ((REGS(vd1_b)->shader_control() & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL)) ||
+			REGS(vd1_b)->alpha_test_enabled() ||
+			REGS(vd1_b)->msaa_alpha_to_coverage_enabled() ||
+			REGS(vd1_b)->polygon_stipple_enabled())
 		{
 			return false;
 		}
 
 		for (u32 textures_ref = m_fp_original_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 		{
-			if ((textures_ref & 1) && REGS(m_ctx)->fragment_textures[i].enabled() && REGS(m_ctx)->fragment_textures[i].alpha_kill_enabled())
+			if ((textures_ref & 1) && REGS(vd1_b)->fragment_textures[i].enabled() && REGS(vd1_b)->fragment_textures[i].alpha_kill_enabled())
 			{
 				return false;
 			}
@@ -2608,7 +3805,8 @@ namespace rsx
 		// Request for update of fragment constants if the program block is invalidated
 		m_graphics_state |= rsx::pipeline_state::fragment_constants_dirty;
 
-		const auto [program_offset, program_location] = method_registers.shader_program_address();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		const auto [program_offset, program_location] = regs.shader_program_address();
 		const auto prev_textures_reference_mask = current_fp_metadata.referenced_textures_mask;
 
 		auto data_ptr = vm::base(rsx::get_address(program_offset, program_location));
@@ -2894,7 +4092,8 @@ namespace rsx
 		// Reload transform constants unconditionally for now
 		m_graphics_state |= rsx::pipeline_state::transform_constants_dirty;
 
-		const u32 transform_program_start = rsx::method_registers.transform_program_start();
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
+		const u32 transform_program_start = regs.transform_program_start();
 
 		// vanillad1: X536 PREC: an E20 hit under SP60 swaps the entry's data and jump table in instead of copying them (the jump
 		// table is a std::set: a copy allocates every node). Before anything here touches current_vertex_program's buffers, the
@@ -2928,7 +4127,7 @@ namespace rsx
 			for (auto& e : *s_vd1_vp_cache)
 			{
 				if (e.entry == transform_program_start &&
-					std::memcmp(method_registers.transform_program.data() + (e.base_address * 4), e.raw.data(), e.raw.size() * sizeof(u32)) == 0)
+					std::memcmp(regs.transform_program.data() + (e.base_address * 4), e.raw.data(), e.raw.size() * sizeof(u32)) == 0)
 				{
 					current_vertex_program.base_address = e.base_address;
 					current_vertex_program.entry = e.entry;
@@ -2969,7 +4168,7 @@ namespace rsx
 		{
 			current_vp_metadata = program_hash_util::vertex_program_utils::analyse_vertex_program
 			(
-				method_registers.transform_program.data(),  // Input raw block
+				regs.transform_program.data(),  // Input raw block
 				transform_program_start,                    // Address of entry point
 				current_vertex_program                      // [out] Program object
 			);
@@ -2978,7 +4177,7 @@ namespace rsx
 			{
 				auto& e = (*s_vd1_vp_cache)[s_vd1_vp_next];
 				s_vd1_vp_next = (s_vd1_vp_next + 1) % ::size32(*s_vd1_vp_cache);
-				const u32* raw = method_registers.transform_program.data() + (current_vertex_program.base_address * 4);
+				const u32* raw = regs.transform_program.data() + (current_vertex_program.base_address * 4);
 				e.entry = transform_program_start;
 				e.base_address = current_vertex_program.base_address;
 				e.raw.assign(raw, raw + (current_vp_metadata.ucode_length / sizeof(u32)));
@@ -3067,10 +4266,11 @@ namespace rsx
 
 	void thread::get_current_vertex_program(const std::array<std::unique_ptr<rsx::sampled_image_descriptor_base>, rsx::limits::vertex_textures_count>& sampler_descriptors)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (m_graphics_state.test(rsx::pipeline_state::xform_instancing_state_dirty))
 		{
 			current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			if (regs.current_draw_clause.is_trivial_instanced_draw)
 			{
 				current_vertex_program.ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
 			}
@@ -3087,10 +4287,10 @@ namespace rsx
 		}
 
 		ensure(!m_graphics_state.test(rsx::pipeline_state::vertex_program_ucode_dirty));
-		current_vertex_program.output_mask = rsx::method_registers.vertex_attrib_output_mask();
+		current_vertex_program.output_mask = regs.vertex_attrib_output_mask();
 
 		current_vertex_program.ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
-		if (rsx::method_registers.shade_mode() == rsx::shading_mode::flat &&
+		if (regs.shade_mode() == rsx::shading_mode::flat &&
 			backend_config.supports_last_provoking_vertex)
 		{
 			current_vertex_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
@@ -3100,7 +4300,7 @@ namespace rsx
 		{
 			if (!(textures_ref & 1)) continue;
 
-			const auto &tex = rsx::method_registers.vertex_textures[i];
+			const auto &tex = regs.vertex_textures[i];
 			if (tex.enabled() && (current_vp_metadata.referenced_textures_mask & (1 << i)))
 			{
 				current_vp_texture_state.clear(i);
@@ -3129,46 +4329,47 @@ namespace rsx
 		ensure(!m_graphics_state.test(rsx::pipeline_state::fragment_program_ucode_dirty));
 
 		m_graphics_state.clear(rsx::pipeline_state::fragment_program_dirty);
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
 
 		current_fragment_program.ctrl &= fs_export_config_mask;
-		current_fragment_program.ctrl |= REGS(m_ctx)->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
-		current_fragment_program.texcoord_control_mask = REGS(m_ctx)->texcoord_control_mask();
-		current_fragment_program.two_sided_lighting = REGS(m_ctx)->two_side_light_en();
-		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(m_ctx)->surface_color_target());
+		current_fragment_program.ctrl |= REGS(vd1_b)->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
+		current_fragment_program.texcoord_control_mask = REGS(vd1_b)->texcoord_control_mask();
+		current_fragment_program.two_sided_lighting = REGS(vd1_b)->two_side_light_en();
+		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(vd1_b)->surface_color_target());
 
-		if (REGS(m_ctx)->shade_mode() == rsx::shading_mode::flat &&
+		if (REGS(vd1_b)->shade_mode() == rsx::shading_mode::flat &&
 			backend_config.supports_last_provoking_vertex)
 		{
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
 		}
 
-		if (REGS(m_ctx)->current_draw_clause.classify_mode() == primitive_class::polygon)
+		if (REGS(vd1_b)->current_draw_clause.classify_mode() == primitive_class::polygon)
 		{
 			if (!backend_config.supports_normalized_barycentrics)
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION;
 			}
 
-			if (REGS(m_ctx)->polygon_stipple_enabled())
+			if (REGS(vd1_b)->polygon_stipple_enabled())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_POLYGON_STIPPLE;
 			}
 		}
-		else if (REGS(m_ctx)->point_sprite_enabled() &&
-			REGS(m_ctx)->current_draw_clause.primitive == primitive_type::points)
+		else if (REGS(vd1_b)->point_sprite_enabled() &&
+			REGS(vd1_b)->current_draw_clause.primitive == primitive_type::points)
 		{
 			// Set high word of the control mask to store point sprite control
-			current_fragment_program.texcoord_control_mask |= u32(REGS(m_ctx)->point_sprite_control_mask()) << 16;
+			current_fragment_program.texcoord_control_mask |= u32(REGS(vd1_b)->point_sprite_control_mask()) << 16;
 		}
 
-		if (REGS(m_ctx)->alpha_test_enabled())
+		if (REGS(vd1_b)->alpha_test_enabled())
 		{
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ALPHA_TEST;
 		}
 
-		if (REGS(m_ctx)->msaa_alpha_to_coverage_enabled())
+		if (REGS(vd1_b)->msaa_alpha_to_coverage_enabled())
 		{
-			const bool is_multiple_samples = REGS(m_ctx)->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
+			const bool is_multiple_samples = REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
 			if (!backend_config.supports_hw_a2c || (!is_multiple_samples && !backend_config.supports_hw_a2c_1spp))
 			{
 				// Emulation required
@@ -3177,7 +4378,7 @@ namespace rsx
 		}
 
 		// Check if framebuffer is actually an XRGB format and not a WZYX format
-		switch (REGS(m_ctx)->surface_color())
+		switch (REGS(vd1_b)->surface_color())
 		{
 		case rsx::surface_color_format::w16z16y16x16:
 		case rsx::surface_color_format::w32z32y32x32:
@@ -3188,11 +4389,11 @@ namespace rsx
 			// Integer framebuffer formats. These can support sRGB output as well as some special rules for output quantization.
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER;
 			if (!(current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS) && // Cannot output sRGB from 32-bit registers
-				REGS(m_ctx)->framebuffer_srgb_enabled())
+				REGS(vd1_b)->framebuffer_srgb_enabled())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER;
 			}
-			if (REGS(m_ctx)->surface_is_swizzle_remapped())
+			if (REGS(vd1_b)->surface_is_swizzle_remapped())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP;
 			}
@@ -3206,7 +4407,7 @@ namespace rsx
 		{
 			if (!(textures_ref & 1)) continue;
 
-			auto &tex = REGS(m_ctx)->fragment_textures[i];
+			auto &tex = REGS(vd1_b)->fragment_textures[i];
 			current_fp_texture_state.clear(i);
 
 			if (!tex.enabled() || sampler_descriptors[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED)
@@ -3401,7 +4602,7 @@ namespace rsx
 		if (current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT)
 		{
 			//Check that the depth stage is not disabled
-			if (!REGS(m_ctx)->depth_test_enabled())
+			if (!REGS(vd1_b)->depth_test_enabled())
 			{
 				rsx_log.trace("FS exports depth component but depth test is disabled (INVALID_OPERATION)");
 			}
@@ -3430,7 +4631,7 @@ namespace rsx
 	// depth surface and cyclic state it reads, the two settings)
 	void thread::vd1_prec_fp_inputs(u32* out) const
 	{
-		const auto* r = REGS(m_ctx);
+		const auto* r = REGS(rsx::back_ctx());
 		const bool polygon = r->current_draw_clause.classify_mode() == primitive_class::polygon;
 		const bool points = r->current_draw_clause.primitive == primitive_type::points;
 		out[0] = current_fragment_program.ctrl & fs_export_config_mask;
@@ -3471,6 +4672,7 @@ namespace rsx
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
 		const u32 marks = m_vd1_prec_unit_marks;
 		m_vd1_prec_unit_marks = static_cast<u16>(marks & ~ref); // the units read here; unread units keep their marks
+		const rsx_state* const vd1_r = REGS(rsx::back_ctx()); // vanillad1: X548.3 s2b: taken once (was once a unit)
 		for (u32 i = 0; i < 16; i++)
 		{
 			if (!(ref & (1u << i)))
@@ -3493,7 +4695,7 @@ namespace rsx
 			// FILTER: min / mag filter). OFFSET, IMAGE_RECT, BORDER_COLOR and CONTROL3 stay 0: nothing the record keys or stores reads
 			// them (what the texture's address and size change reaches the function through the descriptor, below). An identity
 			// per sampling set-up, not per texture.
-			std::memcpy(&in.regs[1], &REGS(m_ctx)->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
+			std::memcpy(&in.regs[1], &vd1_r->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
 			in.unit = i;
 			if (const auto* d = fs_sampler_state[i].get())
 			{
@@ -3574,10 +4776,11 @@ namespace rsx
 	u16 thread::vd1_prec_fp_written_mask() const
 	{
 		u16 mask = 0;
+		const rsx_state* const vd1_r = REGS(rsx::back_ctx()); // vanillad1: X548.3 s2b: taken once (was once a unit)
 		for (u32 ref = current_fp_metadata.referenced_textures_mask, i = 0; ref; ref >>= 1, ++i)
 		{
 			if (!(ref & 1)) continue;
-			if (!REGS(m_ctx)->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
+			if (!vd1_r->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
 			mask |= static_cast<u16>(1u << i);
 		}
 		return mask;
@@ -3588,13 +4791,14 @@ namespace rsx
 	// state: not keyed, the record is not used).
 	bool thread::vd1_prec_vp_post(u32* out) const
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 ctrl = current_vertex_program.ctrl;
 		u32 out_mask = current_vertex_program.output_mask;
 		auto ts = current_vertex_program.texture_state;
 		if (m_graphics_state.load() & rsx::pipeline_state::xform_instancing_state_dirty)
 		{
 			ctrl &= ~RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
-			if (rsx::method_registers.current_draw_clause.is_trivial_instanced_draw)
+			if (regs.current_draw_clause.is_trivial_instanced_draw)
 			{
 				ctrl |= RSX_SHADER_CONTROL_INSTANCED_CONSTANTS;
 			}
@@ -3605,9 +4809,9 @@ namespace rsx
 			{
 				return false;
 			}
-			out_mask = rsx::method_registers.vertex_attrib_output_mask();
+			out_mask = regs.vertex_attrib_output_mask();
 			ctrl &= ~RSX_SHADER_CONTROL_FLAT_SHADING;
-			if (rsx::method_registers.shade_mode() == rsx::shading_mode::flat && backend_config.supports_last_provoking_vertex)
+			if (regs.shade_mode() == rsx::shading_mode::flat && backend_config.supports_last_provoking_vertex)
 			{
 				ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
 			}
@@ -3628,7 +4832,7 @@ namespace rsx
 			return false;
 		}
 
-		const auto [shader_offset, shader_dma] = rsx::method_registers.shader_program_address();
+		const auto [shader_offset, shader_dma] = vd1_halves::b_file().shader_program_address(); // vanillad1: X548.3 T2: B's file in modes 3-4
 		if ((dst_dma & CELL_GCM_LOCATION_MAIN) != shader_dma)
 		{
 			// Shader not loaded in XDR memory
@@ -3656,7 +4860,16 @@ namespace rsx
 		// Every unit marked, so PREC's next record step compares them all (stock relies on the flip's m_samplers_dirty here).
 		m_vd1_prec_unit_marks = 0xffff;
 		check_zcull_status(false);
-		nv4097::set_render_mode(m_ctx, 0, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
+		if (vd1_halves::posting()) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4
+		{
+			// vanillad1: X548.3 T1: mode 2 (HLE flip_command's reset, cold): the bound handler is mode 2's twin, which posts the
+			// render mode as an event (the stock handler would call the back half outside the executor)
+			rsx::methods[NV4097_SET_RENDER_ENABLE](m_ctx, NV4097_SET_RENDER_ENABLE, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
+		}
+		else
+		{
+			nv4097::set_render_mode(m_ctx, 0, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
+		}
 		m_graphics_state |= pipeline_state::all_dirty;
 	}
 
@@ -3675,12 +4888,13 @@ namespace rsx
 
 	std::pair<u32, u32> thread::calculate_memory_requirements(const vertex_input_layout& layout, u32 first_vertex, u32 vertex_count)
 	{
+		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		u32 persistent_memory_size = 0;
 		u32 volatile_memory_size = 0;
 
 		volatile_memory_size += ::size32(layout.referenced_registers) * 16u;
 
-		if (rsx::method_registers.current_draw_clause.command == rsx::draw_command::inlined_array)
+		if (regs.current_draw_clause.command == rsx::draw_command::inlined_array)
 		{
 			for (const auto &block : layout.interleaved_blocks)
 			{
@@ -3691,7 +4905,7 @@ namespace rsx
 		{
 			//NOTE: Immediate commands can be index array only or both index array and vertex data
 			//Check both - but only check volatile blocks if immediate_draw flag is set
-			if (rsx::method_registers.current_draw_clause.is_immediate_draw)
+			if (regs.current_draw_clause.is_immediate_draw)
 			{
 				for (const auto &info : layout.volatile_blocks)
 				{
@@ -3822,6 +5036,10 @@ namespace rsx
 
 	void thread::flip(const display_flip_info_t& info)
 	{
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::flip); // vanillad1: X548.3 S1
+		vd1_s2::on_flip(vd1_b_in_draw()); // vanillad1: X548.3 S2.1: SP80's switch (a live read a flip) and mode 1's flip work (T2: B's flag in modes 3-4)
+		rsx::vd1_wait::refresh_xc(); // vanillad1: X548.3 s2b: the census split's gate; s2c: RSXWAIT's bool (SP62=1), one live read a flip
+
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
 
 		if (async_flip_requested & flip_request::any)
@@ -3842,6 +5060,8 @@ namespace rsx
 			performance_counters.sampled_frames++;
 
 			vd1_dly_on_flip(); // vanillad1: X527 DLYRSX / DLYGPU
+			rsx::vd1_wait::on_flip(); // vanillad1: X548.1 instruments: FRAME 5s (always on), RSXWAIT 10s (SP62=1)
+			rsx::vd1_textime::on_flip(); // vanillad1: X548.1 instruments: TEXTIME 10s (SP65=1)
 
 			if (m_pause_after_x_flips && m_pause_after_x_flips-- == 1)
 			{
@@ -3854,9 +5074,10 @@ namespace rsx
 
 	void thread::check_zcull_status(bool framebuffer_swap)
 	{
-		const bool zcull_rendering_enabled = !!method_registers.registers[NV4097_SET_ZCULL_EN];
-		const bool zcull_stats_enabled = !!method_registers.registers[NV4097_SET_ZCULL_STATS_ENABLE];
-		const bool zcull_pixel_cnt_enabled = !!method_registers.registers[NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE];
+		const rsx_state& vd1_r = vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4, the global before
+		const bool zcull_rendering_enabled = !!vd1_r.registers[NV4097_SET_ZCULL_EN];
+		const bool zcull_stats_enabled = !!vd1_r.registers[NV4097_SET_ZCULL_STATS_ENABLE];
+		const bool zcull_pixel_cnt_enabled = !!vd1_r.registers[NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE];
 
 		if (framebuffer_swap)
 		{
@@ -3870,7 +5091,7 @@ namespace rsx
 				{
 					if (zcull.bound &&
 						rsx::to_surface_depth_format(zcull.zFormat) == m_depth_surface_info.depth_format &&
-						rsx::to_surface_antialiasing(zcull.aaFormat) == rsx::method_registers.surface_antialias())
+						rsx::to_surface_antialiasing(zcull.aaFormat) == vd1_r.surface_antialias())
 					{
 						const u32 rsx_address = rsx::get_address(zcull.offset, CELL_GCM_LOCATION_LOCAL);
 						if (rsx_address == zeta_address)
@@ -4092,6 +5313,13 @@ namespace rsx
 
 	void thread::recover_fifo(std::source_location src_loc)
 	{
+		// vanillad1: X548.3 T2 (modes 3-4, on A; q2: recovery is A's, only after B drained): A stops until B ran everything A
+		// posted before it moves its read position back
+		if (vd1_halves::threaded() && vd1_at::is_a()) [[unlikely]]
+		{
+			vd1_at::fence('V', false); // vd1_athread.h: 'V' recovery
+		}
+
 		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
 
 		const u64 current_time = get_system_time();
@@ -4124,10 +5352,33 @@ namespace rsx
 		std::this_thread::sleep_for(2ms);
 		fifo_ctrl->abort();
 
-		if (std::exchange(in_begin_end, false) && !rsx::method_registers.current_draw_clause.empty())
+		// vanillad1: X548.3 T2 cut: A's flag read and cleared as stock's exchange did (vd1_was), so mode 2 can tell B's flag
+		const bool vd1_was = std::exchange(in_begin_end, false);
+		if (vd1_was && !rsx::method_registers.current_draw_clause.empty())
 		{
-			execute_nop_draw();
-			rsx::thread::end();
+			// vanillad1: X548.3 S2.1: the open clause goes to B (abort draw); the command side replays its barriers after
+			const u32 vd1_b = vd1_halves::g_mode;
+			if (vd1_b >= vd1_ev::mode_t1) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4
+			{
+				// vanillad1: X548.3 T1: mode 2: the nop draw and the end are B's, run by the executor from the ticket (exec_b)
+				vd1_s2::post_b(vd1_ticket::event::abort_draw);
+				// vanillad1: X548.3 T2 review finding 6: B's end() for the abort clears the push buffers, as at a drawn END: A's next
+				// clause fences at its first append again (false always in mode 2: only mode 3 sets it)
+				vd1_ev::g_a.push_used = false;
+			}
+			else
+			{
+				vd1_s2::sync(vd1_ticket::event::abort_draw, true);
+				execute_nop_draw();
+				rsx::thread::end();
+			}
+			if (vd1_b) [[unlikely]] vd1_s2::after_draw(m_ctx);
+		}
+		else if (vd1_was && vd1_halves::posting()) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4
+		{
+			// vanillad1: X548.3 T2 cut: an open draw with an empty clause: A's flag went down with no draw for B (stock calls no
+			// end), so B's flag follows it by the draw_flag event, as A's empty END posts it (B's flag stayed up here in T1)
+			vd1_s2::post(vd1_ticket::event::draw_flag, vd1_ev::draw_flag_t{ 0 });
 		}
 
 		recovered_fifo_cmds_history.push({fifo_ctrl->last_cmd(), current_time});
@@ -4280,6 +5531,7 @@ namespace rsx
 
 	void thread::on_notify_memory_mapped(u32 address, u32 size)
 	{
+		rsx::vd1_wait::site_tag vd1_st("map"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 		// In the case where an unmap is followed shortly after by a remap of the same address space
 		// we must block until RSX has invalidated the memory
 		// or lock m_mtx_task and do it ourselves
@@ -4303,6 +5555,7 @@ namespace rsx
 
 	void thread::on_notify_pre_memory_unmapped(u32 address, u32 size, std::vector<std::pair<u64, u64>>& event_data)
 	{
+		rsx::vd1_wait::site_tag vd1_st("unmap"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 		// Always flush MM if memory mapping is going to change.
 		rsx::mm_flush();
 
@@ -4447,9 +5700,19 @@ namespace rsx
 	{
 		external_interrupt_lock++;
 
+		// vanillad1: X548.3 T2 review finding 12: modes 3-4: the wait from this request to B's ack is timed (A's stops line);
+		// one load in the other modes (a pause is rare: iomap, unmap, the FIFO set)
+		const bool vd1_timed = vd1_halves::threaded();
+		const u64 vd1_t0 = vd1_timed ? utils::get_tsc() : 0;
+
 		while (!external_interrupt_ack && !is_stopped())
 		{
 			utils::pause();
+		}
+
+		if (vd1_timed) [[unlikely]]
+		{
+			vd1_at::note_pause_wait(utils::get_tsc() - vd1_t0);
 		}
 	}
 
@@ -4587,13 +5850,25 @@ namespace rsx
 		m_queued_flip.push(buffer);
 		m_queued_flip.skip_frame = skip_current_frame;
 
+		// vanillad1: X548.3 T1: the flattener is A's (the FIFO reader's): inside mode 2's executor (exec_queue_event, exec_flip_command)
+		// its evaluation is handed to A, which runs it once the executor is done, before the posting handler goes on
+		// (vd1_s2::run_a_tail; nothing between reads the flattener). Elsewhere (and in modes 0 / 1) inline as stock.
+		const bool vd1_defer = is_current_thread() && vd1_s2::defer_a_part(); // t1_review.md finding 2: the RSX thread first (g_exec_depth is its own)
+		const auto vd1_a_part = [](void* self, u32 draws, bool forced_end)
+		{
+			thread* const t = static_cast<thread*>(self);
+			if (forced_end) t->m_flattener.force_disable();
+			else t->m_flattener.evaluate_performance(draws);
+		};
+
 		if (!forced) [[likely]]
 		{
 			if (!g_cfg.video.disable_FIFO_reordering)
 			{
 				// Try to enable FIFO optimizations
 				// Only rarely useful for some games like RE4
-				m_flattener.evaluate_performance(m_frame_stats.draw_calls);
+				if (vd1_defer) [[unlikely]] vd1_s2::set_a_tail(vd1_a_part, this, m_frame_stats.draw_calls, false);
+				else m_flattener.evaluate_performance(m_frame_stats.draw_calls);
 			}
 
 			if (g_cfg.video.frame_skip_enabled)
@@ -4611,7 +5886,8 @@ namespace rsx
 			if (!g_cfg.video.disable_FIFO_reordering)
 			{
 				// Flattener is unusable due to forced random flips
-				m_flattener.force_disable();
+				if (vd1_defer) [[unlikely]] vd1_s2::set_a_tail(vd1_a_part, this, 0, true); // vanillad1: X548.3 T1
+				else m_flattener.force_disable();
 			}
 
 			if (g_cfg.video.frame_skip_enabled)

@@ -25,12 +25,38 @@ namespace vd1
 	X(SP60) \
 	X(SP61) \
 	X(SP63) \
-	X(SP64)
+	X(SP64) \
+	X(SP62) X(SP65) X(SP66) X(SP67) \
+	X(SP80) X(EXPWB) \
+	X(SP70) X(SP74) \
+	X(SP81) \
+	X(SP85) X(SP86)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
 	// vanillad1: X537: SP64 = the audio link counters (lv2/vd1_links.h: 1 count; the lines "links 10s" and "lwm 10s")
 	// (SP62 is not used: build 2's texture part 2 was not built; 134 of the 160 flags used)
+	// vanillad1: X548.3 S1 / X548.1 instruments (appended, the others keep their places): SP62 = RSXWAIT, SP65 = TEXTIME,
+	// SP66 = the draw ticket's check (RSX/vd1_ticket.h: 1 a frame, 2 every event), SP67 = the ticket's counters
+	// vanillad1: X548.3 S2 (appended; X549's p42-x549 takes SP70-SP79, X548 SP80 and up): SP80 = the split's mode (0 inline, the
+	// default: B reads the global, no ticket; 1 copy on one thread: tickets built, carried through the stream, applied to B's own
+	// copy, B reads its copy), EXPWB = the exposure pages' write-back out of the exclusive cache lock (1 use, 2 check)
+	// vanillad1: X548.3 s2c: EXPWB removed in s2c (it gained nothing; the code stays on the branch p41-x548-expwb): a reserved
+	// slot, read by nothing, kept so the flags after it and tools/live.py keep their places
+	// vanillad1: X549 join (appended after X548's, the others keep their places; X549 has SP70-SP79, X548 SP80 and up):
+	// SP70 = SPUOUT, the SPU threads' time by place and host state (SPUThread.cpp vd1_jq, the line "SPUOUT 10s"; 1 count);
+	// SP74 = JQOUT, the job queue kernel's run by how each stretch ends, the dispatch per job taken (needs SP49=1), its end
+	// pcs, the kept-out SPUs' OS wakes and the run after them (the line "JQOUT 10s"; 1 count, only with SP70=1).
+	// SP71, SP72 and SP73 are unused names (p42-x549's SPU sleep with no job and RSXIDLE, not joined).
+	// 143 of the 160 flags used: SP70 and SP74 are 141 and 142 (0-based places in the block)
+	// vanillad1: X548.3 (c) the flip hold (appended): SP81 = L in microseconds (0 = off, the default): each picture presented at
+	// its own frame start + L on the game's clock (VK/VKPresent.cpp vd1_fh, the line "PRESENT 10s"); 144 of the 160 used,
+	// SP81 is 143
+	// vanillad1: X549 build 2 (appended after X548's SP81; X548 may take SP82-SP84, X549 takes SP85 and up; Deck-only test
+	// switches, all default 0): SP85 = JQSW, what the job queue kernel's workload change and the kept-out SPU's way back are
+	// made of (SPUThread.cpp vd1_jq sw_*, the line "JQSW 10s"; 1 count, 2 also the thread's CPU time on Linux; only with SP70=1
+	// and SP74=1); SP86 = the kept-out SPU's tell with nothing to take (SPUThread.cpp vd1_jq::kt_filter, "KOTELL 10s"; 1 hold it up
+	// to the wait's bound, 2 test only). 146 of the 160 flags used: SP85 and SP86 are 144 and 145 (0-based places in the block)
 
 	enum class lf : u32
 	{
@@ -57,4 +83,69 @@ namespace vd1
 
 	// vanillad1 (X466.2): the SPU return shortcut's lookups, counted by the LLVM code under VANILLAD1_SPU_MIRROR_STATS=1
 	extern u64 g_spu_mirror_stats[2]; // hits, misses
+
+	// vanillad1 (X549 build 2): JQSW's sites (SP85; SPUThread.cpp vd1_swi and vd1_jq's sw_*). g_sw_on is this thread's flag, set at SPUOUT's marks
+	// only while SP85=1 (with SP70=1 and SP74=1), so a site costs one thread-local load and a predictable branch otherwise.
+	// "Outer" kinds are timed when they are the outermost site open on the thread (a site inside another only counts); the
+	// time between two marks not spent in an outer site is the guest's code. "Inner" kinds are timed steps inside an outer site.
+	enum sw_kind : u32
+	{
+		sw_get, sw_put, sw_list, sw_getllar, sw_putllc_ok, sw_putllc_fail, sw_putlluc, sw_mfc_other,
+		sw_rdch, sw_wrch, sw_stop, sw_disp, sw_branch, sw_memcpy,
+		sw_outer_count,
+		sw_analyse = sw_outer_count, sw_compile, sw_vfail, sw_capwait, sw_cap300, sw_capto,
+		sw_count
+	};
+
+	extern constinit thread_local u32 g_sw_on; // constinit: other files read it directly, no TLS wrapper call
+	u64 sw_tick();
+	bool sw_open(u32 kind, const void* self);      // true: no site was open (or only a dead one), this one is timed (outer)
+	void sw_retag(u32 kind);                       // the open outer site's kind is known now
+	void sw_close(u32 kind, bool outer, u64 arg);  // arg: bytes (MFC, memcpy) or the stop code (sw_stop)
+	void sw_inner(u32 kind, u64 t0);               // an inner step from t0 (0: count only)
+
+	struct sw_scope
+	{
+		u32 kind;
+		bool on, outer;
+		u64 arg;
+
+		sw_scope(u32 k)
+			: kind(k), on(g_sw_on != 0), outer(false), arg(0)
+		{
+			if (on) [[unlikely]]
+			{
+				outer = sw_open(k, this);
+			}
+		}
+
+		// Only call when on
+		void retag(u32 k)
+		{
+			kind = k;
+
+			if (outer)
+			{
+				sw_retag(k);
+			}
+		}
+
+		~sw_scope()
+		{
+			close();
+		}
+
+		// Before leaving without the destructor (spu_runtime::g_escape, g_tail_escape)
+		void close()
+		{
+			if (on) [[unlikely]]
+			{
+				on = false;
+				sw_close(kind, outer, arg);
+			}
+		}
+
+		sw_scope(const sw_scope&) = delete;
+		sw_scope& operator=(const sw_scope&) = delete;
+	};
 }
