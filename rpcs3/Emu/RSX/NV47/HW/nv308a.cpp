@@ -377,9 +377,25 @@ namespace rsx
 
 				// vanillad1: X548.3 T2 (mode 3): B writes the words into guest memory A could read next (the SPU jobs' start words,
 				// command memory): A's stop at each, the conservative form (s2_plan.md decision 5)
+				// vanillad1: X548.3 T2 lazy (vd1_athread.h): with VD1_LAZY on (the default) the words' range goes on A's pending
+				// list, unless vd1_color_back's hooks may run (one 32-bit word: the lighting word 0x60606060 (the GPU lighting,
+				// the held NV0039 copy), or any word with sdsm's GPU path on (m_vd1_sdsm_on, a constant since the backend's
+				// constructor)): their writes are B's to decide (surface write-backs, the SPU jobs retired), so the stop at once
 				if (vd1_ev::t2()) [[unlikely]]
 				{
-					vd1_at::fence('I', false);
+					const bool hooked = p.format == 0 && p.count == 1 && (fifo_span[0] == 0x60606060u || RSX(ctx)->m_vd1_sdsm_on);
+					if (!vd1_at::g_lz_on)
+					{
+						vd1_at::fence('I', false);
+					}
+					else if (hooked)
+					{
+						vd1_at::lz_fence_now('I');
+					}
+					else
+					{
+						vd1_at::lz_add('I', p.dst_address, u64{p.dst_address} + u64{p.count} * (p.format == 0 ? 4u : 2u));
+					}
 				}
 			}
 		}

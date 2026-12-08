@@ -357,9 +357,43 @@ namespace rsx
 				vd1_s2::post(vd1_ticket::event::transfer_0039, p);
 
 				// vanillad1: X548.3 T2 (mode 3): B's copy writes guest memory A could read next: A's stop at each (as NV3089's)
+				// vanillad1: X548.3 T2 lazy: with VD1_LAZY on (the default), the destination's range goes on A's pending list
+				// (vd1_athread.h; lz_add makes it the hull with the previous NV0039's, the copy B may hold until this one), a
+				// superset of do_buffer_notify's writes: from the destination (translated as get_address does for the two memory
+				// locations, without its log; any other location: the whole space), the larger pitch's rows plus a row's width
+				// (the zcull copy writes the read length there), down too when a pitch is negative; widened to 4 KB pages
 				if (vd1_ev::t2()) [[unlikely]]
 				{
-					vd1_at::fence('N', false);
+					if (!vd1_at::g_lz_on)
+					{
+						vd1_at::fence('N', false);
+						return;
+					}
+
+					u32 dst = umax;
+					if (p.dst_dma == CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER || p.dst_dma == CELL_GCM_LOCATION_LOCAL)
+					{
+						if (p.dst_offset < RSX(ctx)->local_mem_size)
+						{
+							dst = rsx::constants::local_mem_base + p.dst_offset;
+						}
+					}
+					else if (p.dst_dma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER || p.dst_dma == CELL_GCM_LOCATION_MAIN)
+					{
+						dst = RSX(ctx)->iomap_table.get_addr(p.dst_offset);
+					}
+
+					if (dst == umax)
+					{
+						vd1_at::lz_add('N', 0, 0);
+						return;
+					}
+
+					const auto mag = [](s32 v) { return v < 0 ? u64{0} - static_cast<u64>(s64{v}) : static_cast<u64>(v); };
+					const u64 pitch = std::max<u64>(mag(p.in_pitch), mag(p.out_pitch));
+					const u64 span = (pitch + u64{p.line_length} * std::max(p.in_format, p.out_format)) * std::max<u32>(p.line_count, 1);
+					const u64 lo = (p.in_pitch < 0 || p.out_pitch < 0) ? (span > dst ? 0 : dst - span) : dst;
+					vd1_at::lz_add('N', lo & ~u64{0xfff}, (u64{dst} + span + 0xfff) & ~u64{0xfff});
 				}
 			}
 		}

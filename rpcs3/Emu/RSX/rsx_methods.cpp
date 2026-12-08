@@ -148,6 +148,10 @@ namespace rsx
 
 			// B: the flip notification count and the queue handler's call (stock's acts before reset())
 			vd1_s2::post(vd1_ticket::event::flip_in_list, vd1_ev::flip_in_list_t{ 1, 0, arg });
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+			}
 
 			// A: the register file's reset (HLE only, cold in play: thread::reset is a mixed function, its B part still runs
 			// here on the one thread in T1; it marks the whole file, so the next ticket is a full copy)
@@ -155,6 +159,10 @@ namespace rsx
 
 			// B, with the whole file: on_frame_end, the flip request, the flip label cleared
 			vd1_s2::post(vd1_ticket::event::flip_command, vd1_ev::flip_command_t{ arg });
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+			}
 
 			// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the event's place (vd1_athread.h frame_end_stop)
 			if (vd1_ev::t2()) [[unlikely]]
@@ -166,6 +174,10 @@ namespace rsx
 		void user_command(context* /*ctx*/, u32, u32 arg)
 		{
 			vd1_s2::post(vd1_ticket::event::user_command, vd1_ev::user_command_t{ arg }); // B: sync, then the user command
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+			}
 		}
 
 		template<u32 index>
@@ -174,6 +186,10 @@ namespace rsx
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
 				vd1_s2::post(vd1_ticket::event::flip_in_list, vd1_ev::flip_in_list_t{ 0, index, arg }); // B: GCM_FLIP_HEAD's lv1 call
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+				}
 				// vanillad1: X548.3 T2 review, Added: no frame-end stop here: B's back half is the whole flip (handle_emu_flip: the
 				// present and the frame limiter), which a fence would make A wait out every frame (Destiny flips this way after
 				// its driver queue); its A part comes only from the forced path (no queued frame), left to A's loop-top run
@@ -186,6 +202,10 @@ namespace rsx
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
 				vd1_s2::post(vd1_ticket::event::queue_event, vd1_ev::queue_event_t{ index, arg }); // B: the count, the queue event
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_context(); // vanillad1: X548.3 T2 lazy (vd1_athread.h): sys_rsx's writes (driver info, the flip label)
+				}
 
 				// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the queue event's place (sys_rsx 0x103 runs on_frame_end) (vd1_athread.h frame_end_stop)
 				if (vd1_ev::t2()) [[unlikely]]

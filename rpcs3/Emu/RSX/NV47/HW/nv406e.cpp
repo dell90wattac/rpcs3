@@ -164,6 +164,12 @@ namespace rsx
 				const u32 get = RSX(ctx)->fifo_ctrl->get_pos();
 				vd1_ev::g_a.get = get;
 				vd1_s2::post(vd1_ticket::event::reference, vd1_ev::reference_t{ arg, get });
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					// vanillad1: X548.3 T2 lazy (vd1_athread.h): B writes GET and REF in the DMA control (A reads only PUT there)
+					const u64 w = u64{RSX(ctx)->dma_address} + ::offset32(&RsxDmaControl::get);
+					vd1_at::lz_add('C', w, w + 8);
+				}
 			}
 
 			void semaphore_acquire(context* ctx, u32 /*reg*/, u32 arg)
@@ -181,7 +187,10 @@ namespace rsx
 				if (vd1_t2) [[unlikely]]
 				{
 					RSX(ctx)->sync_point_request.release(true);
-					if (!vd1_at::fence('Q', false))
+					// vanillad1: X548.3 T2 lazy (vd1_athread.h; t2lazy_builder.md step 2): with VD1_LAZY on (the default) the fence only
+					// when a write A posted and B has not run yet (a label: until its flush marker has run) can land on the word;
+					// VD1_LAZY=0: the fence at each, as above
+					if (!vd1_at::lz_acquire(addr))
 					{
 						vd1_at::g_again = true; // the emulator stops: the word again after a restore, as stock's cpu_flag::again
 						vd1_at::g_stops.again++;
@@ -319,6 +328,10 @@ namespace rsx
 				}
 
 				vd1_s2::post(vd1_ticket::event::label_406e, vd1_ev::label_t{ reg, addr, arg, vd1_ev::label_write | request }); // B: write_gcm_label<false, true>
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_label(addr); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush
+				}
 				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
 			}
 		}
