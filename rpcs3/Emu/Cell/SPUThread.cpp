@@ -35,6 +35,9 @@
 #include <optional>
 #include <bit>
 #include <atomic> // vanillad1 (X527.16e)
+#ifdef __linux__
+#include <time.h> // vanillad1 (X549 build 2): clock_gettime(CLOCK_THREAD_CPUTIME_ID) for JQSW's SP85=2
+#endif
 #include "util/vm.hpp"
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -3781,6 +3784,133 @@ namespace vd1_asr
 	}
 }
 
+// vanillad1 (X549 build 2): JQSW (SP85), the sites' scratch. A site (vd1_live.h sw_scope, sw_inner) adds its count and host
+// time (ticks: the TSC when its rate is known, else us, as SPUOUT) into this thread's scratch; the scratch belongs to the run
+// stretch since SPUOUT's last mark and is booked by vd1_jq::jq_mark at the stretch's end (to a class: the workload change,
+// the way back) and zeroed at every mark. The outermost open site's clock pauses at a mark (a wait inside it, e.g. the
+// event wait inside a channel read) and resumes when the wait ends, so a stretch only holds its own share.
+constinit thread_local u32 vd1::g_sw_on = 0;
+
+namespace vd1_swi
+{
+	constexpr u32 sw_none = 0xffffffffu;
+	constexpr u32 sw_codes = 4; // the scratch's stop codes (the last slot is the rest)
+
+	struct sw_state
+	{
+		u32 open = sw_none; // a site is open (outer): its clock runs from t0 (0 = paused at a mark)
+		u64 t0;
+		u64 n[vd1::sw_count], t[vd1::sw_count], b[vd1::sw_count];
+		u32 code[sw_codes];
+		u64 code_n[sw_codes], code_t[sw_codes];
+		u64 cut_t; // the outer site's time cut off at the last mark, already in t[] (for the stop code's own time)
+		const void* owner = nullptr; // the open outer site's scope object (its frame)
+	};
+
+	static thread_local sw_state t_sw{};
+
+	static u64 tick()
+	{
+		return utils::get_tsc_freq() ? utils::get_tsc() : get_system_time();
+	}
+}
+
+u64 vd1::sw_tick()
+{
+	return vd1_swi::tick();
+}
+
+bool vd1::sw_open(u32 kind, const void* self)
+{
+	auto& s = vd1_swi::t_sw;
+
+	// An open site whose frame is not deeper than this one's is dead: spu_runtime::g_escape left its function without its
+	// destructor (the stack grows down on x64 and arm64: a live outer frame is at a higher address than a site inside it)
+	if (s.open != vd1_swi::sw_none && reinterpret_cast<uptr>(self) < reinterpret_cast<uptr>(s.owner))
+	{
+		return false;
+	}
+
+	s.owner = self;
+	s.open = kind < sw_count ? kind : static_cast<u32>(sw_mfc_other);
+	s.t0 = vd1_swi::tick();
+	s.cut_t = 0;
+	return true;
+}
+
+void vd1::sw_retag(u32 kind)
+{
+	auto& s = vd1_swi::t_sw;
+
+	if (s.open != vd1_swi::sw_none && kind < sw_count)
+	{
+		s.open = kind;
+	}
+}
+
+void vd1::sw_close(u32 kind, bool outer, u64 arg)
+{
+	auto& s = vd1_swi::t_sw;
+
+	if (kind >= sw_count)
+	{
+		kind = sw_mfc_other;
+	}
+
+	u64 d = 0;
+
+	if (outer)
+	{
+		if (s.t0)
+		{
+			d = vd1_swi::tick() - s.t0;
+		}
+
+		s.open = vd1_swi::sw_none;
+		s.t0 = 0;
+		s.t[kind] += d;
+		d += std::exchange(s.cut_t, 0); // the stop code's whole time (also the part before a mark)
+	}
+
+	s.n[kind]++;
+
+	if (kind == sw_stop)
+	{
+		const u32 code = static_cast<u32>(arg);
+		u32 i = 0;
+
+		while (i < vd1_swi::sw_codes - 1 && s.code[i] != code && s.code_n[i])
+		{
+			i++;
+		}
+
+		s.code[i] = i == vd1_swi::sw_codes - 1 ? 0xffffffffu : code;
+		s.code_n[i]++;
+		s.code_t[i] += d;
+	}
+	else
+	{
+		s.b[kind] += arg;
+	}
+}
+
+void vd1::sw_inner(u32 kind, u64 t0)
+{
+	auto& s = vd1_swi::t_sw;
+
+	if (kind >= sw_count)
+	{
+		return;
+	}
+
+	s.n[kind]++;
+
+	if (t0)
+	{
+		s.t[kind] += vd1_swi::tick() - t0;
+	}
+}
+
 // vanillad1 (X527.16): the game's SPU JobQueue kernel (`jobqueue_kernel_spuimage`, EBOOT 0x01475c00, 0x25b0 bytes, run at
 // LS 0x4000; re/notes/X527.16/idle_loop.md, local). It reads each queue's job count with an atomic-load helper (a GETLLAR
 // issued at LS 0x4e84, then an unchanged PUTLLC at 0x4ea4) and, after a successful pop, takes the job by decrementing that
@@ -4564,6 +4694,89 @@ namespace vd1_jq
 	constexpr u32 jq_pcs = 8;   // per thread: the pcs at which the kernel's stretches end (the last slot is the rest)
 	constexpr u32 jq_gpcs = 32; // shared (the last slot collects what does not fit)
 
+	// SP85 = JQSW (X549 build 2): what the 0.6 ms of a workload change (1.0 ms when it ends at the kept-out wait, pc 0x011a8)
+	// and the 0.45 ms of the way back are made of, on the Deck. Rides JQOUT's marks (needs SP70=1 and SP74=1). Two classes of
+	// run stretch, decided at the stretch's end (jq_mark): 0 = the job queue kernel's stretches JQOUT classes "workload
+	// change"; 1 = the way back, the run after a kept-out SPU's OS event wait that JQOUT classes "work taken". Per class:
+	// count, ms, a histogram of the stretch length, the emulator sites inside (vd1_live.h sw_kind; count, host ms, bytes),
+	// the stop codes, the pcs the stretches started at (where the wait or the census mark before them was), and with SP85=2
+	// on Linux the thread's own CPU time over the stretches (wall minus CPU = the host did not run the thread).
+	constexpr u32 sw_classes = 2;
+	constexpr u32 sw_bins = 6;   // stretch us: under 100, 100-250, 250-500, 500-1000, 1000-2000, 2000 and more
+	constexpr u32 sw_tcodes = 8; // per thread and class: stop codes (the last slot is the rest)
+	constexpr u32 sw_tpcs = 8;   // per thread and class: start pcs (the last slot is the rest)
+	constexpr u32 sw_gcodes = 16, sw_gpcs = 32; // shared, per class (the last slot collects what does not fit)
+	constexpr u32 sw_kinds = static_cast<u32>(vd1::sw_count);
+	constexpr u32 sw_outer = static_cast<u32>(vd1::sw_outer_count);
+	constexpr const char* sw_class_names[sw_classes]{"workload change", "way back"};
+	constexpr const char* sw_names[sw_kinds]{"get", "put", "list", "getllar", "putllc ok", "putllc failed", "putlluc", "mfc other",
+		"rdch", "wrch", "stop", "dispatch", "branch patch", "memcpy", "analyse", "compile", "verify failed", "cap wait", "cap 300us sleep", "cap timeout"};
+
+	struct sw_class_state
+	{
+		bool dirty;
+		u32 start_pc; // the pc at the current stretch's start (the mark before it)
+		u64 cpu0;     // SP85=2: the thread's CPU ns at the current stretch's start (0 = none)
+		u64 n[sw_classes], t[sw_classes], h[sw_classes][sw_bins], cpu_n[sw_classes], cpu[sw_classes], cpu_wall[sw_classes];
+		u64 sn[sw_classes][sw_kinds], st[sw_classes][sw_kinds], sb[sw_classes][sw_kinds];
+		u32 code[sw_classes][sw_tcodes];
+		u64 code_n[sw_classes][sw_tcodes], code_t[sw_classes][sw_tcodes];
+		u32 pc[sw_classes][sw_tpcs];
+		u64 pc_n[sw_classes][sw_tpcs], pc_t[sw_classes][sw_tpcs];
+	};
+
+	static thread_local sw_class_state t_sc{};
+	static atomic_t<u64> s_sw_n[sw_classes]{}, s_sw_t[sw_classes]{}, s_sw_h[sw_classes * sw_bins]{};
+	static atomic_t<u64> s_sw_cpu_n[sw_classes]{}, s_sw_cpu[sw_classes]{}, s_sw_cpu_wall[sw_classes]{};
+	static atomic_t<u64> s_sw_sn[sw_classes * sw_kinds]{}, s_sw_st[sw_classes * sw_kinds]{}, s_sw_sb[sw_classes * sw_kinds]{};
+	static atomic_t<u64> s_sw_ckey[sw_classes * sw_gcodes]{}, s_sw_cn[sw_classes * sw_gcodes]{}, s_sw_ct[sw_classes * sw_gcodes]{};
+	static atomic_t<u64> s_sw_pkey[sw_classes * sw_gpcs]{}, s_sw_pn[sw_classes * sw_gpcs]{}, s_sw_pt[sw_classes * sw_gpcs]{};
+
+	// The thread's own CPU time, ns (Linux only; 0 elsewhere: the field prints n/a)
+	static u64 sw_cpu_ns()
+	{
+#ifdef __linux__
+		timespec ts{};
+
+		if (::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+		{
+			return static_cast<u64>(ts.tv_sec) * 1'000'000'000ull + static_cast<u64>(ts.tv_nsec);
+		}
+#endif
+		return 0;
+	}
+
+	// SP86 = KOTELL (X549 build 2): the kept-out SPU's tell with nothing to take (vd1_kt below; the counters here)
+	constexpr u32 kr_lock = 0, kr_time = 1, kr_field = 2, kr_exit = 3, kr_msg = 4, kr_signal = 5, kr_flag = 6, kr_ready = 7, kr_count = 8;
+	constexpr const char* kr_names[kr_count]{"locked or moving", "same time (data only)", "another field changed", "exit if no work",
+		"system service message", "workload signal", "workload flag", "a workload ready with room"};
+	// counters: tested by cause (told, unnotified, unknown), let through by reason, said nothing, swallowed, delivered at the
+	// deadline, a swallow ended by a later wake, and the runs after (check mode: nothing -> fruitless / taken / taken with the
+	// line unchanged since the test; a wake -> taken / fruitless; a deadline delivery -> taken / fruitless), verdicts lost
+	constexpr u32 kc_tested = 0, kc_told = 1, kc_unnot = 2, kc_unknown = 3, kc_reason = 4, kc_nothing = kc_reason + kr_count;
+	constexpr u32 kc_swallow = kc_nothing + 1, kc_deadline = kc_swallow + 1, kc_later = kc_deadline + 1;
+	constexpr u32 kc_nf = kc_later + 1, kc_nt = kc_nf + 1, kc_nt_same = kc_nt + 1, kc_wt = kc_nt_same + 1, kc_wf = kc_wt + 1;
+	constexpr u32 kc_dt = kc_wf + 1, kc_df = kc_dt + 1, kc_lost = kc_df + 1;
+	constexpr u32 kc_rcap = kc_lost + 1; // let through as "ready with room" while the host's cap was full (spurs_running >= max_run)
+	constexpr u32 kc_count = kc_rcap + 1;
+
+	struct kt_state
+	{
+		u64 c[kc_count];
+		u32 pend;       // a verdict whose next run is not classed yet: 0 none, 1 nothing (SP86=2), 2 a wake, 3 a deadline delivery
+		u64 pend_rtime; // the line's time at the test
+		u32 pend_addr;
+		alignas(16) u8 pend_line[128]; // the line at a "nothing" (SP86=2), for the first misses' examples
+		u8 pend_ls[0x20];               // and LS 0x180-0x19f (wklLocContention, wklLocPendingContention)
+		u8 pend_prio[0x10];             // LS 0x1a0 (priority)
+		u32 pend_run;                   // LS 0x1ec (wklRunnable1 << 16 | wklRunnable2)
+		u32 pend_spu;                   // LS 0x1c8 (spuNum)
+	};
+
+	static thread_local kt_state t_kt{};
+	static atomic_t<u64> s_kt[kc_count]{};
+	static atomic_t<u32> s_kt_flags1{0xffffffffu}, s_kt_examples{0};
+
 	struct out_state
 	{
 		u8 eligible;     // 0 not known yet, 1 a SPURS thread, 2 not
@@ -4674,19 +4887,235 @@ namespace vd1_jq
 
 	static void out_flush(u64 now);
 
+	// SP85 = JQSW: at a mark, the open outer site's clock up to now goes into the scratch of the stretch that ends, and pauses
+	static void sw_cut(u64 now)
+	{
+		auto& s = vd1_swi::t_sw;
+
+		if (s.open != vd1_swi::sw_none && s.t0)
+		{
+			const u64 c = now > s.t0 ? now - s.t0 : 0;
+			s.t[s.open] += c;
+			s.cut_t += c;
+			s.t0 = 0;
+		}
+	}
+
+	// SP85 = JQSW: a run stretch starts (a wait ended, or a census mark): the open site's clock runs again; SP85=2: CPU stamp
+	static void sw_start(u64 now, u32 v)
+	{
+		auto& s = vd1_swi::t_sw;
+
+		if (s.open != vd1_swi::sw_none && !s.t0)
+		{
+			s.t0 = now;
+		}
+
+		t_sc.cpu0 = v == 2 ? sw_cpu_ns() : 0;
+	}
+
+	// SP85 = JQSW: the stretch (d ticks) ended in class cls: the scratch is added to the class (jq_mark, before the scratch is
+	// zeroed by sw_after_mark)
+	static void sw_book(u32 cls, u64 d, u64 cpu_now)
+	{
+		const auto& s = vd1_swi::t_sw;
+		auto& c = t_sc;
+		c.dirty = true;
+		c.n[cls]++;
+		c.t[cls] += d;
+
+		const u64 us = d / std::max<u64>(out_freq() / 1'000'000, 1);
+		const u32 bin = us < 100u ? 0u : us < 250u ? 1u : us < 500u ? 2u : us < 1000u ? 3u : us < 2000u ? 4u : 5u;
+		c.h[cls][bin]++;
+
+		for (u32 k = 0; k < sw_kinds; k++)
+		{
+			c.sn[cls][k] += s.n[k];
+			c.st[cls][k] += s.t[k];
+			c.sb[cls][k] += s.b[k];
+		}
+
+		for (u32 i = 0; i < vd1_swi::sw_codes; i++)
+		{
+			if (!s.code_n[i])
+			{
+				continue;
+			}
+
+			u32 k = 0;
+
+			while (k < sw_tcodes - 1 && c.code_n[cls][k] && c.code[cls][k] != s.code[i])
+			{
+				k++;
+			}
+
+			c.code[cls][k] = k == sw_tcodes - 1 ? 0xffffffffu : s.code[i];
+			c.code_n[cls][k] += s.code_n[i];
+			c.code_t[cls][k] += s.code_t[i];
+		}
+
+		u32 p = 0;
+
+		while (p < sw_tpcs - 1 && c.pc_n[cls][p] && c.pc[cls][p] != c.start_pc)
+		{
+			p++;
+		}
+
+		c.pc[cls][p] = p == sw_tpcs - 1 ? 0xffffffffu : c.start_pc;
+		c.pc_n[cls][p]++;
+		c.pc_t[cls][p] += d;
+
+		if (c.cpu0 && cpu_now >= c.cpu0)
+		{
+			c.cpu_n[cls]++;
+			c.cpu[cls] += cpu_now - c.cpu0;
+			c.cpu_wall[cls] += d;
+		}
+	}
+
+	// SP85 = JQSW: after every mark with SP74=1 (out_begin, out_place): the flag follows SP85, the scratch is emptied, the next
+	// stretch's start pc is noted; starts: the next stretch starts now (a census mark; at a wait's start it starts at out_end)
+	static void sw_after_mark(u32 pc, u64 now, bool starts)
+	{
+		const bool was = vd1::g_sw_on != 0;
+		const u32 v = vd1::live(vd1::lf::SP85);
+
+		if (!was && !v)
+		{
+			return;
+		}
+
+		vd1::g_sw_on = v != 0;
+		auto& s = vd1_swi::t_sw;
+
+		for (u32 k = 0; k < sw_kinds; k++)
+		{
+			s.n[k] = 0;
+			s.t[k] = 0;
+			s.b[k] = 0;
+		}
+
+		for (u32 i = 0; i < vd1_swi::sw_codes; i++)
+		{
+			s.code[i] = 0;
+			s.code_n[i] = 0;
+			s.code_t[i] = 0;
+		}
+
+		t_sc.start_pc = pc;
+		t_sc.cpu0 = 0;
+
+		if (!v)
+		{
+			s.open = vd1_swi::sw_none; // an open site closes uncounted (its sw_close still counts; harmless)
+			s.t0 = 0;
+			return;
+		}
+
+		if (starts)
+		{
+			sw_start(now, v);
+		}
+	}
+
+	// SP86 = KOTELL (X549 build 2): the run after a tested wake ended at this mark (place, wid, pc read at it): did it take work.
+	// "Nothing" (SP86=2) followed by work taken is a miss of the test: the first three are printed with the line as tested.
+	static void kt_follow(u32 place, u32 wid, u32 pc)
+	{
+		const u32 pend = std::exchange(t_kt.pend, 0);
+		const bool took = place == op_job || place == op_jq || wid != 16u;
+
+		if (pend == 2)
+		{
+			t_kt.c[took ? kc_wt : kc_wf]++;
+			return;
+		}
+
+		if (pend == 3)
+		{
+			t_kt.c[took ? kc_dt : kc_df]++;
+			return;
+		}
+
+		if (pend != 1)
+		{
+			return;
+		}
+
+		if (!took)
+		{
+			t_kt.c[kc_nf]++;
+			return;
+		}
+
+		t_kt.c[kc_nt]++;
+
+		// Did the line change between the test and this mark (then the work may have come after the test: not proved a miss)
+		const bool same = (vm::reservation_acquire(t_kt.pend_addr).load() & -128) == t_kt.pend_rtime;
+		t_kt.c[kc_nt_same] += same;
+
+		if (s_kt_examples.fetch_add(1) >= 3)
+		{
+			return;
+		}
+
+		std::string line, ls, prio;
+
+		for (u32 i = 0; i < 128; i++)
+		{
+			fmt::append(line, "%s%02x", i && i % 16 == 0 ? " " : "", t_kt.pend_line[i]);
+		}
+
+		for (u32 i = 0; i < 0x20; i++)
+		{
+			fmt::append(ls, "%s%02x", i == 0x10 ? " " : "", t_kt.pend_ls[i]);
+		}
+
+		for (u32 i = 0; i < 0x10; i++)
+		{
+			fmt::append(prio, "%02x", t_kt.pend_prio[i]);
+		}
+
+		spu_log.warning("vanillad1: KOTELL miss: SP86=2 said nothing at line time 0x%llx, the next run took work (place %s, wid index %u, pc 0x%05x), the line %s since the test; "
+			"line +0x00..0x7f: %s; LS 0x180 loc contention, loc pending: %s; LS 0x1a0 priority: %s; LS 0x1ec runnable 0x%08x; LS 0x1c8 spuNum %u",
+			t_kt.pend_rtime, out_place_names[std::min<u32>(place, op_count - 1)], wid, pc, same ? "unchanged" : "changed", line, ls, prio, t_kt.pend_run, t_kt.pend_spu);
+	}
+
 	// SP74 = JQOUT: a mark (a wait starts: host; a census mark: oh_count) ends the run stretch since the last mark, the one
 	// SPUOUT books as run; place, wid, pc: read at this mark. Called before SPUOUT books it, while t_o holds its start.
 	static void jq_mark(u64 now, u32 host, u32 place, u32 wid, u32 pc)
 	{
+		// X549 build 2: JQSW (SP85): the open site's clock up to this mark belongs to the stretch that ends here
+		const bool sw = vd1::g_sw_on != 0;
+
+		if (sw) [[unlikely]]
+		{
+			sw_cut(now);
+		}
+
 		// The first mark, or a gap (neither booked as run by SPUOUT): nothing, and what was pending is dropped
 		if (!t_o.on || now - t_o.last > out_freq() / 2)
 		{
 			t_o.j_dsp_on = false;
 			t_o.j_follow = 0;
+
+			if (t_kt.pend) [[unlikely]]
+			{
+				t_kt.pend = 0;
+				t_kt.c[kc_lost]++;
+			}
+
 			return;
 		}
 
 		const u64 d = now - t_o.last;
+		const u64 cpu_now = sw && t_sc.cpu0 ? sw_cpu_ns() : 0;
+
+		// X549 build 2: KOTELL (SP86): what the run after a tested wake did
+		if (t_kt.pend) [[unlikely]]
+		{
+			kt_follow(place, wid, pc);
+		}
 
 		// The run after a kept-out SPU's OS wake: did it take work
 		if (t_o.j_follow)
@@ -4697,6 +5126,12 @@ namespace vd1_jq
 			t_o.j[took ? jc_took_n : jc_fruit_n]++;
 			t_o.j[took ? jc_took_t : jc_fruit_t] += d;
 			t_o.j_follow = 0;
+
+			// X549 build 2: JQSW (SP85): the way back
+			if (sw && took) [[unlikely]]
+			{
+				sw_book(1, d, cpu_now);
+			}
 		}
 
 		if (t_o.place != op_jq)
@@ -4733,6 +5168,12 @@ namespace vd1_jq
 
 		t_o.j[jc_end_n + end]++;
 		t_o.j[jc_end_t + end] += d;
+
+		// X549 build 2: JQSW (SP85): the workload change
+		if (sw && end == je_wkl) [[unlikely]]
+		{
+			sw_book(0, d, cpu_now);
+		}
 
 		// The pc it ended at
 		const u32 key = pc | 1u;
@@ -4789,6 +5230,11 @@ namespace vd1_jq
 		if (vd1::live(vd1::lf::SP74)) [[unlikely]]
 		{
 			jq_mark(now, host, place, wid, spu.pc); // X549 join: JQOUT (SP74), before the stretch is booked
+			sw_after_mark(spu.pc, now, false);      // X549 build 2: JQSW (SP85); the next stretch starts at out_end
+		}
+		else if (vd1::g_sw_on) [[unlikely]]
+		{
+			vd1::g_sw_on = 0; // X549 build 2: JQSW needs SP74
 		}
 
 		out_book_run(now);
@@ -4866,6 +5312,12 @@ namespace vd1_jq
 			t_o.j_follow = k + 1;
 		}
 
+		// X549 build 2: JQSW (SP85): the run stretch starts here
+		if (vd1::g_sw_on) [[unlikely]]
+		{
+			sw_start(now, vd1::live(vd1::lf::SP85));
+		}
+
 		t_o.last = now;
 		t_o.open = oh_run;
 		out_flush(now);
@@ -4887,6 +5339,11 @@ namespace vd1_jq
 		if (jq) [[unlikely]]
 		{
 			jq_mark(now, oh_count, place, t_o.wid, pc); // X549 join: JQOUT (SP74)
+			sw_after_mark(pc, now, true);               // X549 build 2: JQSW (SP85); the next stretch starts now
+		}
+		else if (vd1::g_sw_on) [[unlikely]]
+		{
+			vd1::g_sw_on = 0; // X549 build 2: JQSW needs SP74
 		}
 
 		out_book_run(now);
@@ -4899,6 +5356,214 @@ namespace vd1_jq
 			t_o.j_dsp_on = true;
 			t_o.j_dsp = 0;
 		}
+	}
+
+	// SP86 = KOTELL (X549 build 2): the kept-out SPU's tell with nothing to take. Called by the event-status wait's loop
+	// (spu_thread::get_ch_value, SPU_RdEventStat) when its reserved line's time moved, before the lost-reservation event is
+	// given to the guest. Only for a SPURS kernel thread waiting on the SPURS line (raddr == spurs_addr, the instance's first
+	// 128 bytes) with the event mask LR alone, under the system service (LS 0x1dc == 0x20) outside a job (pc < 0x4000), its
+	// kernel context naming this instance (LS 0x1c0). The line is read consistently (unlocked time, the copy, the same time,
+	// the copy equal to memory again); then "nothing" only if every one of these is false (each true one lets the wake
+	// through, counted by reason):
+	//   the line was locked or moved while read; the time moved but the data did not change; any byte the test does not
+	//   read changed since the guest's own GETLLAR (0x40-0x72: wklMinContention, wklMaxContention, wklFlag, wklSignal1,
+	//   sysSrvMessage; 0x74-0x7f: flags1, sysSrvTraceControl, nSpus, wklFlagReceiver, wklSignal2, x7A); flags1 has
+	//   SF1_EXIT_IF_NO_WORK; sysSrvMessage is not 0 (any SPU); a workload signal is set (any); wklFlag.flag is 0 with a
+	//   receiver below 32; a workload ready with room, by the union of both kernels' rules and the idle handler's
+	//   (cellSpursSpu.cpp spursKernel1SelectWorkload / spursKernel2SelectWorkload / spursSysServiceIdleHandler), with
+	//   every workload taken as runnable with a priority (LS 0x1ec / 0x1a0 are not read) and the contention lowered by
+	//   this SPU's own wklLocContention (LS 0x180): SPURS1 max > used and ready + idle > used; SPURS2, each 4-bit half,
+	//   max > used and ready > used.
+	// The bytes 0x00-0x3f (ready counts, contention, pending contention) and 0x73 (spuIdling) are what may change for
+	// "nothing". SP86=2: never swallows; a "nothing" is remembered and the next mark (jq_mark, needs SP70=1 and SP74=1)
+	// says whether the guest's run after it took work (a miss). SP86=1: swallows a "nothing": the reservation is moved to the
+	// line as read (rtime, rdata), so the wait goes on for the next change, and the lost-reservation event is given at the
+	// latest 200 us (the SPURS line wait's bound) after the first swallowed change (deadline; the caller checks it).
+	// Returns true to swallow.
+	static bool kt_filter(spu_thread& spu, u32 mode, const spu_rdata_t& mem, u64& deadline)
+	{
+		const u32 addr = spu.raddr;
+
+		if (!addr || addr != spu.spurs_addr || spu.pc >= ls_job || static_cast<u32>(spu._ref<u32>(0x1dc)) != 0x20u ||
+			static_cast<u64>(spu._ref<u64>(0x1c0)) != addr)
+		{
+			if (deadline)
+			{
+				deadline = 0;
+				t_kt.c[kc_later]++;
+			}
+
+			return false;
+		}
+
+		t_kt.c[kc_tested]++;
+
+		// What ended the wait (SPUOUT's notify stamps, SP70=1): told since the last wait began, or not
+		u32 cause = kc_unknown;
+
+		if (vd1::live(vd1::lf::SP70) && utils::get_tsc_freq() && t_o.t0)
+		{
+			const auto waiter = vm::reservation_notifier(addr, spu.rtime);
+			const u64 told = vm::g_vd1_notify_tsc[waiter - vm::g_resrv_waiters_count.data()];
+			cause = told >= t_o.t0 ? kc_told : kc_unnot;
+		}
+
+		t_kt.c[cause]++;
+
+		if (t_kt.pend) [[unlikely]]
+		{
+			t_kt.c[kc_lost]++; // the last verdict's run was not classed (no mark since, or SP74=0)
+			t_kt.pend = 0;
+		}
+
+		const u64 rtime_at = vm::reservation_acquire(addr).load();
+
+		const auto let = [&](u32 reason) -> bool
+		{
+			t_kt.c[kc_reason + reason]++;
+			t_kt.pend = 2;
+
+			if (deadline)
+			{
+				deadline = 0;
+				t_kt.c[kc_later]++;
+			}
+
+			return false;
+		};
+
+		if (rtime_at & 127)
+		{
+			return let(kr_lock);
+		}
+
+		alignas(64) spu_rdata_t line;
+		mov_rdata(line, mem);
+		atomic_fence_acquire();
+
+		if (vm::reservation_acquire(addr).load() != rtime_at)
+		{
+			return let(kr_lock);
+		}
+
+		if (rtime_at == spu.rtime)
+		{
+			return let(kr_time);
+		}
+
+		const auto nl = reinterpret_cast<const u8*>(line);
+		const auto ol = reinterpret_cast<const u8*>(spu.rdata);
+
+		if (std::memcmp(nl + 0x40, ol + 0x40, 0x33) != 0 || std::memcmp(nl + 0x74, ol + 0x74, 0x0c) != 0)
+		{
+			return let(kr_field);
+		}
+
+		const u32 flags1 = nl[0x74];
+
+		if (s_kt_flags1.load() != flags1)
+		{
+			s_kt_flags1.release(flags1);
+		}
+
+		if (flags1 & 0x80u)
+		{
+			return let(kr_exit);
+		}
+
+		if (nl[0x72])
+		{
+			return let(kr_msg);
+		}
+
+		if (nl[0x70] | nl[0x71] | nl[0x78] | nl[0x79])
+		{
+			return let(kr_signal);
+		}
+
+		const u32 flag = u32{nl[0x6c]} << 24 | u32{nl[0x6d]} << 16 | u32{nl[0x6e]} << 8 | u32{nl[0x6f]};
+
+		if (flag == 0 && nl[0x77] < 32u)
+		{
+			return let(kr_flag);
+		}
+
+		const u8* loc = spu._ptr<u8>(0x180);
+
+		// A workload ready with room; also counted when the host's own cap (Max SPURS Threads: group->spurs_running at
+		// max_run) was full then, where the guest's way out of idle waits in the PUTLLC at LS 0x11e4
+		const auto ready = [&]() -> bool
+		{
+			if (spu.group && spu.group->spurs_running.load() >= spu.group->max_run)
+			{
+				t_kt.c[kc_rcap]++;
+			}
+
+			return let(kr_ready);
+		};
+
+		for (u32 j = 0; j < 16; j++)
+		{
+			const u32 rc1 = nl[j], rc2 = nl[0x10 + j], cur = nl[0x20 + j], mx = nl[0x50 + j], lc = loc[j];
+
+			// SPURS1 (kernel 1, the idle handler): byte counts, ready clamped to 8 as the kernel does
+			const u32 used1 = cur - std::min(lc, cur);
+
+			if (mx > used1 && std::min(rc1, 8u) + std::min(rc2, 8u) > used1)
+			{
+				return ready();
+			}
+
+			// SPURS2 (kernel 2): wid j in the low halves, wid j + 16 in the high halves
+			const u32 used_lo = (cur & 15u) - std::min(lc & 15u, cur & 15u);
+			const u32 used_hi = (cur >> 4) - std::min(lc >> 4, cur >> 4);
+
+			if (((mx & 15u) > used_lo && rc1 > used_lo) || ((mx >> 4) > used_hi && rc2 > used_hi))
+			{
+				return ready();
+			}
+		}
+
+		// The copy must still be the line (a store that does not move the time, e.g. a plain PPU store, could tear it)
+		if (!cmp_rdata(line, mem))
+		{
+			return let(kr_lock);
+		}
+
+		t_kt.c[kc_nothing]++;
+
+		if (mode != 1)
+		{
+			// SP86=2 (and any value but 1): test only, the next run says whether it was right
+			t_kt.pend = 1;
+			t_kt.pend_rtime = rtime_at;
+			t_kt.pend_addr = addr;
+			std::memcpy(t_kt.pend_line, nl, 128);
+			std::memcpy(t_kt.pend_ls, spu._ptr<u8>(0x180), 0x20);
+			std::memcpy(t_kt.pend_prio, spu._ptr<u8>(0x1a0), 0x10);
+			t_kt.pend_run = static_cast<u32>(spu._ref<u32>(0x1ec));
+			t_kt.pend_spu = static_cast<u32>(spu._ref<u32>(0x1c8));
+			return false;
+		}
+
+		// SP86=1: the guest's reservation moves to the line as read; it waits on for the next change, at most to the deadline
+		spu.rtime = rtime_at;
+		mov_rdata(spu.rdata, line);
+		t_kt.c[kc_swallow]++;
+
+		if (!deadline)
+		{
+			deadline = get_system_time() + 200;
+		}
+
+		return true;
+	}
+
+	// SP86=1: the deadline of a swallowed change passed: the event goes to the guest now
+	static void kt_deadline_hit()
+	{
+		t_kt.c[kc_deadline]++;
+		t_kt.pend = 3;
 	}
 
 	// The GETLLAR busy wait's line (after out_end)
@@ -4943,6 +5608,289 @@ namespace vd1_jq
 			}
 		}
 	};
+
+	// X549 build 2: a shared slot for key (gen << 32 | value) among count slots, as SPUOUT's busy lines (the last slot is the rest)
+	static u32 sw_slot(atomic_t<u64>* keys, u32 count, u64 key)
+	{
+		const u64 gen = key >> 32;
+		u32 k = 0;
+
+		for (; k < count - 1; k++)
+		{
+			const u64 have = keys[k].load();
+
+			if (have == key || ((have >> 32) != gen && (keys[k].compare_and_swap_test(have, key) || keys[k].load() == key)))
+			{
+				break;
+			}
+		}
+
+		return k;
+	}
+
+	// X549 build 2: JQSW (SP85): this thread's class totals into the shared counters (out_flush, 50 a second at most)
+	static void sw_flush()
+	{
+		auto& c = t_sc;
+
+		if (!c.dirty)
+		{
+			return;
+		}
+
+		c.dirty = false;
+		const u64 gen = s_out_lgen.load();
+
+		for (u32 cls = 0; cls < sw_classes; cls++)
+		{
+			if (c.n[cls]) s_sw_n[cls] += std::exchange(c.n[cls], 0);
+			if (c.t[cls]) s_sw_t[cls] += std::exchange(c.t[cls], 0);
+			if (c.cpu_n[cls]) s_sw_cpu_n[cls] += std::exchange(c.cpu_n[cls], 0);
+			if (c.cpu[cls]) s_sw_cpu[cls] += std::exchange(c.cpu[cls], 0);
+			if (c.cpu_wall[cls]) s_sw_cpu_wall[cls] += std::exchange(c.cpu_wall[cls], 0);
+
+			for (u32 b = 0; b < sw_bins; b++)
+			{
+				if (c.h[cls][b]) s_sw_h[cls * sw_bins + b] += std::exchange(c.h[cls][b], 0);
+			}
+
+			for (u32 k = 0; k < sw_kinds; k++)
+			{
+				if (c.sn[cls][k]) s_sw_sn[cls * sw_kinds + k] += std::exchange(c.sn[cls][k], 0);
+				if (c.st[cls][k]) s_sw_st[cls * sw_kinds + k] += std::exchange(c.st[cls][k], 0);
+				if (c.sb[cls][k]) s_sw_sb[cls * sw_kinds + k] += std::exchange(c.sb[cls][k], 0);
+			}
+
+			for (u32 i = 0; i < sw_tcodes; i++)
+			{
+				if (!c.code_n[cls][i]) continue;
+
+				const u32 k = cls * sw_gcodes + sw_slot(s_sw_ckey + cls * sw_gcodes, sw_gcodes, gen << 32 | c.code[cls][i]);
+				s_sw_cn[k] += std::exchange(c.code_n[cls][i], 0);
+				s_sw_ct[k] += std::exchange(c.code_t[cls][i], 0);
+				c.code[cls][i] = 0;
+			}
+
+			for (u32 i = 0; i < sw_tpcs; i++)
+			{
+				if (!c.pc_n[cls][i]) continue;
+
+				const u32 k = cls * sw_gpcs + sw_slot(s_sw_pkey + cls * sw_gpcs, sw_gpcs, gen << 32 | c.pc[cls][i]);
+				s_sw_pn[k] += std::exchange(c.pc_n[cls][i], 0);
+				s_sw_pt[k] += std::exchange(c.pc_t[cls][i], 0);
+				c.pc[cls][i] = 0;
+			}
+		}
+	}
+
+	// X549 build 2: KOTELL (SP86): this thread's counters into the shared ones
+	static void kt_flush()
+	{
+		for (u32 i = 0; i < kc_count; i++)
+		{
+			if (t_kt.c[i]) s_kt[i] += std::exchange(t_kt.c[i], 0);
+		}
+	}
+
+	// X549 build 2: a new window with nothing old in it (out_flush, after 2 s with no flush)
+	static void sw_clear()
+	{
+		for (auto& v : s_sw_n) v.release(0);
+		for (auto& v : s_sw_t) v.release(0);
+		for (auto& v : s_sw_h) v.release(0);
+		for (auto& v : s_sw_cpu_n) v.release(0);
+		for (auto& v : s_sw_cpu) v.release(0);
+		for (auto& v : s_sw_cpu_wall) v.release(0);
+		for (auto& v : s_sw_sn) v.release(0);
+		for (auto& v : s_sw_st) v.release(0);
+		for (auto& v : s_sw_sb) v.release(0);
+		for (auto& v : s_sw_cn) v.release(0);
+		for (auto& v : s_sw_ct) v.release(0);
+		for (auto& v : s_sw_pn) v.release(0);
+		for (auto& v : s_sw_pt) v.release(0);
+		for (auto& v : s_kt) v.release(0);
+	}
+
+	// X549 build 2: JQSW's line (SP85, with SP70=1 and SP74=1), right after JQOUT's; its counters are emptied either way.
+	// lgen: the window generation the shared slots were keyed with (SPUOUT's busy lines' generation)
+	static void sw_print(u64 lgen, u32 threads, double secs)
+	{
+		const double ms_per = 1000. / out_freq();
+		u64 n[sw_classes], t[sw_classes], h[sw_classes][sw_bins], cpu_n[sw_classes], cpu[sw_classes], cpu_wall[sw_classes];
+		u64 sn[sw_classes][sw_kinds], st[sw_classes][sw_kinds], sb[sw_classes][sw_kinds];
+
+		struct key_row
+		{
+			u32 slot, v;
+			u64 n, t;
+		};
+
+		key_row crow[sw_classes][sw_gcodes]{};
+		key_row prow[sw_classes][sw_gpcs]{};
+
+		for (u32 cls = 0; cls < sw_classes; cls++)
+		{
+			n[cls] = s_sw_n[cls].exchange(0);
+			t[cls] = s_sw_t[cls].exchange(0);
+			cpu_n[cls] = s_sw_cpu_n[cls].exchange(0);
+			cpu[cls] = s_sw_cpu[cls].exchange(0);
+			cpu_wall[cls] = s_sw_cpu_wall[cls].exchange(0);
+
+			for (u32 b = 0; b < sw_bins; b++)
+			{
+				h[cls][b] = s_sw_h[cls * sw_bins + b].exchange(0);
+			}
+
+			for (u32 k = 0; k < sw_kinds; k++)
+			{
+				sn[cls][k] = s_sw_sn[cls * sw_kinds + k].exchange(0);
+				st[cls][k] = s_sw_st[cls * sw_kinds + k].exchange(0);
+				sb[cls][k] = s_sw_sb[cls * sw_kinds + k].exchange(0);
+			}
+
+			for (u32 k = 0; k < sw_gcodes; k++)
+			{
+				const u64 key = s_sw_ckey[cls * sw_gcodes + k].load();
+				const u64 cn = s_sw_cn[cls * sw_gcodes + k].exchange(0);
+				const u64 ct = s_sw_ct[cls * sw_gcodes + k].exchange(0);
+				const bool mine = k == sw_gcodes - 1 || (key >> 32) == lgen;
+				crow[cls][k] = {k, static_cast<u32>(key), mine ? cn : u64{0}, mine ? ct : u64{0}};
+			}
+
+			for (u32 k = 0; k < sw_gpcs; k++)
+			{
+				const u64 key = s_sw_pkey[cls * sw_gpcs + k].load();
+				const u64 pn = s_sw_pn[cls * sw_gpcs + k].exchange(0);
+				const u64 pt = s_sw_pt[cls * sw_gpcs + k].exchange(0);
+				const bool mine = k == sw_gpcs - 1 || (key >> 32) == lgen;
+				prow[cls][k] = {k, static_cast<u32>(key), mine ? pn : u64{0}, mine ? pt : u64{0}};
+			}
+		}
+
+		if (!vd1::live(vd1::lf::SP85) || !vd1::live(vd1::lf::SP74))
+		{
+			return;
+		}
+
+		const double us_per = 1e6 / out_freq();
+		std::string body;
+
+		for (u32 cls = 0; cls < sw_classes; cls++)
+		{
+			std::string hist, sites, inner, codes, pcs;
+
+			for (u32 b = 0; b < sw_bins; b++)
+			{
+				fmt::append(hist, "%s%llu", b ? "/" : "", h[cls][b]);
+			}
+
+			u64 outer_t = 0;
+
+			for (u32 k = 0; k < sw_kinds; k++)
+			{
+				std::string& out = k < sw_outer ? sites : inner;
+				const bool bytes = k == vd1::sw_get || k == vd1::sw_put || k == vd1::sw_list || k == vd1::sw_memcpy;
+
+				if (k < sw_outer)
+				{
+					outer_t += st[cls][k];
+				}
+
+				if (bytes)
+				{
+					fmt::append(out, "%s%s %llu:%.2f:%.1f", out.empty() ? "" : ", ", sw_names[k], sn[cls][k], st[cls][k] * ms_per, sb[cls][k] / 1024.);
+				}
+				else
+				{
+					fmt::append(out, "%s%s %llu:%.2f", out.empty() ? "" : ", ", sw_names[k], sn[cls][k], st[cls][k] * ms_per);
+				}
+			}
+
+			std::sort(crow[cls], crow[cls] + sw_gcodes, [](const key_row& a, const key_row& b) { return a.t > b.t || (a.t == b.t && a.n > b.n); });
+			std::sort(prow[cls], prow[cls] + sw_gpcs, [](const key_row& a, const key_row& b) { return a.t > b.t; });
+
+			for (u32 k = 0, shown = 0; k < sw_gcodes && shown < 6; k++)
+			{
+				if (!crow[cls][k].n) continue;
+
+				shown++;
+
+				if (crow[cls][k].slot == sw_gcodes - 1 || crow[cls][k].v == 0xffffffffu)
+				{
+					fmt::append(codes, " the rest:%llu:%.2f", crow[cls][k].n, crow[cls][k].t * ms_per);
+					continue;
+				}
+
+				fmt::append(codes, " 0x%x:%llu:%.2f", crow[cls][k].v, crow[cls][k].n, crow[cls][k].t * ms_per);
+			}
+
+			for (u32 k = 0, shown = 0; k < sw_gpcs && shown < 6; k++)
+			{
+				if (!prow[cls][k].n) continue;
+
+				shown++;
+
+				if (prow[cls][k].slot == sw_gpcs - 1 || prow[cls][k].v == 0xffffffffu)
+				{
+					fmt::append(pcs, " the rest:%llu:%.1f", prow[cls][k].n, prow[cls][k].t * ms_per);
+					continue;
+				}
+
+				fmt::append(pcs, " 0x%05x:%llu:%.1f", prow[cls][k].v, prow[cls][k].n, prow[cls][k].t * ms_per);
+			}
+
+			const double guest = (static_cast<double>(t[cls]) - static_cast<double>(outer_t)) * ms_per;
+			std::string cpus = "n/a";
+
+			if (cpu_n[cls])
+			{
+				cpus = fmt::format("%llu stretches, CPU %.1f ms of %.1f ms (not running %.1f ms)", cpu_n[cls], cpu[cls] / 1e6, cpu_wall[cls] * ms_per,
+					cpu_wall[cls] * ms_per - cpu[cls] / 1e6);
+			}
+
+			fmt::append(body, "%s%s: %llu stretches, %.1f ms (%.1f us each), us <100/100-250/250-500/500-1000/1000-2000/2000+: %s; "
+				"sites count:ms[:KiB]: %s; sites' sum %.1f ms, guest code %.1f ms; inside them count:ms: %s; stop codes code:count:ms:%s; "
+				"start pcs pc:count:ms:%s; thread CPU (SP85=2): %s",
+				cls ? "; " : "", sw_class_names[cls], n[cls], t[cls] * ms_per, n[cls] ? t[cls] * us_per / n[cls] : 0., hist,
+				sites, outer_t * ms_per, guest, inner, codes, pcs, cpus);
+		}
+
+		spu_log.warning("vanillad1: JQSW 10s: SP85=%u SP74=%u SP70=%u: threads %u; %s (%.1f s)",
+			vd1::live(vd1::lf::SP85), vd1::live(vd1::lf::SP74), vd1::live(vd1::lf::SP70), threads, body, secs);
+	}
+
+	// X549 build 2: KOTELL's line (SP86), after JQOUT's (or SPUOUT's when SP74=0); its counters are emptied either way
+	static void kt_print(double secs)
+	{
+		u64 c[kc_count];
+
+		for (u32 i = 0; i < kc_count; i++)
+		{
+			c[i] = s_kt[i].exchange(0);
+		}
+
+		if (!vd1::live(vd1::lf::SP86))
+		{
+			return;
+		}
+
+		std::string reasons;
+
+		for (u32 r = 0; r < kr_count; r++)
+		{
+			fmt::append(reasons, "%s%s %llu", r ? ", " : "", kr_names[r], c[kc_reason + r]);
+		}
+
+		const u32 flags1 = s_kt_flags1.load();
+
+		spu_log.warning("vanillad1: KOTELL 10s: SP86=%u SP70=%u SP74=%u: flags1 0x%02x (32 workloads %s); tested %llu (told %llu, changed unnotified %llu, not known %llu); "
+			"let through by reason: %s (ready with the host's cap full %llu); said nothing %llu: swallowed %llu, delivered at the deadline %llu, a swallow ended by a later wake %llu; "
+			"the run after (SP74=1): nothing then fruitless %llu, nothing then work taken %llu (the line unchanged since the test %llu), "
+			"a wake then work taken %llu, a wake then fruitless %llu, a deadline delivery then work taken %llu, then fruitless %llu; verdicts not followed %llu (%.1f s)",
+			vd1::live(vd1::lf::SP86), vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP74), flags1 & 0xffu, flags1 == 0xffffffffu ? "not seen" : (flags1 & 0x40u) ? "yes" : "no",
+			c[kc_tested], c[kc_told], c[kc_unnot], c[kc_unknown], reasons, c[kc_rcap], c[kc_nothing], c[kc_swallow], c[kc_deadline], c[kc_later],
+			c[kc_nf], c[kc_nt], c[kc_nt_same], c[kc_wt], c[kc_wf], c[kc_dt], c[kc_df], c[kc_lost], secs);
+	}
 
 	static void out_flush(u64 now)
 	{
@@ -5049,6 +5997,10 @@ namespace vd1_jq
 			t_o.j_pc[i] = 0;
 		}
 
+		// X549 build 2: JQSW (SP85) and KOTELL (SP86): their counters (nothing unless they were on)
+		sw_flush();
+		kt_flush();
+
 		const u64 now_us = get_system_time();
 
 		// Nobody flushed for 2 s (SP70 was off, or everything stopped): a new window, nothing old in it
@@ -5063,6 +6015,7 @@ namespace vd1_jq
 			for (auto& v : s_jq) v.release(0);
 			for (auto& v : s_jq_pn) v.release(0);
 			for (auto& v : s_jq_pt) v.release(0);
+			sw_clear(); // X549 build 2: JQSW, KOTELL
 			s_out_lgen++;
 			s_out_threads.release(0);
 			s_out_window++;
@@ -5223,6 +6176,8 @@ namespace vd1_jq
 
 		if (!vd1::live(vd1::lf::SP74))
 		{
+			sw_print(lgen, threads, secs); // X549 build 2: empties JQSW's counters (it prints only with SP74=1)
+			kt_print(secs);                // X549 build 2: KOTELL
 			return;
 		}
 
@@ -5276,6 +6231,9 @@ namespace vd1_jq
 			vd1::live(vd1::lf::SP74), vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP49), threads, jq_t * ms_per / 1000. / secs, jq_t * ms_per, ends,
 			j[jc_dsp_n], j[jc_dsp_t] * ms_per, j[jc_dsp_n] ? j[jc_dsp_t] * us_per / j[jc_dsp_n] : 0., hist, pcs,
 			kept, j[jc_took_n], j[jc_took_t] * ms_per, j[jc_fruit_n], j[jc_fruit_t] * ms_per, secs);
+
+		sw_print(lgen, threads, secs); // X549 build 2: JQSW (SP85), the same window
+		kt_print(secs);                // X549 build 2: KOTELL (SP86)
 	}
 
 	// SP50 (X529 build 2): a wait in place of a no-op re-queue. Build 1's census: three job kinds are 77 % of all job takes
@@ -8653,6 +9611,43 @@ namespace vd1_spuchk
 
 bool spu_thread::process_mfc_cmd()
 {
+	// vanillad1 (X549 build 2): JQSW (SP85): an MFC command's host time and bytes (one thread-local load when off)
+	vd1::sw_scope vd1_sw_s(vd1::sw_mfc_other);
+
+	if (vd1_sw_s.on) [[unlikely]]
+	{
+		const u32 c = ch_mfc_cmd.cmd;
+		const u32 base = c & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_RESULT_MASK);
+
+		switch (c)
+		{
+		case MFC_GETLLAR_CMD: vd1_sw_s.retag(vd1::sw_getllar); break;
+		case MFC_PUTLLC_CMD: vd1_sw_s.retag(vd1::sw_putllc_ok); break;
+		case MFC_PUTLLUC_CMD:
+		case MFC_PUTQLLUC_CMD: vd1_sw_s.retag(vd1::sw_putlluc); break;
+		default:
+		{
+			if (c & MFC_LIST_MASK)
+			{
+				vd1_sw_s.retag(vd1::sw_list);
+				vd1_sw_s.arg = ch_mfc_cmd.size;
+			}
+			else if (base == MFC_GET_CMD)
+			{
+				vd1_sw_s.retag(vd1::sw_get);
+				vd1_sw_s.arg = ch_mfc_cmd.size;
+			}
+			else if (base == MFC_PUT_CMD || base == MFC_PUTR_CMD)
+			{
+				vd1_sw_s.retag(vd1::sw_put);
+				vd1_sw_s.arg = ch_mfc_cmd.size;
+			}
+
+			break;
+		}
+		}
+	}
+
 	if (vd1::live(vd1::lf::SP38)) [[unlikely]] // vanillad1: X527.15 SP38: counters
 	{
 		vd1_spuchk::tick(*this);
@@ -9116,6 +10111,10 @@ bool spu_thread::process_mfc_cmd()
 		}
 		else if ((_ref<u8>(0x100 + 0x73) & (1u << index)) == 0 && (static_cast<u8>(rdata[0x73]) & (1u << index)) != 0)
 		{
+			// vanillad1 (X549 build 2): JQSW (SP85): the cap's wait (Max SPURS Threads), not marked by SPUOUT
+			const u64 vd1_cw0 = vd1_sw_s.on ? vd1::sw_tick() : 0;
+			const auto vd1_cw_end = [&](u32 kind) { if (vd1_cw0) [[unlikely]] vd1::sw_inner(kind, vd1_cw0); };
+
 			// Wait for other threads to complete their tasks (temporarily)
 			u32 max_run = group->max_run;
 
@@ -9144,7 +10143,9 @@ bool spu_thread::process_mfc_cmd()
 						if (group->spurs_running == max_run - 1)
 						{
 							// Try to let another thread slip in and take over execution
+							const u64 vd1_s0 = vd1_cw0 ? vd1::sw_tick() : 0; // vanillad1 (X549 build 2): JQSW
 							thread_ctrl::wait_for(300);
+							if (vd1_s0) [[unlikely]] vd1::sw_inner(vd1::sw_cap300, vd1_s0);
 
 							// Update value
 							prev_running = group->spurs_running + 1;
@@ -9180,6 +10181,7 @@ bool spu_thread::process_mfc_cmd()
 					{
 						// Timed-out
 						group->spurs_running++;
+						if (vd1_cw0) [[unlikely]] vd1::sw_inner(vd1::sw_capto, 0); // vanillad1 (X549 build 2): JQSW
 						break;
 					}
 
@@ -9212,6 +10214,8 @@ bool spu_thread::process_mfc_cmd()
 				state += cpu_flag::temp;
 				static_cast<void>(test_stopped());
 			}
+
+			vd1_cw_end(vd1::sw_capwait); // vanillad1 (X549 build 2): JQSW, the whole cap check (waited or not)
 		}
 
 		if (do_putllc(ch_mfc_cmd))
@@ -9281,6 +10285,11 @@ bool spu_thread::process_mfc_cmd()
 		else
 		{
 			ch_atomic_stat.set_value(MFC_PUTLLC_FAILURE);
+
+			if (vd1_sw_s.on) [[unlikely]]
+			{
+				vd1_sw_s.retag(vd1::sw_putllc_fail); // vanillad1 (X549 build 2): JQSW
+			}
 		}
 
 		// vanillad1 (X527.16b): the JobQueue kernel mutex's tries and releases (SP10, SP11), either result
@@ -9899,6 +10908,8 @@ s64 spu_thread::get_ch_value(u32 ch)
 {
 	if (ch < 128) spu_log.trace("get_ch_value(ch=%s)", spu_ch_name[ch]);
 
+	vd1::sw_scope vd1_sw_s(vd1::sw_rdch); // vanillad1 (X549 build 2): JQSW (SP85), a channel read's host time
+
 	auto read_channel = [&](spu_channel& channel) -> s64
 	{
 		if (channel.get_count() == 0)
@@ -10103,6 +11114,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 		const usz seed = (utils::get_tsc() >> 8) % 100;
 
+		// vanillad1 (X549 build 2): KOTELL (SP86=1): when a swallowed change must reach the guest at the latest (0 = none)
+		u64 vd1_kt_deadline = 0;
+
 		usz cache_line_waiter_index = umax;
 
 		auto check_cache_line_waiter = [&]()
@@ -10217,9 +11231,37 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 				bool set_lr = false;
 
-				if (!vm::check_addr(raddr) || rtime != vm::reservation_acquire(raddr))
+				// vanillad1 (X549 build 2): KOTELL (SP86=1): a swallowed change's deadline passed (the line's wait bound, 200 us)
+				if (vd1_kt_deadline) [[unlikely]]
+				{
+					if (get_system_time() >= vd1_kt_deadline)
+					{
+						vd1_kt_deadline = 0;
+						vd1_jq::kt_deadline_hit();
+						set_lr = true;
+					}
+				}
+
+				if (set_lr)
+				{
+					// The deadline: the event goes to the guest (below)
+				}
+				else if (!vm::check_addr(raddr) || rtime != vm::reservation_acquire(raddr))
 				{
 					set_lr = true;
+
+					// vanillad1 (X549 build 2): KOTELL (SP86): the kept-out SPU's tell with nothing to take (vd1_jq::kt_filter); one
+					// load of the live switch when off, only when the line's time moved
+					if (const u32 vd1_kt = vd1::live(vd1::lf::SP86)) [[unlikely]]
+					{
+						if (mask1 == SPU_EVENT_LR && !g_cfg.core.spu_accurate_reservations && vm::check_addr(raddr) && vd1_jq::kt_filter(*this, vd1_kt, *resrv_mem, vd1_kt_deadline))
+						{
+							// The reservation now holds the line as read: the waiter slot was registered with the old data's hash
+							deregister_cache_line_waiter(cache_line_waiter_index);
+							cache_line_waiter_index = register_cache_line_waiter(raddr);
+							continue;
+						}
+					}
 				}
 				else if (!cmp_rdata(rdata, *resrv_mem))
 				{
@@ -10369,7 +11411,9 @@ s64 spu_thread::get_ch_value(u32 ch)
 								const u32 vd1_a = raddr;
 								const bool vd1_out = vd1::live(vd1::lf::SP70) != 0;
 								if (vd1_out) [[unlikely]] vd1_jq::out_begin(*this, vd1_jq::oh_ewait);
-								utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{200'000});
+								// vanillad1 (X549 build 2): KOTELL (SP86=1): no longer than a swallowed change's deadline (200 us as before otherwise)
+								const u64 vd1_wait_ns = vd1_kt_deadline ? std::clamp<u64>((vd1_kt_deadline - std::min(vd1_kt_deadline, get_system_time())) * 1000, 1000, 200'000) : u64{200'000};
+								utils::bless<atomic_t<u32>>(&wait_var->raw().wait_flag)->wait(flag_val, atomic_wait_timeout{vd1_wait_ns});
 								if (vd1_out) [[unlikely]] vd1_jq::out_end(static_cast<u32>(wait_var - vm::g_resrv_waiters_count.data()), vd1_changed(vd1_a), 200);
 							}
 
@@ -10543,6 +11587,8 @@ s64 spu_thread::get_ch_value(u32 ch)
 bool spu_thread::set_ch_value(u32 ch, u32 value)
 {
 	if (ch < 128) spu_log.trace("set_ch_value(ch=%s, value=0x%x)", spu_ch_name[ch], value);
+
+	vd1::sw_scope vd1_sw_s(vd1::sw_wrch); // vanillad1 (X549 build 2): JQSW (SP85), a channel write's host time
 
 	switch (ch)
 	{
@@ -11016,6 +12062,10 @@ extern void resume_spu_thread_group_from_waiting(spu_thread& spu, std::array<sha
 
 bool spu_thread::stop_and_signal(u32 code)
 {
+	// vanillad1 (X549 build 2): JQSW (SP85), stop and signal by code
+	vd1::sw_scope vd1_sw_s(vd1::sw_stop);
+	vd1_sw_s.arg = code;
+
 	auto set_status_npc = [&]()
 	{
 		status_npc.atomic_op([&](status_npc_sync_var& state)

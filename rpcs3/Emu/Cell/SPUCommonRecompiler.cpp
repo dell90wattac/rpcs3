@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "SPURecompiler.h"
+#include "Emu/vd1_live.h" // vanillad1 (X549 build 2): JQSW's dispatch sites (SP85)
 
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -2150,6 +2151,15 @@ spu_recompiler_base::~spu_recompiler_base()
 
 void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 {
+	// vanillad1 (X549 build 2): JQSW (SP85): the dispatcher's C++ slow path (a function not found by the trampolines), its
+	// analyse and compile (a cache lookup or a real compile), and the verification failures of a patched patchpoint
+	vd1::sw_scope vd1_sw_s(vd1::sw_disp);
+
+	if (rip && vd1_sw_s.on) [[unlikely]]
+	{
+		vd1::sw_inner(vd1::sw_vfail, 0);
+	}
+
 	// If code verification failed from a patched patchpoint, clear it with a dispatcher jump
 	if (rip)
 	{
@@ -2218,6 +2228,7 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 	// Compile
 	if (spu._ref<u32>(spu.pc) == 0u)
 	{
+		vd1_sw_s.close(); // vanillad1 (X549 build 2): g_escape does not return
 		spu_runtime::g_escape(&spu);
 		return;
 	}
@@ -2225,12 +2236,16 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 #if defined(__APPLE__)
 	pthread_jit_write_protect_np(false);
 #endif
+	const u64 vd1_a0 = vd1_sw_s.on ? vd1::sw_tick() : 0; // vanillad1 (X549 build 2): JQSW
 	auto program = spu.jit->analyse(spu._ptr<u32>(0), spu.pc);
+	if (vd1_a0) [[unlikely]] vd1::sw_inner(vd1::sw_analyse, vd1_a0);
+	const u64 vd1_c0 = vd1_sw_s.on ? vd1::sw_tick() : 0;
 #ifdef ARCH_ARM64
 	const auto func = compile_spu_llvm_with_retry(spu.jit, program);
 #else
 	const auto func = spu.jit->compile(std::move(program));
 #endif
+	if (vd1_c0) [[unlikely]] vd1::sw_inner(vd1::sw_compile, vd1_c0);
 
 	if (!func)
 	{
@@ -2257,6 +2272,7 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 	asm("ISB");
 	asm("DSB ISH");
 #endif
+	vd1_sw_s.close(); // vanillad1 (X549 build 2): g_tail_escape does not return
 	spu_runtime::g_tail_escape(&spu, func, nullptr);
 }
 
@@ -2272,6 +2288,9 @@ void spu_recompiler_base::branch(spu_thread& spu, void*, u8* rip)
 	{
 		spu_log.todo("Special branch patchpoint hit.\nPlease report to the developer (0x%05x).", ls_off);
 	}
+
+	// vanillad1 (X549 build 2): JQSW (SP85): a branch patchpoint's lookup (spu_runtime::find compares the code)
+	vd1::sw_scope vd1_sw_s(vd1::sw_branch);
 
 	// Find function
 	const auto func = spu.jit->get_runtime().find(static_cast<u32*>(spu._ptr<void>(0)), spu.pc);
@@ -2353,6 +2372,7 @@ void spu_recompiler_base::branch(spu_thread& spu, void*, u8* rip)
 #error "Unimplemented"
 #endif
 
+	vd1_sw_s.close(); // vanillad1 (X549 build 2): g_tail_escape does not return
 	spu_runtime::g_tail_escape(&spu, func, rip);
 }
 
