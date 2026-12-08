@@ -26,6 +26,24 @@
 //   loop_point: no handler on the stack; a flip can come inside one, e.g. the semaphore acquire's wait), never inside a draw.
 //   0 -> 2 = the full copy as for mode 1, then vd1_ev::enter_t1 and bind_t1(true); 2 -> 0 = drain, a leftover carry applied,
 //   leave_t1, bind_t1(false); 1 <-> 2 goes through 0.
+//
+// vanillad1: X548.3 T2, first piece: the ticket cut (s2t_brief.md "T2, first piece"; the record form and its contract in
+// vd1_events.h, builder A's; re/notes/X548.3/t2b_builder.md). Mode 2 only; modes 0 and 1 as they were.
+//   - A post (post_raw) is a TICKET only when the event needs register state (vd1_ev::wants_ticket: the clause, or marks
+//     pending and a kind whose back half reads registers); else an EVENT RECORD (post_record: header, carry, payload; never
+//     applied, never checked). A ticket takes all of A's carry, a record what take_carry gives it (GET; the texture marks
+//     only with no marks pending).
+//   - B's own syncs (cpu_wait, loop_point, the flip, a missed sync) build a ticket only with marks pending (or a clause): a
+//     carry alone waits for A's next post (counted: "carry waits"). Where the RSX thread itself stops (cpu_wait, on_task's
+//     external pause) GET due goes as a stop record (stop_get), as A's own stops do.
+//   - Folding: a record B may run later (vd1_ev::may_fold) that has no guest-visible effect (b_folds: the draw flag, and
+//     the 'A' / 'R' label-flush positions whose acquire / reference post follows at once) is left in the stream; every post
+//     and every B sync drains the stream FIRST (drain_waiting), so it runs before anything after it, and B's own work at a
+//     sync (the local task's submit) comes after it, as stock ordered them. At most one entry waits at a drain's start, so a
+//     drain nested inside an event never takes an event posted before the one running (T1's nesting rule kept).
+//   - B's draw flag (g_b.in_draw) follows the events in stream order, by construction (execute: begin sets it, end and
+//     abort_draw clear it, draw_flag sets A's value; RSXThread.cpp's recover_fifo posts draw_flag for an open empty clause):
+//     equal to A's in_begin_end at every FIFO loop point once the stream is drained (checked there, after the drain).
 
 #include "Emu/RSX/vd1_halves.h"
 #include "Emu/RSX/vd1_ticket.h"
@@ -52,9 +70,11 @@ namespace rsx::vd1_s2
 	// The executor's depth (it nests: a ticket built while one runs is taken inside it); RSX thread only
 	inline u32 g_exec_depth = 0;
 
-	// B's own state in mode 2 (never read by A). in_draw: B's draw flag, set by thread::begin, cleared by thread::end (the
-	// shells; RSXThread.cpp). T1 still runs B's tests on in_begin_end (exact on one thread); this one is checked against it
-	// at the FIFO loop's point (STREAM: "B's draw flag") as the evidence for T2, where B cannot read A's flag.
+	// B's own state in mode 2 (never read by A). in_draw: B's draw flag. vanillad1: X548.3 T2 cut: set from the events in
+	// stream order (execute below: begin -> up, end / abort_draw -> down; draw_flag -> A's value, vd1_ev::exec_draw_flag), no
+	// longer by the shells (T1: thread::begin / end, which left it up at A's empty END and down at A's invalid BEGIN: T1's
+	// 36 k differences a 10 s). B's tests still read in_begin_end (exact on one thread); this one is checked against it at the
+	// FIFO loop's point (STREAM: "B's draw flag"), where T2's B reads its own.
 	struct b_state_t
 	{
 		bool in_draw = false;
@@ -132,6 +152,18 @@ namespace rsx::vd1_s2
 				exec_b(ctx, kind);
 				sc.exec_b++;
 			}
+
+			// vanillad1: X548.3 T2 cut (the lead's (c)): B's draw flag from the event, in stream order, after its back half (A
+			// sets in_begin_end after the begin post and clears it after the end post; abort_draw: recover_fifo cleared it before;
+			// draw_flag: A's value, written by its back half above)
+			if (kind == event::begin)
+			{
+				g_b.in_draw = true;
+			}
+			else if (kind == event::end || kind == event::abort_draw)
+			{
+				g_b.in_draw = false;
+			}
 		}
 		if (outer)
 		{
@@ -160,6 +192,35 @@ namespace rsx::vd1_s2
 		vd1_stream::g_ctr.tsc_compare += utils::get_tsc() - t0;
 	}
 
+	// vanillad1: X548.3 T2 cut (t1_review.md finding 6; vd1_ev::max_payload_words): a payload too big for the caller's 64
+	// words on the stack goes to a fixed buffer, one per executor depth (a nested take runs one depth deeper while the outer
+	// event still reads its own), not the heap. Past the bound or the depths (never: NV308A's COLOR ensure()s its 0x700
+	// words; nesting is a flip or a missed sync inside an event) the vector as in T1. RSX thread only.
+	inline constexpr u32 payload_depths = 4;
+	inline u32 g_payload_buf[payload_depths][vd1_ev::max_payload_words];
+
+	inline const u32* copy_payload(const u32* src, u32 words, u32 (&small)[64], std::vector<u32>& large)
+	{
+		if (words <= std::size(small))
+		{
+			if (words)
+			{
+				std::memcpy(small, src, words * 4);
+			}
+			return small;
+		}
+
+		if (words <= vd1_ev::max_payload_words && g_exec_depth < payload_depths) [[likely]]
+		{
+			u32* const buf = g_payload_buf[g_exec_depth];
+			std::memcpy(buf, src, words * 4);
+			return buf;
+		}
+
+		large.assign(src, src + words);
+		return large.data();
+	}
+
 	// vanillad1: X548.3 T1: B takes one ticket in mode 2: apply into B's file, the check, then the event (from_ring: popped
 	// first, its carry and payload copied out, so a ticket built while this one runs cannot land on it)
 	inline void take_t1(const u32* t, bool from_ring)
@@ -184,23 +245,7 @@ namespace rsx::vd1_s2
 
 		u32 small[64];
 		std::vector<u32> large;
-		const u32* pl = nullptr;
-		if (pt.payload)
-		{
-			if (pt.payload_words <= std::size(small))
-			{
-				if (pt.payload_words)
-				{
-					std::memcpy(small, pt.payload, pt.payload_words * 4);
-				}
-				pl = small;
-			}
-			else
-			{
-				large.assign(pt.payload, pt.payload + pt.payload_words);
-				pl = large.data();
-			}
-		}
+		const u32* const pl = pt.payload ? copy_payload(pt.payload, pt.payload_words, small, large) : nullptr;
 
 		if (from_ring)
 		{
@@ -208,6 +253,34 @@ namespace rsx::vd1_s2
 		}
 
 		execute(kind, pt.carry ? &carry : nullptr, pl, pt.payload_words, pt.flags);
+	}
+
+	// vanillad1: X548.3 T2 cut: B takes one event record (mode 2; vd1_events.h rec_*): nothing applied, no check (with marks
+	// pending B's file lags A's by them, by design: the next ticket brings them); its carry and payload copied out, the
+	// record popped, then the event run as take_t1 runs a ticket's
+	inline void take_rec(const u32* t)
+	{
+		const u32 size = t[0];
+		const u32 rf = t[1] >> 16;
+		const event kind = static_cast<event>(t[1] & 0xffff);
+		const u32* p = t + vd1_ev::rec_hdr_words;
+
+		vd1_ev::carry_t carry{};
+		if (rf & vd1_ev::rec_carry)
+		{
+			std::memcpy(&carry, p, sizeof(carry));
+			p += vd1_ticket::carry_words;
+		}
+
+		const u32 words = (rf & vd1_ev::rec_payload) ? static_cast<u32>((t + size) - p) : 0;
+		u32 small[64];
+		std::vector<u32> large;
+		const u32* const pl = (rf & vd1_ev::rec_payload) ? copy_payload(p, words, small, large) : nullptr;
+
+		vd1_stream::g_ring.pop(size);
+
+		// rec_carry / rec_payload are the ticket's flag_carry / flag_payload (vd1_ticket.h): execute reads them alike
+		execute(kind, (rf & vd1_ev::rec_carry) ? &carry : nullptr, pl, words, rf);
 	}
 
 	// B: every ticket in the stream, in order, into B's file (mode 2: and its event run)
@@ -218,7 +291,14 @@ namespace rsx::vd1_s2
 		{
 			while (const u32* t = ring.peek())
 			{
-				take_t1(t, true);
+				if (vd1_ticket::is_record(t)) // vanillad1: X548.3 T2 cut: a record is never applied
+				{
+					take_rec(t);
+				}
+				else
+				{
+					take_t1(t, true);
+				}
 			}
 			return;
 		}
@@ -259,10 +339,31 @@ namespace rsx::vd1_s2
 		g_a_tail = { fn, thr, draws, forced };
 	}
 
+	// vanillad1: X548.3 T2 cut (mode 2): what waits in the stream (a folded record) runs now, before the post or B's own work
+	// that called this (every post and every B sync starts here, so at most one entry waits and it runs first). The time is
+	// B's (applying), less the executor's.
+	inline void drain_waiting()
+	{
+		if (!vd1_stream::g_ring.peek()) [[likely]]
+		{
+			return;
+		}
+
+		auto& sc = vd1_stream::g_ctr;
+		const u64 t0 = utils::get_tsc();
+		const u64 exec0 = sc.tsc_exec;
+		drain();
+		const u64 d = utils::get_tsc() - t0;
+		sc.tsc_apply += d - std::min<u64>(sc.tsc_exec - exec0, d);
+	}
+
 	// A sync point, mode 1: the marks (and the clause when asked) as one ticket in the stream; B, the same thread, takes it
 	// at once. A sync with nothing to carry builds nothing.
-	// vanillad1: X548.3 T1: mode 2: the same ticket plus A's carry (when due: a reason for a ticket on its own) and xin's
-	// payload (post_raw) or B's own case (post_b); B runs the event in the drain. xin is ignored outside mode 2.
+	// vanillad1: X548.3 T2 cut: mode 2: the stream drained first (drain_waiting); a ticket only with marks pending or a clause
+	// (A's posts reach here only when vd1_ev::wants_ticket said so); a carry alone builds nothing (it waits for A's next post,
+	// or a stop record: stop_get); a ticket takes all of the carry.
+	// vanillad1: X548.3 T1: mode 2: the same ticket plus A's carry (when due; T2 cut: no longer a reason for a ticket on its
+	// own) and xin's payload (post_raw) or B's own case (post_b); B runs the event in the drain. xin is ignored outside mode 2.
 	inline void sync_slow(event kind, bool clause, const vd1_ticket::extra_t* xin = nullptr)
 	{
 		auto& sc = vd1_stream::g_ctr;
@@ -273,14 +374,27 @@ namespace rsx::vd1_s2
 		const vd1_ticket::extra_t* x = nullptr;
 		if (m2) [[unlikely]]
 		{
+			// vanillad1: X548.3 T2 cut: a folded record first (B's own work after this sync, and this ticket, come after it)
+			drain_waiting();
+
+			const bool pending = vd1_halves::g_pending.load(std::memory_order_relaxed);
+			if (!pending && !clause && !(xin && (xin->payload || xin->b_case)))
+			{
+				// No register state: no ticket. A's carry (if due) rides A's next post.
+				sc.empty_syncs++;
+				sc.carry_waits += vd1_ev::carry_due();
+				run_a_tail();
+				run_flip_tail();
+				return;
+			}
+
 			if (xin)
 			{
 				xt = *xin;
 			}
-			if (vd1_ev::carry_due())
+			carry = vd1_ev::take_carry(true, pending); // a ticket: all of it (cleared from g_carry)
+			if (carry.flags)
 			{
-				carry = vd1_ev::g_carry;
-				vd1_ev::g_carry = {};
 				xt.carry = &carry;
 			}
 			if (xt.carry || xt.payload || xt.b_case)
@@ -413,6 +527,103 @@ namespace rsx::vd1_s2
 	// vanillad1: X548.3 T1: the post (declared in vd1_events.h). Mode 2 only, on A: one ticket of `kind` with the payload's
 	// bytes and tail words as its last section (and the clause for carries_clause(kind), A's carry when due); B runs it
 	// before this returns.
+	// vanillad1: X548.3 T2 cut: the records B leaves in the stream (of those vd1_ev::may_fold allows): no guest-visible effect
+	// and nothing A waits for. The draw flag (B's own state), and the label-flush positions 'A' / 'R' (the acquire / reference
+	// post follows at once and drains them first). Not 'J' / '1': a flush is a guest-visible act, and a jump may lead into a
+	// self-jump spin or an idle FIFO with no post after it (A's idle marker needs GET or label_maybe, both taken by the 'J'
+	// record), which would hold the labels back until the FIFO loop's next point; they run at their post as records.
+	inline bool b_folds(event kind, const void* payload, u32 bytes)
+	{
+		if (!vd1_ev::may_fold(kind, payload, bytes))
+		{
+			return false;
+		}
+
+		if (kind == event::position)
+		{
+			vd1_ev::position_t p;
+			std::memcpy(&p, payload, sizeof(p)); // may_fold checked the size
+			return p.why == 'A' || p.why == 'R';
+		}
+
+		return kind == event::draw_flag;
+	}
+
+	// vanillad1: X548.3 T2 cut: an event record (mode 2, on A; vd1_events.h "the event record"): [0] total words, [1] kind |
+	// (rec_flag | rec_carry | rec_payload) << 16, the carry take_carry gives a record, the payload struct, its tail. Never
+	// applied; B runs it in the drain (take_rec) at once, or at the next post / B sync when b_folds (it is drained first there).
+	inline void post_record(event kind, const vd1_ticket::extra_t& x, bool pending)
+	{
+		auto& sc = vd1_stream::g_ctr;
+		auto& ring = vd1_stream::g_ring;
+		const u64 t0 = utils::get_tsc();
+
+		const vd1_ev::carry_t carry = vd1_ev::take_carry(false, pending);
+		const bool with_carry = carry.flags != 0;
+		const u32 pw = x.payload_words + x.tail_words;
+		const u32 total = vd1_ev::rec_hdr_words + (with_carry ? vd1_ticket::carry_words : 0u) + (x.payload ? pw : 0u);
+
+		u32* out = ring.begin_write(total);
+		if (!out) [[unlikely]]
+		{
+			// Never with drain_waiting first (the ring is empty at a post); kept as sync_slow's back-pressure
+			sc.stop_full++;
+			drain();
+			out = ensure(ring.begin_write(total));
+		}
+
+		out[0] = total;
+		out[1] = static_cast<u32>(kind) | ((vd1_ev::rec_flag | (with_carry ? vd1_ev::rec_carry : 0u) | (x.payload ? vd1_ev::rec_payload : 0u)) << 16);
+		u32* p = out + vd1_ev::rec_hdr_words;
+		if (with_carry)
+		{
+			std::memcpy(p, &carry, vd1_ticket::carry_words * 4);
+			p += vd1_ticket::carry_words;
+		}
+		if (x.payload)
+		{
+			if (x.payload_words)
+			{
+				std::memcpy(p, x.payload, x.payload_words * 4);
+				p += x.payload_words;
+			}
+			if (x.tail_words)
+			{
+				std::memcpy(p, x.tail, x.tail_words * 4);
+				p += x.tail_words;
+			}
+		}
+		ensure(p == out + total);
+		ring.commit();
+		sc.high_water = std::max<u64>(sc.high_water, ring.used());
+
+		const bool fold = x.payload && b_folds(kind, x.payload, x.payload_words * 4);
+		sc.records++;
+		sc.rec_words += total;
+		sc.rec_by_kind[static_cast<u32>(kind)]++;
+		sc.folded += fold;
+		sc.payloads += x.payload != nullptr;
+		sc.payload_words += x.payload ? pw : 0u;
+		sc.carries += with_carry;
+
+		const u64 t1 = utils::get_tsc();
+		sc.tsc_build += t1 - t0;
+		sc.tsc_rec_build += t1 - t0;
+		if (fold)
+		{
+			return; // the next post or B sync drains it first
+		}
+
+		const u64 exec0 = sc.tsc_exec;
+		drain();
+		const u64 d = utils::get_tsc() - t1;
+		sc.tsc_apply += d - std::min<u64>(sc.tsc_exec - exec0, d);
+
+		// As sync_slow's end: A's part of a frame end the event handed over, then a flip's held-back work
+		run_a_tail();
+		run_flip_tail();
+	}
+
 	inline void post_raw(vd1_ticket::event kind, const void* payload, u32 bytes, const u32* tail, u32 tail_words)
 	{
 		ensure(vd1_ev::t1() && payload && bytes % 4 == 0 && (tail || !tail_words));
@@ -421,7 +632,29 @@ namespace rsx::vd1_s2
 		x.payload_words = bytes / 4;
 		x.tail = tail;
 		x.tail_words = tail_words;
-		sync_slow(kind, vd1_ev::carries_clause(kind), &x);
+
+		// vanillad1: X548.3 T2 cut: a folded record first (it may build a ticket of its own: the marks are read after), then
+		// the form: a ticket when the event needs register state, else a record
+		drain_waiting();
+		const bool pending = vd1_halves::g_pending.load(std::memory_order_relaxed);
+		if (vd1_ev::wants_ticket(kind, pending))
+		{
+			sync_slow(kind, vd1_ev::carries_clause(kind), &x);
+			return;
+		}
+
+		post_record(kind, x, pending);
+	}
+
+	// vanillad1: X548.3 T2 cut: the RSX thread stops (cpu_wait; on_task's external pause, RSXThread.cpp): GET A recorded goes to
+	// the guest now, as a stop record (A's own stops post theirs: 'E', 'W', 'F'). Nothing outside mode 2 or with no GET due.
+	// why: 'C' cpu_wait, 'P' the external pause.
+	inline void stop_get(char why)
+	{
+		if (vd1_ev::t1() && vd1_ev::get_due()) [[unlikely]]
+		{
+			post(event::position, vd1_ev::position_t{ vd1_ev::position_stop, static_cast<u32>(why) });
+		}
 	}
 
 	// vanillad1: X548.3 T1: an event of B's own (no payload; exec_b runs it): abort_draw from recover_fifo (mode 2 only)
@@ -531,6 +764,25 @@ namespace rsx::vd1_s2
 		// vanillad1: X548.3 T1: mode 2's executor (s2t_brief.md "Builder B" 5)
 		if (vd1_halves::g_mode == vd1_ev::mode_t1 || sc.payloads || sc.carries)
 		{
+			// vanillad1: X548.3 T2 cut: the cut's own line (s2t_brief.md "T2, first piece": tickets, event records, folded events,
+			// A / B ms a second). Tickets = the first line's (posts that needed register state and B's syncs with marks); records
+			// are not in it. A building = tickets + records; B = applying tickets + taking records, the executor apart.
+			std::string rkinds;
+			for (u32 k = 0; k < static_cast<u32>(event::count); ++k)
+			{
+				if (sc.rec_by_kind[k])
+				{
+					fmt::append(rkinds, " %s %llu", vd1_ticket::event_names[k], sc.rec_by_kind[k]);
+				}
+			}
+
+			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; the cut: tickets %.0f a second, event records %.0f a second (%.1f words each; folded %.0f a "
+				"second), B's own syncs with only a carry waiting %.0f a second; ms a second: A building %.2f (of it the records %.2f), B %.2f (applying and "
+				"taking), the executor %.2f; records by kind:%s",
+				vd1_halves::g_mode, static_cast<f64>(sc.tickets) / secs, static_cast<f64>(sc.records) / secs,
+				sc.records ? static_cast<f64>(sc.rec_words) / static_cast<f64>(sc.records) : 0., static_cast<f64>(sc.folded) / secs,
+				static_cast<f64>(sc.carry_waits) / secs, ms(sc.tsc_build), ms(sc.tsc_rec_build), ms(sc.tsc_apply), ms(sc.tsc_exec), rkinds);
+
 			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; the executor: events posted %.0f a second (payload %.1f KB a second, %.1f words an event), "
 				"carries %.0f a second; events run %llu (from a payload %llu, B's own %llu, no back half %llu); the executor %.2f ms a second (the back "
 				"half itself, outside A building and B applying); B's draw flag checked %llu, differs from A's %llu",
@@ -679,16 +931,20 @@ namespace rsx::vd1_s2
 			switch_mode(want, published_get);
 		}
 
-		if (vd1_ev::t1())
-		{
-			auto& sc = vd1_stream::g_ctr;
-			sc.flag_checks++;
-			sc.flag_diffs += g_b.in_draw != a_in_draw;
-		}
-
+		// vanillad1: X548.3 T2 cut: the position sync first (mode 2: it drains the stream, then a ticket only with marks
+		// pending), then the draw flag check: B has run every event A posted (a folded draw_flag record included), so B's
+		// flag must equal A's here by construction (T1 checked before the sync; the order matters only for a folded record)
 		if (vd1_halves::g_net)
 		{
 			sync_net(event::position, false);
+		}
+
+		if (vd1_ev::t1())
+		{
+			drain_waiting(); // g_net is on in mode 2 (set_net), so this finds the stream empty; kept so the check never reads a lag
+			auto& sc = vd1_stream::g_ctr;
+			sc.flag_checks++;
+			sc.flag_diffs += g_b.in_draw != a_in_draw;
 		}
 	}
 

@@ -7,6 +7,8 @@
 // consumer (on one thread, mode 1, the producer drains the ring first; the stop is counted).
 // The positions are word counts that only grow (the ring index is the count modulo the size), published with release /
 // acquire so the threaded build (S2.3 / S2.4) can keep this as it is. Its counters make the "STREAM 10s" line (vd1_split.h).
+// vanillad1: X548.3 T2 cut: the ring also carries mode 2's event records (vd1_events.h rec_*: two header words, no register
+// state); their word 0 is their size as a ticket's is, so the ring does not tell them apart (vd1_s2::drain does, by rec_flag).
 
 #include "util/types.hpp"
 #include "util/tsc.hpp"
@@ -135,6 +137,15 @@ namespace rsx::vd1_stream
 		u64 tsc_exec = 0;      // the executor's time (outermost only: a nested ticket's time is inside its outer one)
 		u64 flag_checks = 0;   // B's own draw flag (vd1_s2::g_b) against A's in_begin_end at the FIFO loop's point
 		u64 flag_diffs = 0;
+
+		// vanillad1: X548.3 T2 cut (mode 2): the event records (vd1_events.h "the event record": no register state, never
+		// applied) and what waited (s2t_brief.md "T2, first piece")
+		u64 records = 0;       // records written (posts that needed no register state)
+		u64 rec_words = 0;     // their words (header, carry, payload)
+		u64 folded = 0;        // records left in the stream for the next post or B's next sync (not drained at their post)
+		u64 carry_waits = 0;   // B's own syncs that built nothing with A's carry due (it rides A's next post)
+		u64 tsc_rec_build = 0; // A: writing the records (also in tsc_build)
+		u64 rec_by_kind[32]{}; // records by vd1_ticket::event
 	};
 
 	inline ring_t g_ring;
