@@ -39,6 +39,25 @@
 #include <cstring>
 #include <string>
 
+// vanillad1: X548.3 (f) 2: the texture cache asked by the late-read check (RSXThread.cpp lr_check_b, on B = the RSX thread) about a
+// slot's range at B's moment. Here because VKPresent.cpp and RSXThread.cpp both include this header. VKGSRender::flip (VKPresent.cpp)
+// sets the probe and its owner (the renderer) when the owner is not itself: one relaxed load a flip in every mode. The check calls
+// it only for an unexplained difference in mode 4, and only when the owner is the current renderer. The answer: r_ran, the
+// contexts (rsx::texture_upload_context bits) of the sections in the range that are not dirty, r_locked / r_flushable when one is,
+// r_inside when the whole range lies in one section's range.
+namespace rsx
+{
+	class thread;
+}
+
+namespace rsx::vd1_tcq
+{
+	using probe_t = u32 (*)(thread* renderer, u32 ea, u32 len);
+	inline std::atomic<probe_t> g_probe{ nullptr };
+	inline std::atomic<thread*> g_owner{ nullptr }; // as an rsx::thread* (VKGSRender's other base moves the address)
+	enum : u32 { r_ctx_mask = 0xffu, r_locked = 1u << 8, r_flushable = 1u << 9, r_inside = 1u << 10, r_ran = 1u << 31 };
+}
+
 namespace rsx::vd1_wait
 {
 	// What the thread waits for (the kinds a FRAME line splits the window into)

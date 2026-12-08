@@ -232,6 +232,14 @@ namespace rsx::vd1_lr
 		u64 forced_missed = 0;     // self-test: spoiled entries B found equal (the check is blind)
 		u64 off_spacing = 0;       // self-test on: differences on entries A did not spoil (real ones)
 		u64 tsc = 0;
+		// vanillad1: X548.3 (f) 2: the unexplained differences (clean, or behind with no write of B's own there; the self-test's
+		// left out) by the type of the slot the line names (the first one no write of B's own covers), every kind together
+		u64 unexpl_slot[s_count]{};
+		// ... and the texture cache over that slot's range (B's, else A's) at B's moment (vd1_tcq, VKPresent.cpp's probe: the
+		// sections in the range, not dirty, under the cache's reader lock): none; over part of it; the whole range inside one; of
+		// those a render target or blit destination (framebuffer_storage / blit_engine_dst), flushable (GPU-written, not yet
+		// written back), locked; not asked (no probe yet, another renderer, or no range)
+		u64 tc_none = 0, tc_overlap = 0, tc_inside = 0, tc_target = 0, tc_flushable = 0, tc_locked = 0, tc_unasked = 0;
 	};
 
 	inline a_ctr_t g_ca;      // A's
@@ -256,6 +264,94 @@ namespace rsx::vd1_lr
 	inline first_t g_first[3]{};
 	inline u32 g_first_n = 0;
 
+	// vanillad1: X548.3 (f) 2: a window's tally of differences by key (B's thread only; cleared at each line). Open addressing,
+	// key 0 = empty (the keys below always set bit 0); a full table counts the rest as untallied. Each cell keeps the first
+	// values seen (a, b, c) and how often a later one brought another pair (varied).
+	struct tally_t
+	{
+		static constexpr u32 size = 512; // a power of two
+		struct cell_t
+		{
+			u64 key;
+			u32 count;
+			u32 varied;
+			u32 a, b, c;
+		};
+		cell_t cells[size]{};
+		u32 used = 0;
+		u64 untallied = 0;
+
+		void add(u64 key, u32 a, u32 b, u32 c)
+		{
+			u32 i = static_cast<u32>((key * 0x9e3779b97f4a7c15ull) >> 55) & (size - 1);
+			for (u32 n = 0; n < size; ++n, i = (i + 1) & (size - 1))
+			{
+				cell_t& x = cells[i];
+				if (x.key == key)
+				{
+					x.count++;
+					x.varied += x.a != a || x.b != b;
+					return;
+				}
+				if (!x.key)
+				{
+					if (used >= size - size / 8) // kept below 7/8 full: the probe stays short
+					{
+						break;
+					}
+					x = { key, 1, 0, a, b, c };
+					used++;
+					return;
+				}
+			}
+			untallied++;
+		}
+
+		// The n cells with the highest counts among those `pick` accepts, highest first, into out (returns how many)
+		template <typename Pick>
+		u32 top(u32 n, const cell_t** out, Pick&& pick) const
+		{
+			u32 k = 0;
+			for (const cell_t& x : cells)
+			{
+				if (!x.key || !pick(x))
+				{
+					continue;
+				}
+				u32 j = k < n ? k++ : n;
+				if (j == n && x.count <= out[n - 1]->count)
+				{
+					continue;
+				}
+				j = std::min(j, n - 1);
+				while (j > 0 && out[j - 1]->count < x.count)
+				{
+					out[j] = out[j - 1];
+					--j;
+				}
+				out[j] = &x;
+			}
+			return k;
+		}
+
+		void clear()
+		{
+			if (used)
+			{
+				std::memset(cells, 0, sizeof(cells));
+			}
+			used = 0;
+			untallied = 0;
+		}
+	};
+
+	// The late-read check's: key = B's address (else A's) << 32 | slot id << 8 | kind << 4 | 1; a = the range's length, b = the
+	// texture cache's answer (vd1_tcq bits), c = 1 when B was behind
+	inline tally_t g_lr_tally;
+	// The early-read check's (its B side is in RSXThread.cpp beside lr_*; kept here, the one file only RSXThread.cpp includes):
+	// key = the first differing word's address << 32 | site << 8 | 2 when gated | 1; a = A's value, b = B's value, c = the class
+	inline tally_t g_er_tally;
+
 	// B's own guest writes from the events it runs in mode 4 (lr_check_b sees every payload event), by the event's stream
 	// position: a difference B was behind for is B's own when a write of an event B ran between A's moment and its own
 	// ([b_at_a, key)) covers the slot. Writes outside the stream (a flush request served, a deferred zcull report, the
@@ -278,6 +374,8 @@ namespace rsx::vd1_lr
 		g_cb = {};
 		g_first_n = 0;
 		g_wlog_n = 0;
+		g_lr_tally.clear(); // vanillad1: X548.3 (f) 2
+		g_er_tally.clear();
 	}
 
 	// vanillad1: X548.3 T2 review L8: the writes of the events B ran at stream positions in [from, to), merged into sorted ranges

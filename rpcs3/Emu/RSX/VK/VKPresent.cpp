@@ -1046,6 +1046,35 @@ vk::viewable_image* VKGSRender::get_present_source(/* inout */ vk::present_surfa
 
 void VKGSRender::flip(const rsx::display_flip_info_t& info)
 {
+	// vanillad1: X548.3 (f) 2: the late-read check's texture cache probe (vd1_rsxwait.h vd1_tcq), set once per renderer. A lambda
+	// in this member reaches m_texture_cache; called on the RSX thread (B) under the cache's reader lock, as upload_texture's
+	// lookup is (find_texture_from_range: the sections in the range, not dirty)
+	if (rsx::vd1_tcq::g_owner.load(std::memory_order_relaxed) != static_cast<rsx::thread*>(this)) [[unlikely]]
+	{
+		rsx::vd1_tcq::g_probe.store(static_cast<rsx::vd1_tcq::probe_t>([](rsx::thread* renderer, u32 ea, u32 len) -> u32
+		{
+			auto& tc = static_cast<VKGSRender*>(renderer)->m_texture_cache;
+			u32 out = rsx::vd1_tcq::r_ran;
+			if (!len)
+			{
+				return out;
+			}
+			const auto range = utils::address_range32::start_length(ea, len);
+			tc.vd1_vx_locked([&]()
+			{
+				for (const auto* sec : tc.find_texture_from_range<false>(range, 0, 0xFF))
+				{
+					out |= static_cast<u32>(sec->get_context()) & rsx::vd1_tcq::r_ctx_mask;
+					out |= sec->is_locked() ? u32{rsx::vd1_tcq::r_locked} : 0u;
+					out |= sec->is_flushable() ? u32{rsx::vd1_tcq::r_flushable} : 0u;
+					out |= range.inside(sec->get_section_range()) ? u32{rsx::vd1_tcq::r_inside} : 0u;
+				}
+			});
+			return out;
+		}), std::memory_order_relaxed);
+		rsx::vd1_tcq::g_owner.store(static_cast<rsx::thread*>(this), std::memory_order_release);
+	}
+
 	// vanillad1: X548.3 (c) the flip hold (SP81). First: a present still held from the last flip is made now (cut short) or was
 	// made by the worker; its result counts here, before the swapchain checks and this flip's acquire (acquire and present
 	// never overlap). Then this picture's own start and target, for present()
