@@ -1218,9 +1218,14 @@ namespace rsx
 	// re-check a_quiet() before every ack"): A is parked (for this pause or for a switch) and posts nothing; B has run the stream.
 	// Then stock's wait_pause, but a second ack (the lock taken again at once) only if A is still quiet and the stream still run;
 	// else B returns to its loop and acks on a later turn. False: not now (A not yet quiet, or the stream not run).
+	// vanillad1: X548.3 T2 review finding 3: inside an event (g_exec_depth > 0: cpu_wait called mid-event, e.g. a transfer's
+	// reservation stripe an iomap holds while it waits for this ack) B cannot drain the stream, so it acks with A quiet whatever
+	// the ring holds: the entries behind the running event have not run, stock's own state when its RSX thread acks mid-handler
+	// (the later commands not yet read). At B's loop top (depth 0) the ring must still be empty.
 	bool thread::vd1_b_try_pause()
 	{
-		if (!vd1_at::a_quiet() || !vd1_s2::b_caught_up())
+		const bool vd1_mid_event = vd1_s2::g_exec_depth != 0;
+		if (!vd1_at::a_quiet() || (!vd1_mid_event && !vd1_s2::b_caught_up()))
 		{
 			return false;
 		}
@@ -1242,7 +1247,7 @@ namespace rsx
 
 			external_interrupt_ack.store(false);
 
-			if (!(external_interrupt_lock && (cpu_flag::ret - state)) || !vd1_at::a_quiet() || !vd1_s2::b_caught_up())
+			if (!(external_interrupt_lock && (cpu_flag::ret - state)) || !vd1_at::a_quiet() || (!vd1_mid_event && !vd1_s2::b_caught_up()))
 			{
 				return true;
 			}
