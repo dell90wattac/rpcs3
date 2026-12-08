@@ -42,6 +42,10 @@ namespace rsx
 			if (label)
 			{
 				vd1_ev::g_a.label_maybe = false;
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_flush_posted(); // vanillad1: X548.3 T2 lazy: a label-flush marker
+				}
 			}
 		}
 	}
@@ -133,6 +137,47 @@ namespace rsx
 				st.push_appends, st.again,
 				pw_n, static_cast<f64>(pw_tsc) * ms_tick / secs, static_cast<f64>(pw_max) * ms_tick, st.frame_taken, st.frame_behind, st.frame_skipped);
 			st = {};
+
+			// vanillad1: X548.3 T2 lazy (vd1_athread.h; t2lazy_builder.md): the pending list's line. Per cause: entries made (or,
+			// lazy off, nothing: the old fences are in the stops line above), fenced at the post (a hooked NV308A word, a post
+			// over the packet being read), fenced later at a read that overlapped one, and never fenced for; the acquires by the
+			// entry their fence was for; the later fences by the read; the net's early reads (must be 0)
+			auto& lz = vd1_at::g_lazy;
+			std::string by_cause, q_by, by_site, early;
+			for (u32 k = 0; k < 32; k++)
+			{
+				const char c = static_cast<char>(k | 0x40);
+				if (c != 'Q' && (lz.sites[k] || lz.at_site[k] || lz.later[k]))
+				{
+					const u64 fenced = lz.at_site[k] + lz.later[k];
+					fmt::append(by_cause, " %c %llu (at once %llu, later %llu, never %llu)", c, lz.sites[k], lz.at_site[k], lz.later[k],
+						lz.sites[k] - std::min(lz.sites[k], fenced));
+				}
+				if (lz.q_by[k])
+				{
+					fmt::append(q_by, " %c %llu", c, lz.q_by[k]);
+				}
+				if (lz.by_site[k])
+				{
+					fmt::append(by_site, " %c %llu", c, lz.by_site[k]);
+				}
+			}
+			for (u64 i = 0; i < std::min<u64>(lz.net_early, 3); i++)
+			{
+				fmt::append(early, "%s0x%08x+%u read at '%c' inside a '%c' write", i ? "; " : " (", lz.early_addr[i], lz.early_len[i], lz.early_site[i], lz.early_cause[i]);
+			}
+			if (lz.net_early)
+			{
+				early += ")";
+			}
+
+			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; A's lazy fences: %s, the net %s; entries by cause (fenced at once, later at a read, "
+				"never):%s; acquires %llu, fenced %llu (for:%s); later fences by the read:%s; scans %llu; list high water %llu; overflow fences %llu; "
+				"early reads (must be 0) %llu in %llu net scans%s",
+				vd1_halves::g_mode, vd1_at::g_lz_on ? "lazy" : "off (every fence)", vd1_at::g_lz_net ? "on" : "off", by_cause.empty() ? " none" : by_cause.c_str(),
+				lz.sites['Q' & 31], lz.at_site['Q' & 31], q_by.empty() ? " none" : q_by.c_str(), by_site.empty() ? " none" : by_site.c_str(), lz.slow,
+				lz.high_water, lz.overflow, lz.net_early, lz.net_checks, early.c_str());
+			lz = {};
 		}
 
 		at = {};
@@ -324,6 +369,14 @@ namespace rsx
 					m_cache_size = put - m_cache_addr;
 				}
 
+				// vanillad1: X548.3 T2 lazy (vd1_athread.h): the refill is A's read (the cache is then A's snapshot, as stock's); the
+				// range stays watched as the open packet all the same (DMERGE's copy, nv4097.cpp, reads memory at the position)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_check(addr1, m_cache_size, 'F');
+					vd1_at::lz_packet(addr1, m_cache_size);
+				}
+
 				// Atomic FIFO debug options
 				const bool force_cache_fill = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::atomic_ordered;
 				const bool strict_fetch_ordering = g_cfg.core.rsx_fifo_accuracy >= rsx_fifo_mode::atomic_ordered;
@@ -468,6 +521,11 @@ namespace rsx
 			const u32 size = length_in_words * sizeof(u32);
 			const u32 from = m_iotable->get_addr(m_internal_get);
 
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_net(from, size, 'a'); // vanillad1: X548.3 T2 lazy: the early-read net (a handler's span of the packet)
+			}
+
 			for (u32 remaining = size, addr = m_internal_get, ptr = from; remaining > 0;)
 			{
 				const u32 next_block = utils::align(addr + 1, _1M);
@@ -521,6 +579,10 @@ namespace rsx
 					}
 
 					m_args_ptr += 4;
+					if (vd1_ev::t2()) [[unlikely]]
+					{
+						vd1_at::lz_net(m_args_ptr, 4, 'w'); // vanillad1: X548.3 T2 lazy: the early-read net (the decision was the packet's)
+					}
 					arg = vm::read32(m_args_ptr);
 				}
 
@@ -585,6 +647,12 @@ namespace rsx
 				{
 					if (const u32 addr = m_iotable->get_addr(m_memwatch_addr); addr + 1)
 					{
+						// vanillad1: X548.3 T2 lazy (vd1_athread.h): the watched word and the one after it (both read below)
+						if (vd1_ev::t2()) [[unlikely]]
+						{
+							vd1_at::lz_check(addr, 8, 'W');
+						}
+
 						// vanillad1: sdsm on the GPU (X301.2): the backend times sdsm's self-jump and may finish the job here (it zeroes the block)
 						if (vd1_ev::t1()) [[unlikely]]
 						{
@@ -675,6 +743,11 @@ namespace rsx
 
 				if (const u32 addr = m_iotable->get_addr(m_internal_get); addr + 1)
 				{
+					if (vd1_ev::t2()) [[unlikely]]
+					{
+						vd1_at::lz_check(addr, 4, 'F'); // vanillad1: X548.3 T2 lazy: a pending B write over the header waits for B
+					}
+
 					m_cmd = vm::read32(addr);
 				}
 				else
@@ -776,6 +849,14 @@ namespace rsx
 				return;
 			}
 
+			// vanillad1: X548.3 T2 lazy (vd1_athread.h): the packet's argument words (read_unsafe reads them linearly from here):
+			// one decision for all of them, then a post over them before they are read fences at once (lz_packet)
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_check(m_args_ptr, 4 * count, 'F');
+				vd1_at::lz_packet(m_args_ptr, 4 * count);
+			}
+
 			data.set(m_cmd & 0xfffc, vm::read32(m_args_ptr));
 		}
 
@@ -805,6 +886,11 @@ namespace rsx
 				return vd1_chain_unmapped;
 			}
 
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_check(addr, 4, 'F'); // vanillad1: X548.3 T2 lazy (vd1_athread.h): as read()'s header
+			}
+
 			const u32 cmd = vm::read32(addr);
 
 			if (cmd & RSX_METHOD_NON_METHOD_CMD_MASK)
@@ -829,6 +915,16 @@ namespace rsx
 			if (args == umax)
 			{
 				return vd1_chain_unmapped;
+			}
+
+			// vanillad1: X548.3 T2 lazy (vd1_athread.h): as read()'s argument words; taken, the packet A reads next
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_check(args, 4 * count, 'F');
+				if (commit)
+				{
+					vd1_at::lz_packet(args, 4 * count);
+				}
 			}
 
 			if (!commit)
@@ -882,6 +978,11 @@ namespace rsx
 				return vd1_chain_unmapped;
 			}
 
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_check(addr, 4, 'F'); // vanillad1: X548.3 T2 lazy (vd1_athread.h): as read()'s header
+			}
+
 			const u32 cmd = vm::read32(addr);
 
 			if (cmd & RSX_METHOD_NON_METHOD_CMD_MASK)
@@ -911,6 +1012,16 @@ namespace rsx
 			if (args == umax)
 			{
 				return vd1_chain_unmapped;
+			}
+
+			// vanillad1: X548.3 T2 lazy (vd1_athread.h): as read()'s argument words; taken, the packet A reads next
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::lz_check(args, 4 * count, 'F');
+				if (commit)
+				{
+					vd1_at::lz_packet(args, 4 * count);
+				}
 			}
 
 			if (!commit)
@@ -2131,6 +2242,11 @@ namespace rsx
 					return fail(2, addr, put, packets);
 				}
 
+				if (vd1_t2_run) [[unlikely]]
+				{
+					vd1_at::lz_check(head_addr, 4, 'P'); // vanillad1: X548.3 T2 lazy (vd1_athread.h): the look-ahead's reads
+				}
+
 				const u32 head = vm::read32(head_addr);
 				if (head & RSX_METHOD_NON_METHOD_CMD_MASK)
 				{
@@ -2171,6 +2287,11 @@ namespace rsx
 					if (word_addr == umax)
 					{
 						return fail(9, addr + 4 * i);
+					}
+
+					if (vd1_t2_run) [[unlikely]]
+					{
+						vd1_at::lz_check(word_addr, 4, 'P'); // vanillad1: X548.3 T2 lazy
 					}
 
 					const u32 word = vm::read32(word_addr);
@@ -2288,6 +2409,10 @@ namespace rsx
 				// vanillad1: X548.3 T1 (mode 2; the flag is set only there): B flushes if it has a batch open (its own flag)
 				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_label, 'J' });
 				vd1_ev::g_a.label_maybe = false;
+				if (vd1_t2_run) [[unlikely]]
+				{
+					vd1_at::lz_flush_posted(); // vanillad1: X548.3 T2 lazy: a label-flush marker
+				}
 			}
 			if (m_vd1_ltrace) [[unlikely]]
 			{
@@ -2351,6 +2476,11 @@ namespace rsx
 				{
 					if (u32 addr = iomap_table.get_addr(fifo_ret_addr); addr != umax)
 					{
+						if (vd1_t2_run) [[unlikely]]
+						{
+							vd1_at::lz_check(addr, 4, 'X'); // vanillad1: X548.3 T2 lazy (vd1_athread.h): the RET's look at the return word
+						}
+
 						const u32 cmd0 = vm::read32(addr);
 
 						// Check for missing step flags, in case the user is single-stepping in the debugger
@@ -2675,6 +2805,10 @@ namespace rsx
 				const u32 why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
 				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_label, why });
 				vd1_ev::g_a.label_maybe = false;
+				if (vd1_t2_run) [[unlikely]]
+				{
+					vd1_at::lz_flush_posted(); // vanillad1: X548.3 T2 lazy: a label-flush marker
+				}
 			}
 			if (m_vd1_ltrace && (reg == NV406E_SET_REFERENCE || reg == NV406E_SEMAPHORE_ACQUIRE)) [[unlikely]]
 			{
