@@ -174,12 +174,9 @@ namespace rsx
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
 				vd1_s2::post(vd1_ticket::event::flip_in_list, vd1_ev::flip_in_list_t{ 0, index, arg }); // B: GCM_FLIP_HEAD's lv1 call
-
-				// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here (a flip with no queued frame runs on_frame_end forced, handle_emu_flip) (vd1_athread.h frame_end_stop)
-				if (vd1_ev::t2()) [[unlikely]]
-				{
-					vd1_at::frame_end_stop();
-				}
+				// vanillad1: X548.3 T2 review, Added: no frame-end stop here: B's back half is the whole flip (handle_emu_flip: the
+				// present and the frame limiter), which a fence would make A wait out every frame (Destiny flips this way after
+				// its driver queue); its A part comes only from the forced path (no queued frame), left to A's loop-top run
 			}
 		};
 

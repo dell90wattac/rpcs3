@@ -113,7 +113,8 @@ namespace rsx::vd1_at
 
 	// vanillad1: X548.3 T2 review, Added (t2_hotspots.md, the lead's choice 2): A's frame-end part at the flip's / queue event's
 	// place in the stream, as stock and mode 2 run it (the loop-top run above stays as a backstop). A, right after posting an
-	// event whose back half may run on_frame_end (rsx_methods.cpp vd1_t1: the driver queue, the flip head, HLE flip_command):
+	// event whose back half runs on_frame_end (rsx_methods.cpp vd1_t1: the driver queue, HLE flip_command; not the flip head,
+	// whose back half is the whole flip and hands A a part only when forced: the loop-top run takes that one):
 	// a fence ('F': B has run the event, so its job is queued), then run_a_jobs(), then A reads on. Nothing with FIFO
 	// reordering disabled (on_frame_end hands nothing over then) or off A.
 	void frame_end_stop();
