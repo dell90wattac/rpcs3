@@ -933,7 +933,11 @@ namespace rsx
 
 	void thread::begin()
 	{
-		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin); // vanillad1: X548.3 S1
+		if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1 (S1's event, mode 0); T1: mode 2's B draw flag (vd1_s2::g_b)
+		{
+			if (vd1_ev::t1()) vd1_s2::g_b.in_draw = true;
+			else vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin);
+		}
 
 		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (cond_render_ctrl.hw_cond_active)
@@ -983,7 +987,11 @@ namespace rsx
 
 	void thread::end()
 	{
-		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end); // vanillad1: X548.3 S1
+		if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1 (S1's event, mode 0); T1: mode 2's B draw flag (vd1_s2::g_b)
+		{
+			if (vd1_ev::t1()) vd1_s2::g_b.in_draw = false;
+			else vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end);
+		}
 
 		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (capture_current_frame)
@@ -1124,7 +1132,67 @@ namespace rsx
 
 		// vanillad1: X548.3 s2b: mode 0 (the net on by SP66): B is the global, nothing to carry; the flag only, so a run of reads
 		// counts once
+		// vanillad1: X548.3 T1: mode 2: repaired as in mode 1 (the ticket also carries A's carry when due)
 		vd1_s2::sync_net(vd1_ticket::event::missed, false);
+	}
+
+	// vanillad1: X548.3 T1 (vd1_halves.h): mode 2's second net. A back-half read on the RSX thread outside B (the executor and
+	// B's own work, g_in_b) = command-side code still calling the back half itself: counted with its site (TICKET 10s; the
+	// first 32 since boot also one by one). Nothing to repair on one thread (B's file is current at every ticket); the count
+	// is what T2 must bring to 0. On other threads: counted only.
+	void vd1_halves::outside_b(const std::source_location& where, bool via_ctx)
+	{
+		const auto thr = get_current_renderer();
+		if (!thr || !thr->is_current_thread())
+		{
+			vd1_ticket::g_outside_foreign.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+
+		auto& c = vd1_ticket::g_ctr;
+		c.outside++;
+		vd1_ticket::g_outside_total++;
+
+		const char* file = where.file_name();
+		for (const char* p = file; *p; ++p)
+		{
+			if (*p == '/' || *p == 0x5c) // a slash or a backslash
+			{
+				file = p + 1;
+			}
+		}
+
+		if (c.outside_n < 4)
+		{
+			c.outside_file[c.outside_n] = file;
+			c.outside_line[c.outside_n] = static_cast<u32>(where.line());
+			c.outside_n++;
+		}
+
+		if (vd1_ticket::g_outside_total <= 32)
+		{
+			rsx_log.warning("vanillad1: X548.3 T1: back-half read outside the executor (mode 2): %s at %s:%u (%s)",
+				via_ctx ? "back_ctx()" : "back_regs()", file, static_cast<u32>(where.line()), where.function_name());
+		}
+	}
+
+	// vanillad1: X548.3 T1: the executor's cases for B's own kinds (vd1_split.h execute, flag_b; dispatch() has A's): what stock
+	// ran inline at the same point
+	void vd1_s2::exec_b(context* ctx, vd1_ticket::event kind)
+	{
+		thread* const thr = ctx->rsxthr;
+		switch (kind)
+		{
+		case vd1_ticket::event::abort_draw:
+			// recover_fifo's open clause (the ticket carried it): the nop draw on B's copy, then the shell's end
+			thr->execute_nop_draw();
+			thr->rsx::thread::end();
+			break;
+		default:
+			rsx_log.error("vanillad1: X548.3 T1: an event of B's own of kind %s has no case in exec_b: not run",
+				vd1_ticket::event_names[std::min<u32>(static_cast<u32>(kind), static_cast<u32>(vd1_ticket::event::count) - 1)]);
+			break;
+		}
 	}
 
 	void thread::cpu_task()
@@ -1411,7 +1479,8 @@ namespace rsx
 			// Note a possible rollback address
 			if (sync_point_request && !in_begin_end)
 			{
-				restore_point = ctrl->get;
+				// vanillad1: X548.3 T1: mode 2 publishes GET late (B, from the next ticket's carry): A's own position is the rollback
+				restore_point = vd1_ev::t1() ? fifo_ctrl->get_pos() : +ctrl->get;
 				saved_fifo_ret = fifo_ret_addr;
 				sync_point_request.release(false);
 			}
@@ -1426,7 +1495,16 @@ namespace rsx
 
 				// vanillad1: X548.3 S2.1: the local task (flush requests, async flips, the zcull unit) is back-half work: the
 				// command side's writes since the last sync point go first (mode 1 only; one branch with SP80=0)
-				vd1_s2::sync(vd1_ticket::event::position);
+				// vanillad1: X548.3 T1: loop_point in place of that sync: also the switch into / out of mode 2 (made here, between
+				// two commands, never inside a handler) and mode 2's B draw flag check (vd1_split.h); with SP80=0 and SP66=0 two
+				// loads and a branch
+				if (vd1_s2::loop_due()) [[unlikely]]
+				{
+					vd1_s2::loop_point(in_begin_end, ctrl ? +ctrl->get : 0u);
+				}
+
+				// vanillad1: X548.3 T1: B's own work (mode 2's net counts back-half reads outside it; one branch otherwise)
+				const vd1_halves::b_scope vd1_bs;
 
 				// Execute backend-local tasks first
 				{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_local); do_local_task(performance_counters.state); } // vanillad1: RSX timers (P3)
@@ -3763,7 +3841,16 @@ namespace rsx
 		// Every unit marked, so PREC's next record step compares them all (stock relies on the flip's m_samplers_dirty here).
 		m_vd1_prec_unit_marks = 0xffff;
 		check_zcull_status(false);
-		nv4097::set_render_mode(m_ctx, 0, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
+		if (vd1_ev::t1()) [[unlikely]]
+		{
+			// vanillad1: X548.3 T1: mode 2 (HLE flip_command's reset, cold): the bound handler is mode 2's twin, which posts the
+			// render mode as an event (the stock handler would call the back half outside the executor)
+			rsx::methods[NV4097_SET_RENDER_ENABLE](m_ctx, NV4097_SET_RENDER_ENABLE, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
+		}
+		else
+		{
+			nv4097::set_render_mode(m_ctx, 0, method_registers.registers[NV4097_SET_RENDER_ENABLE]);
+		}
 		m_graphics_state |= pipeline_state::all_dirty;
 	}
 
@@ -4242,9 +4329,17 @@ namespace rsx
 		{
 			// vanillad1: X548.3 S2.1: the open clause goes to B (abort draw); the command side replays its barriers after
 			const u32 vd1_b = vd1_halves::g_mode;
-			vd1_s2::sync(vd1_ticket::event::abort_draw, true);
-			execute_nop_draw();
-			rsx::thread::end();
+			if (vd1_b == vd1_ev::mode_t1) [[unlikely]]
+			{
+				// vanillad1: X548.3 T1: mode 2: the nop draw and the end are B's, run by the executor from the ticket (exec_b)
+				vd1_s2::post_b(vd1_ticket::event::abort_draw);
+			}
+			else
+			{
+				vd1_s2::sync(vd1_ticket::event::abort_draw, true);
+				execute_nop_draw();
+				rsx::thread::end();
+			}
 			if (vd1_b) [[unlikely]] vd1_s2::after_draw(m_ctx);
 		}
 
@@ -4707,13 +4802,25 @@ namespace rsx
 		m_queued_flip.push(buffer);
 		m_queued_flip.skip_frame = skip_current_frame;
 
+		// vanillad1: X548.3 T1: the flattener is A's (the FIFO reader's): inside mode 2's executor (exec_queue_event, exec_flip_command)
+		// its evaluation is handed to A, which runs it once the executor is done, before the posting handler goes on
+		// (vd1_s2::run_a_tail; nothing between reads the flattener). Elsewhere (and in modes 0 / 1) inline as stock.
+		const bool vd1_defer = is_current_thread() && vd1_s2::defer_a_part(); // t1_review.md finding 2: the RSX thread first (g_exec_depth is its own)
+		const auto vd1_a_part = [](void* self, u32 draws, bool forced_end)
+		{
+			thread* const t = static_cast<thread*>(self);
+			if (forced_end) t->m_flattener.force_disable();
+			else t->m_flattener.evaluate_performance(draws);
+		};
+
 		if (!forced) [[likely]]
 		{
 			if (!g_cfg.video.disable_FIFO_reordering)
 			{
 				// Try to enable FIFO optimizations
 				// Only rarely useful for some games like RE4
-				m_flattener.evaluate_performance(m_frame_stats.draw_calls);
+				if (vd1_defer) [[unlikely]] vd1_s2::set_a_tail(vd1_a_part, this, m_frame_stats.draw_calls, false);
+				else m_flattener.evaluate_performance(m_frame_stats.draw_calls);
 			}
 
 			if (g_cfg.video.frame_skip_enabled)
@@ -4731,7 +4838,8 @@ namespace rsx
 			if (!g_cfg.video.disable_FIFO_reordering)
 			{
 				// Flattener is unusable due to forced random flips
-				m_flattener.force_disable();
+				if (vd1_defer) [[unlikely]] vd1_s2::set_a_tail(vd1_a_part, this, 0, true); // vanillad1: X548.3 T1
+				else m_flattener.force_disable();
 			}
 
 			if (g_cfg.video.frame_skip_enabled)
