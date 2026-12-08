@@ -1527,6 +1527,7 @@ namespace rsx
 			static const std::array<u8, 0x10000 / 4> table = []()
 			{
 				std::array<u8, 0x10000 / 4> t{};
+				const auto& methods = vd1_ev::stock_methods(); // vanillad1: X548.3 T1: the stock table even while mode 2's is bound
 				const rsx_method_t pure[] =
 				{
 					&nv4097::set_surface_dirty_bit, &nv4097::set_surface_format, &nv4097::set_surface_options_dirty_bit,
@@ -2457,11 +2458,22 @@ namespace rsx
 			// vanillad1: label safety (X421): bit 2 also before NV406E_SET_REFERENCE; the trace notes references and acquires
 			if (m_vd1_label_open && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
 				reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
-				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE)) && !vd1_ev::t1()) [[unlikely]] // vanillad1: X548.3 T1: mode 2's test is in the g_on block below
+				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE)) && !vd1_ev::t1()) [[unlikely]] // vanillad1: X548.3 T1: mode 2's test follows
 			{
 				vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the batch is B's (mode 1 only)
 				m_vd1_flush_why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
 				vd1_label_flush();
+			}
+			// vanillad1: X548.3 T1 (mode 2; the flag is set only there): the same flush at stock's place (before SP42 / SP58 and the
+			// decode), decided by A's maybe flag and the batch's settings, B testing its own open flag. Before the word's decode:
+			// the marker's ticket carries the earlier words only and the global holds no more (B's file equals it after)
+			if (vd1_ev::g_a.label_maybe && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
+				reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
+				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE))) [[unlikely]]
+			{
+				const u32 why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
+				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_label, why });
+				vd1_ev::g_a.label_maybe = false;
 			}
 			if (m_vd1_ltrace && (reg == NV406E_SET_REFERENCE || reg == NV406E_SEMAPHORE_ACQUIRE)) [[unlikely]]
 			{
@@ -2534,19 +2546,6 @@ namespace rsx
 					reg != NV4097_INLINE_ARRAY && reg != NV4097_ARRAY_ELEMENT16 && reg != NV4097_ARRAY_ELEMENT32)
 				{
 					vd1_ticket::g_ctr.inside_words++;
-				}
-
-				// vanillad1: X548.3 T1 (mode 2; the flag is set only there): stock's label-batch flush before an acquire, a
-				// reference or (burst mode) any other word, decided by A's maybe flag and the batch's settings, B testing its own
-				// open flag. After the word's mark, so the marker's ticket carries it (B's file equals the global after it); the
-				// handler runs after, as after stock's flush.
-				if (vd1_ev::g_a.label_maybe && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
-					reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
-					((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE))) [[unlikely]]
-				{
-					const u32 why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
-					vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_label, why });
-					vd1_ev::g_a.label_maybe = false;
 				}
 			}
 

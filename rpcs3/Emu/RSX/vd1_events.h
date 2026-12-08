@@ -34,6 +34,7 @@
 #include "Emu/RSX/vd1_halves.h"
 #include "util/types.hpp"
 
+#include <array>
 #include <cstring>
 #include <iterator>
 #include <type_traits>
@@ -329,6 +330,10 @@ namespace rsx::vd1_ev
 	// The switch: mode 2's handlers into rsx::methods (on) or the stock table back (off); rsx_methods.cpp. Called only at the
 	// switch (a quiet point: no handler running).
 	void bind_t1(bool on);
+
+	// The stock method table: rsx::methods, or the copy bind_t1 keeps while mode 2's table is bound (rsx_methods.cpp; for
+	// readers that classify handlers by address, RSXFIFO.cpp's SP42 table)
+	const std::array<rsx_method_t, 0x10000 / 4>& stock_methods();
 
 	// B: a posted ticket's payload (words = its length in u32) to its exec_* function. Kinds without a payload (flip,
 	// full_copy, missed, abort_draw from builder B's own sync points) return false: nothing to run here.

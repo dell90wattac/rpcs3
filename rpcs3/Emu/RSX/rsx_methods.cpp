@@ -1871,12 +1871,20 @@ namespace rsx
 	// vanillad1: X548.3 T1 (vd1_events.h): the switch's table swap. On: the stock table kept aside, then every method whose
 	// handler reaches B's state or does a guest-visible act gets mode 2's handler (A's part and an event); off: the stock
 	// table back. Called only at the switch (a quiet point: no handler running). Modes 0 and 1 never see these handlers.
+	static std::array<rsx_method_t, 0x10000 / 4> s_vd1_stock{}; // the stock table while mode 2's is bound
+	static bool s_vd1_bound = false;
+
+	const std::array<rsx_method_t, 0x10000 / 4>& vd1_ev::stock_methods()
+	{
+		return s_vd1_bound ? s_vd1_stock : methods;
+	}
+
 	void vd1_ev::bind_t1(bool on)
 	{
 		using namespace method_detail;
 
-		static std::array<rsx_method_t, 0x10000 / 4> s_stock{};
-		static bool s_bound = false;
+		auto& s_stock = s_vd1_stock;
+		auto& s_bound = s_vd1_bound;
 
 		if (on == s_bound)
 		{
