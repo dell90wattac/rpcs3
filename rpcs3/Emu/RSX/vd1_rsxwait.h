@@ -32,6 +32,7 @@
 #include "Utilities/Thread.h" // vanillad1: X548.3 build W: the lock holder's name
 #include "Emu/vd1_live.h"
 #include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 s2b part c: VD1_NOSPLIT compiles FRAME 5s / RSXWAIT out
+#include "Emu/Memory/vm.h" // vanillad1: X548.3 FRAME marks: the pacer's period, read from the game's time control
 
 #include <algorithm>
 #include <atomic>
@@ -304,6 +305,26 @@ namespace rsx::vd1_wait
 		u64 max[k_count]{};
 	};
 
+	// vanillad1: X548.3 FRAME marks (the X548 / X549 leads, 2026-12-07): the frame marks come from the cap, 1.08x and 1.5x the
+	// pacer's period (18 / 25 ms at 60, 36 / 50 at 30): the game's time control settings (pointer 0x018daa74, X300.6 tc.py
+	// CONFIG_P), +0x28 = the pacer's frame period in us (16683 at the 60 cap, 8341 with the cap lifted). Read once a 5-s window
+	// on the RSX thread; anything unreadable or out of range reads as the 60 cap.
+	inline u32 pacer_period_us()
+	{
+		constexpr u32 config_p = 0x018daa74, fallback = 16683;
+		if (!vm::check_addr(config_p, vm::page_readable, 4))
+		{
+			return fallback;
+		}
+		const u32 c = vm::read32(config_p);
+		if (!c || !vm::check_addr(c + 0x28, vm::page_readable, 8))
+		{
+			return fallback;
+		}
+		const s64 v = static_cast<s64>(static_cast<u64>(vm::read64(c + 0x28)));
+		return v >= 4000 && v <= 200000 ? static_cast<u32>(v) : fallback;
+	}
+
 	struct state_t
 	{
 		static constexpr u32 depth_max = 8;
@@ -316,6 +337,7 @@ namespace rsx::vd1_wait
 		u64 f_t0 = 0;             // the window's start (TSC); 0 = no window yet (the first flip starts it)
 		u64 f_last_flip = 0;
 		u32 f_flips = 0, f_over18 = 0, f_over25 = 0;
+		u32 f_period_us = 16683; // vanillad1: X548.3 FRAME marks: the pacer's frame period this window (the marks are 1.08x and 1.5x it)
 		u64 f_worst = 0;
 		sums f;
 		u64 f_reads = 0;          // this header's own TSC reads in the window
@@ -691,7 +713,7 @@ namespace rsx::vd1_wait
 		}
 
 		const u64 now = clk();
-		const u64 t18 = s_freq * 18 / 1000, t25 = s_freq * 25 / 1000;
+		const u64 t18 = s_freq * s.f_period_us * 108 / 100'000'000, t25 = s_freq * s.f_period_us * 150 / 100'000'000; // X548.3 FRAME marks
 		if (!s.f_t0)
 		{
 			cut(now); // the waits open now count from here
@@ -701,6 +723,7 @@ namespace rsx::vd1_wait
 			s.f = {};
 			s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
 			s.f_flips = s.f_over18 = s.f_over25 = 0;
+			s.f_period_us = pacer_period_us(); // vanillad1: X548.3 FRAME marks: this window's
 			s.f_w_flips = 0; // vanillad1: X548.3 s2c
 			s.f_worst = 0;
 			s.f_reads = s.f_overflow = 0;
@@ -770,10 +793,11 @@ namespace rsx::vd1_wait
 			: !s.f_w_flips ? std::string("SP62=0: the frames and the waits around a real wait; the texture cache lock not timed, its waits in work")
 			: fmt::format("mixed: SP62=1 (the texture cache lock timed) in %u of %u flips", s.f_w_flips, s.f_flips);
 
-		rsx_log.notice("vanillad1: FRAME 5s: %.2f s, flips %u (%.2f a second), flip to flip over 18 ms %u, over 25 ms %u, worst %.2f ms; "
+		rsx_log.notice("vanillad1: FRAME 5s: %.2f s, flips %u (%.2f a second), flip to flip over 18 ms %u, over 25 ms %u (the marks %.1f / %.1f ms: 1.08x / 1.5x the pacer's %.2f ms), worst %.2f ms; "
 			"parts %s; ms a second of the RSX thread: work %.1f (the rest: not in the waits below), card %.1f (of it the read-back here %.1f), "
 			"empty list %.1f, sdsm self-jump %.1f, other self-jumps %.1f, semaphore %.1f, lock %.1f (of it the texture cache lock %.1f); own clock reads %.3f ms a second (%llu, %.1f ns each, timed here)%s",
-			secs, s.f_flips, s.f_flips / secs, s.f_over18, s.f_over25, static_cast<f64>(s.f_worst) * ms_per_tick, parts,
+			secs, s.f_flips, s.f_flips / secs, s.f_over18, s.f_over25, s.f_period_us * 1.08 / 1000., s.f_period_us * 1.5 / 1000., s.f_period_us / 1000.,
+			static_cast<f64>(s.f_worst) * ms_per_tick, parts,
 			ms(window - std::min(window, waits)), ms(f.tsc[k_card]), ms(s.f_readback), ms(f.tsc[k_empty]), ms(f.tsc[k_sdsm]),
 			ms(f.tsc[k_selfjump]), ms(f.tsc[k_semaphore]), ms(f.tsc[k_lock]), ms(s.f_texlock), static_cast<f64>(s.f_reads) * ns_per_read / 1e6 / secs, s.f_reads, ns_per_read,
 			s.f_overflow ? fmt::format("; %u waits not timed (the stack full)", s.f_overflow) : std::string());
@@ -781,6 +805,7 @@ namespace rsx::vd1_wait
 		s.f_t0 = now;
 		s.f = {};
 		s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
+		s.f_period_us = pacer_period_us(); // vanillad1: X548.3 FRAME marks: the next window's
 		s.f_flips = s.f_over18 = s.f_over25 = 0;
 		s.f_w_flips = 0; // vanillad1: X548.3 s2c
 		s.f_worst = 0;
