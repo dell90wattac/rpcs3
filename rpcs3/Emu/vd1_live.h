@@ -27,7 +27,8 @@ namespace vd1
 	X(SP63) \
 	X(SP64) \
 	X(SP62) X(SP65) X(SP66) X(SP67) \
-	X(SP80) X(EXPWB)
+	X(SP80) X(EXPWB) \
+	X(SP70) X(SP74)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -40,6 +41,12 @@ namespace vd1
 	// copy, B reads its copy), EXPWB = the exposure pages' write-back out of the exclusive cache lock (1 use, 2 check)
 	// vanillad1: X548.3 s2c: EXPWB removed in s2c (it gained nothing; the code stays on the branch p41-x548-expwb): a reserved
 	// slot, read by nothing, kept so the flags after it and tools/live.py keep their places
+	// vanillad1: X549 join (appended after X548's, the others keep their places; X549 has SP70-SP79, X548 SP80 and up):
+	// SP70 = SPUOUT, the SPU threads' time by place and host state (SPUThread.cpp vd1_jq, the line "SPUOUT 10s"; 1 count);
+	// SP74 = JQOUT, the job queue kernel's run by how each stretch ends, the dispatch per job taken (needs SP49=1), its end
+	// pcs, the kept-out SPUs' OS wakes and the run after them (the line "JQOUT 10s"; 1 count, only with SP70=1).
+	// SP71, SP72 and SP73 are unused names (p42-x549's SPU sleep with no job and RSXIDLE, not joined).
+	// 143 of the 160 flags used: SP70 and SP74 are 141 and 142 (0-based places in the block)
 
 	enum class lf : u32
 	{
