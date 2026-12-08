@@ -904,6 +904,11 @@ namespace rsx
 					vd1_s2::post(vd1_ticket::event::end, vd1_ev::end_t{ 0 });
 					RSX(ctx)->in_begin_end = false; // A's own flag at END (B's end clears the same member in T1)
 					vd1_s2::after_draw(ctx);
+
+					if (g_cfg.video.disable_video_output)
+					{
+						return; // stock's order: the nop-draw path returns before the debugger's pause_on_draw
+					}
 				}
 				else
 				{
