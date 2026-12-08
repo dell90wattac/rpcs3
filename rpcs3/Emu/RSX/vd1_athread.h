@@ -42,9 +42,21 @@ namespace rsx::vd1_at
 	inline constexpr u32 st_parked = 1;  // A waits for cmd_run between two commands, outside a draw (the switch's quiet point)
 	inline constexpr u32 st_running = 2; // A runs the FIFO
 	inline constexpr u32 st_exited = 3;  // A's loop has ended (the emulator stops)
-	inline std::atomic<u32> g_cmd{ cmd_park };
-	inline std::atomic<u32> g_state{ st_none };
-	inline std::atomic<bool> g_paused{ false }; // A is parked for a pause (external_interrupt_lock) or the emulator's pause
+
+	// vanillad1: X548.3 T2 review finding 1: the command and the state in ONE atomic word, so B always reads a consistent pair.
+	// B writes only the command half, A only the state half, each by CAS (every change of the word is one RMW, totally ordered):
+	// A takes the run by CAS parked|run -> running|run and parks by CAS running|park -> parked|park, so once B's ask_park has
+	// made the word ?|park and B then reads parked, A can no longer start running (its CAS needs cmd_run). B trusts a_parked()
+	// only from this word.
+	inline constexpr u32 ctl(u32 cmd, u32 st) { return cmd | (st << 8); }
+	inline constexpr u32 cmd_of(u32 w) { return w & 0xff; }
+	inline constexpr u32 state_of(u32 w) { return w >> 8; }
+	inline std::atomic<u32> g_ctl{ ctl(cmd_park, st_none) };
+	inline u32 a_cmd() { return cmd_of(g_ctl.load(std::memory_order_acquire)); }
+	inline u32 a_state() { return state_of(g_ctl.load(std::memory_order_acquire)); }
+
+	inline std::atomic<bool> g_paused{ false }; // A is parked for a pause (external_interrupt_lock) or the emulator's pause; A writes it
+	                                            // (and shutdown / a fresh start, with no A thread running)
 
 	// B, at the switch into mode 3 (on_task's loop point, outside a draw, after the mode is set, vd1_ev::enter_t1 and
 	// bind_t1(true)): A starts (the thread is made the first time) and runs the FIFO from A's own position
@@ -54,7 +66,10 @@ namespace rsx::vd1_at
 	// two commands, outside a draw; a GET stop record first). B keeps draining (and serving flush requests) until a_parked(),
 	// drains once more, then switches. A may be inside a fence: it needs B to drain, so B never waits without draining.
 	void ask_park();
-	inline bool a_parked() { const u32 s = g_state.load(std::memory_order_acquire); return s != st_running; }
+	inline bool a_parked() { return a_state() != st_running; }
+
+	// B, when the RSX thread stops (vd1_b_shutdown): A's waits give up, A's loop ends (st_exited); shutdown() then joins it
+	void ask_exit();
 
 	// B's pause ack (thread::wait_pause in mode 3): load a_quiet() FIRST (acquire), then drain the stream to empty, then set
 	// external_interrupt_ack; re-check a_quiet() before every ack (the do/while in wait_pause). A posts nothing once quiet.

@@ -56,7 +56,31 @@ namespace rsx::vd1_at
 
 	static bool a_gives_up(thread* rsx)
 	{
-		return rsx->is_stopped() || g_cmd.load(std::memory_order_relaxed) == cmd_exit || thread_ctrl::state() == thread_state::aborting;
+		return rsx->is_stopped() || cmd_of(g_ctl.load(std::memory_order_relaxed)) == cmd_exit || thread_ctrl::state() == thread_state::aborting;
+	}
+
+	// vanillad1: X548.3 T2 review finding 1: the word's two halves, each changed by CAS keeping the other (vd1_athread.h g_ctl).
+	// B's command half; keep_exit: a park never undoes an exit
+	static void set_cmd(u32 cmd, bool keep_exit)
+	{
+		u32 w = g_ctl.load(std::memory_order_relaxed);
+		do
+		{
+			if (keep_exit && cmd_of(w) == cmd_exit)
+			{
+				return;
+			}
+		}
+		while (!g_ctl.compare_exchange_weak(w, ctl(cmd, state_of(w))));
+	}
+
+	// A's state half
+	static void set_state(u32 st)
+	{
+		u32 w = g_ctl.load(std::memory_order_relaxed);
+		while (!g_ctl.compare_exchange_weak(w, ctl(cmd_of(w), st)))
+		{
+		}
 	}
 
 	static bool a_pause_due(thread* rsx)
@@ -171,62 +195,78 @@ namespace rsx::vd1_at
 		{
 			if (!running)
 			{
-				if (g_cmd.load(std::memory_order_acquire) != cmd_run)
+				// vanillad1: X548.3 T2 review finding 1: A takes the run only from parked|run, in one CAS (B's ask_park in between
+				// makes it fail: A stays parked, and B's a_parked() was true)
+				u32 w = ctl(cmd_run, st_parked);
+				if (!g_ctl.compare_exchange_strong(w, ctl(cmd_run, st_running)))
 				{
-					g_state.store(st_parked, std::memory_order_release);
 					thread_ctrl::wait_for(500);
 					continue;
 				}
 
 				running = true;
-				g_state.store(st_running, std::memory_order_release);
 			}
 
 			vd1_a_access::run(rsx);
 
-			if (g_cmd.load(std::memory_order_acquire) != cmd_run && !rsx->in_begin_end)
+			if (cmd_of(g_ctl.load(std::memory_order_acquire)) == cmd_park && !rsx->in_begin_end)
 			{
 				a_stop_marker('S', false);
 				vd1_ev::a_gs_to_carry();
-				running = false;
-				g_state.store(st_parked, std::memory_order_release);
+
+				// vanillad1: X548.3 T2 review finding 1: parked only from running|park, in one CAS. A failure: B took the park back
+				// (cmd_run: A runs on; the stop record and the carry ride as any) or asks A to exit (the loop's test)
+				u32 w = ctl(cmd_park, st_running);
+				if (g_ctl.compare_exchange_strong(w, ctl(cmd_park, st_parked)))
+				{
+					running = false;
+				}
 			}
 		}
 
 		vd1_ev::a_gs_to_carry();
-		g_state.store(st_exited, std::memory_order_release);
+		set_state(st_exited);
 	}
 
 	void start(thread* rsx)
 	{
-		if (s_thread && g_state.load(std::memory_order_acquire) == st_exited)
+		if (s_thread && a_state() == st_exited)
 		{
 			s_thread.reset(); // an A from an earlier session whose loop ended: joined
 		}
 
 		s_rsx = rsx;
-		g_paused.store(false, std::memory_order_relaxed);
-		g_cmd.store(cmd_run, std::memory_order_release);
 
 		if (!s_thread)
 		{
-			g_state.store(st_parked, std::memory_order_release); // until A's loop says otherwise
+			// No A thread: nothing else writes the word or g_paused now. vanillad1: X548.3 T2 review finding 2: g_paused is reset
+			// only here and in shutdown (a running A clears it itself on the way out of a_pause; a withdrawn switch during a
+			// pause must not clear it under A's feet)
+			g_paused.store(false, std::memory_order_relaxed);
+			g_ctl.store(ctl(cmd_run, st_parked), std::memory_order_release); // parked until A's loop takes the run
 			s_thread = std::make_unique<named_thread<std::function<void()>>>("RSX A", [rsx]() { a_main(rsx); });
+			return;
 		}
+
+		set_cmd(cmd_run, false);
 	}
 
 	void ask_park()
 	{
-		g_cmd.store(cmd_park, std::memory_order_release);
+		set_cmd(cmd_park, true);
+	}
+
+	void ask_exit()
+	{
+		set_cmd(cmd_exit, false);
 	}
 
 	void shutdown()
 	{
-		g_cmd.store(cmd_exit, std::memory_order_release);
+		set_cmd(cmd_exit, false);
 		s_thread.reset(); // joins (A's waits give up on cmd_exit)
-		g_state.store(st_none, std::memory_order_release);
 		g_paused.store(false, std::memory_order_relaxed);
-		g_cmd.store(cmd_park, std::memory_order_release);
+		g_ctl.store(ctl(cmd_park, st_none), std::memory_order_release);
 		s_rsx = nullptr;
 	}
 
@@ -249,8 +289,8 @@ namespace rsx::vd1_at
 			utils::pause();
 		}
 		s_jobs.push_back({ fn, thr, draws, forced });
+		g_jobs_waiting.fetch_add(1, std::memory_order_release); // vanillad1: X548.3 T2 review finding 14: inside the lock (no wrap below 0)
 		s_jobs_lock.clear(std::memory_order_release);
-		g_jobs_waiting.fetch_add(1, std::memory_order_release);
 	}
 
 	void run_a_jobs()
@@ -266,8 +306,8 @@ namespace rsx::vd1_at
 			utils::pause();
 		}
 		jobs.swap(s_jobs);
+		g_jobs_waiting.fetch_sub(static_cast<u32>(jobs.size()), std::memory_order_release); // finding 14: inside the lock
 		s_jobs_lock.clear(std::memory_order_release);
-		g_jobs_waiting.fetch_sub(static_cast<u32>(jobs.size()), std::memory_order_release);
 
 		for (const a_job_t& j : jobs) // oldest first
 		{

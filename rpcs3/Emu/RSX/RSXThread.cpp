@@ -1365,9 +1365,8 @@ namespace rsx
 		}
 
 		t.discard.store(true, std::memory_order_release);
-		vd1_at::g_cmd.store(vd1_at::cmd_exit, std::memory_order_release);
-		for (u32 st = vd1_at::g_state.load(std::memory_order_acquire); st != vd1_at::st_exited && st != vd1_at::st_none;
-			st = vd1_at::g_state.load(std::memory_order_acquire))
+		vd1_at::ask_exit(); // vanillad1: X548.3 T2 review finding 1: the one word (command half)
+		for (u32 st = vd1_at::a_state(); st != vd1_at::st_exited && st != vd1_at::st_none; st = vd1_at::a_state())
 		{
 			vd1_s2::b_take_some(1u << 16);
 			if (t.fault_req.load(std::memory_order_acquire))
