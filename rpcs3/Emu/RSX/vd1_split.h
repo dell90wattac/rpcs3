@@ -1078,7 +1078,7 @@ namespace rsx::vd1_s2
 	{
 		const u64 t0 = utils::get_tsc();
 		ctx->register_state->current_draw_clause.vd1_replay_registers(ctx);
-		auto& sc = vd1_stream::g_ctr;
+		auto& sc = vd1_stream::ctr_build(vd1_halves::threaded()); // vanillad1: X548.3 T2 review finding 9: on A in modes 3-4: A's counters
 		sc.replays++;
 		sc.tsc_replay += utils::get_tsc() - t0;
 	}
