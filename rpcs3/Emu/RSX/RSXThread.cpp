@@ -1405,6 +1405,30 @@ namespace rsx
 		t.a_started = false;
 	}
 
+	// vanillad1: X548.3 T2 review (the lead): the threaded modes refuse under "Accurate RSX reservation access" (vd1_split.h
+	// threaded_gate). The lock rule's proof (t2_review.md) needs B's reservation-stripe waits (nv0039 / nv3089 / nv308a, the
+	// texture flush) and iomap's own stripe lock gated off; with them on, finding 3's family of hangs is live.
+	u32 vd1_s2::threaded_gate(u32 sp, u32 want)
+	{
+		u32& refused = vd1_s2::g_refused_sp; // the flip's thread only
+		if (!g_cfg.core.rsx_accurate_res_access)
+		{
+			refused = 0;
+			return want;
+		}
+
+		const u32 from = vd1_halves::g_mode;
+		const u32 keep = vd1_halves::threaded() ? 0u : from;
+		if (refused != sp)
+		{
+			refused = sp;
+			rsx_log.warning("vanillad1: X548.3 split: SP80=%u refused: the two threads (modes 3-4) do not run with \"Accurate RSX reservation access\" on "
+				"(the lock rule holds only with it off); %s mode %u", sp, keep == from ? "staying in" : "leaving to", keep);
+		}
+
+		return keep;
+	}
+
 	// B at A's fence (vd1_split.h execute, before exec_fence lets A go on; A waits there, so the global and in_begin_end are
 	// still): SP66 on and no marks pending (post_raw sends them with the fence then) = B's file against the global; and B's
 	// draw flag against A's

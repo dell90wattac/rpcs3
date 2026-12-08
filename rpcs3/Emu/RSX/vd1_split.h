@@ -138,6 +138,12 @@ namespace rsx::vd1_s2
 	// ticket then), and B's draw flag against A's in_begin_end. RSXThread.cpp (needs the thread).
 	void b_check_at_fence(context* ctx);
 
+	// vanillad1: X548.3 T2 review (the lead): the threaded modes refuse under "Accurate RSX reservation access" (the lock proof,
+	// t2_review.md "The lock rule", holds only with it off). on_flip, when SP80 asks for 3 / 4: the mode to go to instead (the
+	// mode now, or 0 out of 3-4 if the setting was turned on there), one log line per refused request. RSXThread.cpp (g_cfg).
+	u32 threaded_gate(u32 sp, u32 want);
+	inline u32 g_refused_sp = 0; // the SP80 value refused last (0: none; a request for 0-2 clears it, so the next 3 / 4 logs again)
+
 	// vanillad1: X548.3 T2: A's counters at the last 10-s line (B diffs A's never-reset g_ctr_a against it; log_10s)
 	inline vd1_stream::counters_t g_ctr_a_last{};
 
@@ -1388,7 +1394,15 @@ namespace rsx::vd1_s2
 		return; // s2b part c: compiled out (SP80 does nothing)
 #endif
 		const u32 sp = vd1::live(vd1::lf::SP80);
-		const u32 want = sp == 0 ? 0u : (sp >= vd1_ev::mode_t1 && sp <= vd1_halves::mode_lateread) ? sp : 1u; // vanillad1: X548.3 T2: 3, 4
+		u32 want = sp == 0 ? 0u : (sp >= vd1_ev::mode_t1 && sp <= vd1_halves::mode_lateread) ? sp : 1u; // vanillad1: X548.3 T2: 3, 4
+		if (want >= vd1_halves::mode_thr) [[unlikely]]
+		{
+			want = threaded_gate(sp, want); // vanillad1: X548.3 T2 review: not under accurate reservation access
+		}
+		else if (g_refused_sp) [[unlikely]]
+		{
+			g_refused_sp = 0;
+		}
 		if ((want != vd1_halves::g_mode || g_switch_want != no_switch)) [[unlikely]]
 		{
 			// vanillad1: X548.3 T2: into or out of modes 2-4 the switch is asked for here and made at a loop point (modes 0-2:
