@@ -1345,7 +1345,9 @@ namespace rsx
 				}
 			}
 
-			if ((++m_vd1_b_cycles & 63) == 0 || m_eng_interrupt_mask)
+			// vanillad1: X548.3 T2 review finding 11: the FIFO-reset bit is A's (do_local_task leaves it set in 3-4 until A's loop
+			// top takes it): not a reason for B's local work on every turn
+			if ((++m_vd1_b_cycles & 63) == 0 || (static_cast<u32>(m_eng_interrupt_mask.load()) & ~static_cast<u32>(rsx::dma_control_interrupt)))
 			{
 				const u64 tl = utils::get_tsc();
 				vd1_b_local(n ? FIFO::state::running : FIFO::state::empty);
