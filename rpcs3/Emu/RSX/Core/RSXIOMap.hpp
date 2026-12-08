@@ -78,7 +78,25 @@ namespace rsx
 					{
 						while (!mutex_.try_lock())
 						{
-							vd1_at::a_wait_step(vd1_at::wait_resv);
+							if (!vd1_at::a_wait_step(vd1_at::wait_resv))
+							{
+								// vanillad1: X548.3 T2 review finding 10: A gives up (the emulator stops, or A is told to exit):
+								// the stripes taken so far are let go and false returned (the caller then reads without the lock,
+								// as stock without accurate access; reservation_lock's length 0 = nothing to unlock)
+								for (u32 taken = addr / c_lock_stride; taken < block; taken += Stride)
+								{
+									if constexpr (IsFullLock)
+									{
+										rs[taken].unlock();
+									}
+									else
+									{
+										rs[taken].unlock_shared();
+									}
+								}
+
+								return false;
+							}
 						}
 
 						continue;
