@@ -4725,6 +4725,9 @@ namespace rsx
 			{
 				// vanillad1: X548.3 T1: mode 2: the nop draw and the end are B's, run by the executor from the ticket (exec_b)
 				vd1_s2::post_b(vd1_ticket::event::abort_draw);
+				// vanillad1: X548.3 T2 review finding 6: B's end() for the abort clears the push buffers, as at a drawn END: A's next
+				// clause fences at its first append again (false always in mode 2: only mode 3 sets it)
+				vd1_ev::g_a.push_used = false;
 			}
 			else
 			{
