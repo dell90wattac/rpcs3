@@ -66,6 +66,48 @@ namespace rsx
 		}
 	}
 
+	// vanillad1: X548.3 T2 step 0 (s2t_brief.md "T2, the threads", builder A's timers; vd1_events.h g_at): A's posting split,
+	// ms a second each: the payload build (the posting handlers' own part), the carry (take_carry), the post's own work (on one
+	// thread B's part inside the post taken out). A's own window (B's STREAM lines are cut at the flip): checked every 256th
+	// FIFO run in mode 2, printed every 10 s.
+	static void vd1_a_posting_log()
+	{
+		auto& at = vd1_ev::g_at;
+		if ((++at.runs & 255) != 0) [[likely]]
+		{
+			return;
+		}
+
+		const u64 now = get_system_time();
+		if (!at.t_last_us)
+		{
+			at.t_last_us = now;
+			return;
+		}
+
+		if (now - at.t_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		const f64 secs = static_cast<f64>(now - at.t_last_us) / 1e6;
+		const f64 ms_tick = 1000. / static_cast<f64>(utils::get_tsc_freq());
+		const auto scaled = [&](u64 tsc, u64 all, u64 timed) { return timed ? static_cast<f64>(tsc) * ms_tick / secs * static_cast<f64>(all) / static_cast<f64>(timed) : 0.; };
+		const f64 payload = scaled(at.tsc_payload, at.calls_posting, at.calls_timed_posting);
+		const f64 carry = scaled(at.tsc_carry, at.posts, at.post_timed);
+		const f64 own = scaled(at.tsc_post_own, at.posts, at.post_timed);
+
+		rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; A's posting (A's own window, %.1f s): posts %.0f a second (%llu timed), handler calls %.0f a "
+			"second (with a post %.0f a second, %llu of them timed), GET recorded %.0f a second; ms a second: the payload build %.2f + the carry %.2f + "
+			"the post's own work %.2f = %.2f",
+			vd1_halves::g_mode, secs, static_cast<f64>(at.posts) / secs, at.post_timed, static_cast<f64>(at.calls) / secs,
+			static_cast<f64>(at.calls_posting) / secs, at.calls_timed_posting, static_cast<f64>(at.publishes) / secs, payload, carry, own,
+			payload + carry + own);
+
+		at = {};
+		at.t_last_us = now;
+	}
+
 	// vanillad1: X548.3 T1: exec_position is not a member of rsx::thread and the label batch's members are protected there
 	// (RSXThread.h is neither T1 builder's file): reached through member pointers named in a derived class (never built)
 	struct vd1_label_access : thread
@@ -2614,6 +2656,34 @@ namespace rsx
 						}
 					}
 				}
+				else if (vd1_t1_run) [[unlikely]]
+				{
+					// vanillad1: X548.3 T2 step 0 (vd1_events.h g_at): A's posting split: one handler call in 16 timed, the posts
+					// inside it taken out (the payload build); every call counted, and whether it posted
+					auto& at = vd1_ev::g_at;
+					at.calls++;
+					const u64 p0 = at.posts;
+					if ((at.call_sample++ & 15) == 0)
+					{
+						at.tsc_in_posts = 0;
+						at.time_posts = true;
+						const u64 t0 = utils::get_tsc();
+						method(m_ctx, reg, value);
+						const u64 d = utils::get_tsc() - t0;
+						at.time_posts = false;
+						if (at.posts != p0)
+						{
+							at.calls_posting++;
+							at.calls_timed_posting++;
+							at.tsc_payload += d - std::min(d, at.tsc_in_posts);
+						}
+					}
+					else
+					{
+						method(m_ctx, reg, value);
+						at.calls_posting += at.posts != p0;
+					}
+				}
 				else
 				{
 					method(m_ctx, reg, value);
@@ -2640,6 +2710,11 @@ namespace rsx
 		if (vd1_split) [[unlikely]]
 		{
 			vd1_split_run_done(vd1_split_t0); // vanillad1: X527.18 SPLIT (SP41)
+		}
+
+		if (vd1_t1_run) [[unlikely]]
+		{
+			vd1_a_posting_log(); // vanillad1: X548.3 T2 step 0: A's posting split (its own 10-s window)
 		}
 	}
 }

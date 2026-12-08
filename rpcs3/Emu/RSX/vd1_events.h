@@ -60,8 +60,11 @@
 
 #include "Emu/RSX/vd1_build.h"
 #include "Emu/RSX/vd1_halves.h"
+#include "Emu/RSX/vd1_stream.h" // vanillad1: X548.3 T2 step 0: B's counters, read around A's timed posts on one thread
 #include "util/types.hpp"
+#include "util/tsc.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <iterator>
@@ -327,9 +330,44 @@ namespace rsx::vd1_ev
 	};
 	inline a_state_t g_a{};
 
+	// vanillad1: X548.3 T2 step 0 (s2t_brief.md "T2, the threads": builder A's timers): A's posting split into the payload
+	// build, the carry and the post's own work. A's own counters, written by A only and printed by A (RSXFIFO.cpp: the line
+	// "STREAM 10s: ... A's posting", A's own 10-s window, checked every 256th FIFO run in mode 2). A post made while B runs
+	// (vd1_halves::g_in_b: B's own posts, stop_get's and recover_fifo's) is not A's and is not counted.
+	//   the payload build: a posting handler's own time (one handler call in 16 timed, the whole time of the posts inside it
+	//                      taken out; scaled by the handler calls that posted)
+	//   the carry:         take_carry inside A's timed posts (a_publish is one store: counted only)
+	//   the post's own:    post_raw's time on A less the carry and, on one thread (mode 2), less B's part inside it (applying /
+	//                      taking, the check, the executor: vd1_stream's tsc_apply, tsc_compare, tsc_exec deltas); with A's
+	//                      frame-end part and a held flip's work when they run at the post's end (once a frame)
+	struct a_timers_t
+	{
+		u64 posts = 0;               // A's posts
+		u64 post_sample = 0;         // the posts' own 1-in-16 sampler (posts outside a timed handler call)
+		u64 post_timed = 0;          // posts timed
+		u64 tsc_post_own = 0;        // their own work
+		u64 tsc_carry = 0;           // their take_carry
+		u64 publishes = 0;           // a_publish calls (GET recorded)
+		u64 calls = 0;               // handler calls in run_FIFO's dispatch (mode 2)
+		u64 calls_posting = 0;       // of them with a post inside
+		u64 call_sample = 0;
+		u64 calls_timed_posting = 0; // timed calls with a post inside
+		u64 tsc_payload = 0;         // their time less their posts' whole time
+		u64 runs = 0;                // run_FIFO calls in mode 2 (the window's clock read every 256th)
+		u64 t_last_us = 0;
+
+		// scratch (one call or one post at a time; A only)
+		u64 tsc_in_posts = 0;        // the whole time of the posts inside the timed handler call
+		u64 tsc_carry_now = 0;       // take_carry's time inside the timed post
+		bool time_posts = false;     // a timed handler call runs: every post inside it is timed
+		bool timing = false;         // a timed post runs: take_carry times itself
+	};
+	inline a_timers_t g_at{};
+
 	// A publishes its position (mode 2): recorded for the next ticket's carry and for A's own self-jump test
 	inline void a_publish(u32 get)
 	{
+		g_at.publishes++; // vanillad1: X548.3 T2 step 0
 		g_a.get = get;
 		g_carry.get = get;
 		g_carry.flags |= carry_get;
@@ -377,7 +415,7 @@ namespace rsx::vd1_ev
 	}
 
 	// The carry a post takes; what it takes is cleared from g_carry (flags 0 in the result = no carry section)
-	inline carry_t take_carry(bool ticket, bool pending)
+	inline carry_t take_carry_now(bool ticket, bool pending)
 	{
 		carry_t c = g_carry;
 		if (ticket || !pending)
@@ -390,6 +428,20 @@ namespace rsx::vd1_ev
 		c.flags &= carry_get;
 		c.tex_changed = c.tex_same = c.vtex = 0;
 		g_carry.flags &= ~carry_get;
+		return c;
+	}
+
+	// vanillad1: X548.3 T2 step 0: take_carry_now, timed inside A's timed post (g_at.timing; not while B runs)
+	inline carry_t take_carry(bool ticket, bool pending)
+	{
+		if (!g_at.timing || vd1_halves::g_in_b) [[likely]]
+		{
+			return take_carry_now(ticket, pending);
+		}
+
+		const u64 t0 = utils::get_tsc();
+		const carry_t c = take_carry_now(ticket, pending);
+		g_at.tsc_carry_now += utils::get_tsc() - t0;
 		return c;
 	}
 
@@ -520,6 +572,50 @@ namespace rsx::vd1_s2
 	inline void post(vd1_ticket::event kind, const P& p, const u32* tail = nullptr, u32 tail_words = 0)
 	{
 		static_assert(std::is_trivially_copyable_v<P> && sizeof(P) % 4 == 0 && alignof(P) <= 4);
+
+		// vanillad1: X548.3 T2 step 0: A's posts counted, one in 16 timed (every one inside a timed handler call); B's own
+		// posts (made while B runs) go straight through
+		auto& at = vd1_ev::g_at;
+		if (vd1_halves::g_in_b) [[unlikely]]
+		{
+			post_raw(kind, &p, static_cast<u32>(sizeof(P)), tail, tail_words);
+			return;
+		}
+
+		at.posts++;
+		if (!at.time_posts && (at.post_sample++ & 15) != 0) [[likely]]
+		{
+			post_raw(kind, &p, static_cast<u32>(sizeof(P)), tail, tail_words);
+			return;
+		}
+
+		// On one thread B's part runs inside the post: its counters' deltas come off (a flip's 10-s line inside resets them:
+		// that sample is not booked; t_last_us tells)
+		auto& sc = vd1_stream::g_ctr;
+		const bool one = vd1_halves::g_mode == vd1_ev::mode_t1;
+		const u64 w0 = sc.t_last_us;
+		const u64 b0 = one ? sc.tsc_apply + sc.tsc_compare + sc.tsc_exec : 0;
+		at.tsc_carry_now = 0;
+		at.timing = true;
+		const u64 t0 = utils::get_tsc();
 		post_raw(kind, &p, static_cast<u32>(sizeof(P)), tail, tail_words);
+		const u64 d = utils::get_tsc() - t0;
+		at.timing = false;
+
+		if (at.time_posts)
+		{
+			at.tsc_in_posts += d;
+		}
+
+		if (one && sc.t_last_us != w0) [[unlikely]]
+		{
+			return;
+		}
+
+		const u64 b = one ? (sc.tsc_apply + sc.tsc_compare + sc.tsc_exec) - b0 : 0;
+		const u64 carry = std::min(at.tsc_carry_now, d);
+		at.post_timed++;
+		at.tsc_carry += carry;
+		at.tsc_post_own += d - std::min(d, b + carry);
 	}
 }
