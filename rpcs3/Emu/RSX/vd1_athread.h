@@ -73,7 +73,12 @@ namespace rsx::vd1_at
 
 	// B's pause ack (thread::wait_pause in mode 3): load a_quiet() FIRST (acquire), then drain the stream to empty, then set
 	// external_interrupt_ack; re-check a_quiet() before every ack (the do/while in wait_pause). A posts nothing once quiet.
-	inline bool a_quiet() { return g_paused.load(std::memory_order_acquire) || a_parked(); }
+	// vanillad1: X548.3 T2 review R4: seq_cst loads (a store-then-load on each side, Dekker: the pauser's lock++ then B's read
+	// of this, against A's state CAS / g_paused store then A's read of the lock); free on x86, needed for a weaker-ordered build
+	inline bool a_quiet()
+	{
+		return g_paused.load(std::memory_order_seq_cst) || state_of(g_ctl.load(std::memory_order_seq_cst)) != st_running;
+	}
 
 	// B, in on_exit (and before reading A's FIFO state for a savestate): A ends, joined
 	void shutdown();

@@ -105,26 +105,39 @@ namespace rsx::vd1_at
 		}
 
 		g_stops.pauses++;
-		g_paused.store(true, std::memory_order_release);
+		g_paused.store(true, std::memory_order_seq_cst);
 
-		while (!a_gives_up(rsx))
+		for (;;)
 		{
-			if (rsx->external_interrupt_lock)
+			while (!a_gives_up(rsx))
 			{
-				utils::pause(); // stock's wait_pause spins
-				continue;
+				if (rsx->external_interrupt_lock)
+				{
+					utils::pause(); // stock's wait_pause spins
+					continue;
+				}
+
+				if (rsx->state & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause))
+				{
+					thread_ctrl::wait_for(1000);
+					continue;
+				}
+
+				break;
 			}
 
-			if (rsx->state & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause))
+			// vanillad1: X548.3 T2 review R4 (with it, a gap found there): a new pause asked between A's last look at the lock and
+			// this store may already be acked by B on the g_paused it still saw true (A descheduled right here, two pauses in a
+			// row: iomap after iomap). So: the store, then the lock read again (seq_cst both, against B's seq_cst a_quiet); a
+			// pause found stays parked, A having done nothing in between
+			g_paused.store(false, std::memory_order_seq_cst);
+			if (a_gives_up(rsx) || !a_pause_due(rsx))
 			{
-				thread_ctrl::wait_for(1000);
-				continue;
+				break;
 			}
 
-			break;
+			g_paused.store(true, std::memory_order_seq_cst);
 		}
-
-		g_paused.store(false, std::memory_order_release);
 	}
 
 	bool a_wait_step(wait_why why)
@@ -203,8 +216,10 @@ namespace rsx::vd1_at
 			{
 				// vanillad1: X548.3 T2 review finding 1: A takes the run only from parked|run, in one CAS (B's ask_park in between
 				// makes it fail: A stays parked, and B's a_parked() was true)
+				// vanillad1: X548.3 T2 review R5: a plain load first: a parked A (modes 0-2 for good) wakes every 500 us and takes
+				// the line exclusive only when the run is there to take
 				u32 w = ctl(cmd_run, st_parked);
-				if (!g_ctl.compare_exchange_strong(w, ctl(cmd_run, st_running)))
+				if (g_ctl.load(std::memory_order_relaxed) != w || !g_ctl.compare_exchange_strong(w, ctl(cmd_run, st_running)))
 				{
 					thread_ctrl::wait_for(500);
 					continue;
