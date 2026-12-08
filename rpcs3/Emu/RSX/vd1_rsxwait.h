@@ -39,6 +39,25 @@
 #include <cstring>
 #include <string>
 
+// vanillad1: X548.3 (f) 2: the texture cache asked by the late-read check (RSXThread.cpp lr_check_b, on B = the RSX thread) about a
+// slot's range at B's moment. Here because VKPresent.cpp and RSXThread.cpp both include this header. VKGSRender::flip (VKPresent.cpp)
+// sets the probe and its owner (the renderer) when the owner is not itself: one relaxed load a flip in every mode. The check calls
+// it only for an unexplained difference in mode 4, and only when the owner is the current renderer. The answer: r_ran, the
+// contexts (rsx::texture_upload_context bits) of the sections in the range that are not dirty, r_locked / r_flushable when one is,
+// r_inside when the whole range lies in one section's range.
+namespace rsx
+{
+	class thread;
+}
+
+namespace rsx::vd1_tcq
+{
+	using probe_t = u32 (*)(thread* renderer, u32 ea, u32 len);
+	inline std::atomic<probe_t> g_probe{ nullptr };
+	inline std::atomic<thread*> g_owner{ nullptr }; // as an rsx::thread* (VKGSRender's other base moves the address)
+	enum : u32 { r_ctx_mask = 0xffu, r_locked = 1u << 8, r_flushable = 1u << 9, r_inside = 1u << 10, r_ran = 1u << 31 };
+}
+
 namespace rsx::vd1_wait
 {
 	// What the thread waits for (the kinds a FRAME line splits the window into)
@@ -309,20 +328,55 @@ namespace rsx::vd1_wait
 	// pacer's period (18 / 25 ms at 60, 36 / 50 at 30): the game's time control settings (pointer 0x018daa74, X300.6 tc.py
 	// CONFIG_P), +0x28 = the pacer's frame period in us (16683 at the 60 cap, 8341 with the cap lifted). Read once a 5-s window
 	// on the RSX thread; anything unreadable or out of range reads as the 60 cap.
-	inline u32 pacer_period_us()
+	// vanillad1: X548.3 (f) 1: the field the pacer actually loads, not +0x28 always (the Deck printed 16.68 ms at the disc's 30).
+	// Mode 1 (config +0x00 != 2): its deadline is the last start + the field loaded by the instruction at 0x0029ec2c, `ld r3,d(r5)`:
+	// the disc's word 0xe8650008 (+0x08, 33366 at 30), 'X300.6 above 30' (patches/opt/above_30.yml) 0xe8650028 (+0x28). The word is
+	// read from guest memory, so it is the patched one. Mode 2: slots k x +0x28 after the vblank (re/notes/X548.1/pacer.py). A word
+	// that is not `ld r3,d(r5)` (another patch there) reads +0x28 and says so (how = 'u'). how: 'l' the load word, 'm' mode 2,
+	// 'u' the word not known, 'f' the fallback (unreadable or out of range).
+	struct pacer_period_t
 	{
-		constexpr u32 config_p = 0x018daa74, fallback = 16683;
+		u32 us = 16683;
+		u8 off = 0x28;
+		char how = 'f';
+	};
+
+	inline pacer_period_t pacer_period()
+	{
+		constexpr u32 config_p = 0x018daa74, load_ea = 0x0029ec2c;
+		pacer_period_t r{};
 		if (!vm::check_addr(config_p, vm::page_readable, 4))
 		{
-			return fallback;
+			return r;
 		}
 		const u32 c = vm::read32(config_p);
-		if (!c || !vm::check_addr(c + 0x28, vm::page_readable, 8))
+		if (!c || !vm::check_addr(c, vm::page_readable, 0x30))
 		{
-			return fallback;
+			return r;
 		}
-		const s64 v = static_cast<s64>(static_cast<u64>(vm::read64(c + 0x28)));
-		return v >= 4000 && v <= 200000 ? static_cast<u32>(v) : fallback;
+		u8 off = 0x28;
+		char how = 'u';
+		if (vm::read32(c) == 2u)
+		{
+			how = 'm';
+		}
+		else if (vm::check_addr(load_ea, vm::page_readable, 4))
+		{
+			const u32 w = vm::read32(load_ea);
+			if ((w & 0xffff0003u) == 0xe8650000u && (w & 0xfffcu) <= 0x28u && !(w & 7u)) // ld r3,d(r5), d a field 0..0x28
+			{
+				off = static_cast<u8>(w & 0xfffcu);
+				how = 'l';
+			}
+		}
+		const s64 v = static_cast<s64>(static_cast<u64>(vm::read64(c + off)));
+		if (v >= 4000 && v <= 200000)
+		{
+			r.us = static_cast<u32>(v);
+			r.off = off;
+			r.how = how;
+		}
+		return r;
 	}
 
 	struct state_t
@@ -338,6 +392,7 @@ namespace rsx::vd1_wait
 		u64 f_last_flip = 0;
 		u32 f_flips = 0, f_over18 = 0, f_over25 = 0;
 		u32 f_period_us = 16683; // vanillad1: X548.3 FRAME marks: the pacer's frame period this window (the marks are 1.08x and 1.5x it)
+		pacer_period_t f_pp{}; // vanillad1: X548.3 (f) 1: which field it came from (the line says)
 		u64 f_worst = 0;
 		sums f;
 		u64 f_reads = 0;          // this header's own TSC reads in the window
@@ -723,7 +778,8 @@ namespace rsx::vd1_wait
 			s.f = {};
 			s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
 			s.f_flips = s.f_over18 = s.f_over25 = 0;
-			s.f_period_us = pacer_period_us(); // vanillad1: X548.3 FRAME marks: this window's
+			s.f_pp = pacer_period(); // vanillad1: X548.3 FRAME marks: this window's (X548.3 (f) 1: the field the pacer loads)
+			s.f_period_us = s.f_pp.us;
 			s.f_w_flips = 0; // vanillad1: X548.3 s2c
 			s.f_worst = 0;
 			s.f_reads = s.f_overflow = 0;
@@ -793,10 +849,11 @@ namespace rsx::vd1_wait
 			: !s.f_w_flips ? std::string("SP62=0: the frames and the waits around a real wait; the texture cache lock not timed, its waits in work")
 			: fmt::format("mixed: SP62=1 (the texture cache lock timed) in %u of %u flips", s.f_w_flips, s.f_flips);
 
-		rsx_log.notice("vanillad1: FRAME 5s: %.2f s, flips %u (%.2f a second), flip to flip over 18 ms %u, over 25 ms %u (the marks %.1f / %.1f ms: 1.08x / 1.5x the pacer's %.2f ms), worst %.2f ms; "
+		rsx_log.notice("vanillad1: FRAME 5s: %.2f s, flips %u (%.2f a second), flip to flip over 18 ms %u, over 25 ms %u (the marks %.1f / %.1f ms: 1.08x / 1.5x the pacer's %.2f ms, config +0x%02x %s), worst %.2f ms; "
 			"parts %s; ms a second of the RSX thread: work %.1f (the rest: not in the waits below), card %.1f (of it the read-back here %.1f), "
 			"empty list %.1f, sdsm self-jump %.1f, other self-jumps %.1f, semaphore %.1f, lock %.1f (of it the texture cache lock %.1f); own clock reads %.3f ms a second (%llu, %.1f ns each, timed here)%s",
 			secs, s.f_flips, s.f_flips / secs, s.f_over18, s.f_over25, s.f_period_us * 1.08 / 1000., s.f_period_us * 1.5 / 1000., s.f_period_us / 1000.,
+			u32{s.f_pp.off}, s.f_pp.how == 'l' ? "by its load word" : s.f_pp.how == 'm' ? "(mode 2)" : s.f_pp.how == 'u' ? "(its load word not known)" : "(unread: the 60 cap)",
 			static_cast<f64>(s.f_worst) * ms_per_tick, parts,
 			ms(window - std::min(window, waits)), ms(f.tsc[k_card]), ms(s.f_readback), ms(f.tsc[k_empty]), ms(f.tsc[k_sdsm]),
 			ms(f.tsc[k_selfjump]), ms(f.tsc[k_semaphore]), ms(f.tsc[k_lock]), ms(s.f_texlock), static_cast<f64>(s.f_reads) * ns_per_read / 1e6 / secs, s.f_reads, ns_per_read,
@@ -805,7 +862,8 @@ namespace rsx::vd1_wait
 		s.f_t0 = now;
 		s.f = {};
 		s.f_readback = s.f_texlock = 0; // vanillad1: X548.3 build W
-		s.f_period_us = pacer_period_us(); // vanillad1: X548.3 FRAME marks: the next window's
+		s.f_pp = pacer_period(); // vanillad1: X548.3 FRAME marks: the next window's (X548.3 (f) 1: the field the pacer loads)
+		s.f_period_us = s.f_pp.us;
 		s.f_flips = s.f_over18 = s.f_over25 = 0;
 		s.f_w_flips = 0; // vanillad1: X548.3 s2c
 		s.f_worst = 0;

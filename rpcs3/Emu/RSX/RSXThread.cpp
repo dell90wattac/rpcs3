@@ -1777,6 +1777,41 @@ namespace rsx
 					static_cast<u8>(ranges) };
 			}
 
+			// vanillad1: X548.3 (f) 2: an unexplained one (not the self-test's): its slot's type, the texture cache over the slot's
+			// range now (B's moment: before this event's back half), and the window's tally by address
+			if (!own && !forced)
+			{
+				if (const u32 what = id >> 4u; what < vd1_lr::s_count)
+				{
+					c.unexpl_slot[what]++;
+				}
+				const u32 t_ea = b_has && b_ea ? b_ea : a_ea, t_len = b_has && b_ea ? b_len : a_len;
+				u32 tcr = 0;
+				if (t_ea && t_len && rsx::vd1_tcq::g_owner.load(std::memory_order_acquire) == thr)
+				{
+					if (const auto probe = rsx::vd1_tcq::g_probe.load(std::memory_order_relaxed))
+					{
+						tcr = probe(thr, t_ea, t_len);
+					}
+				}
+				if (!(tcr & rsx::vd1_tcq::r_ran))
+				{
+					c.tc_unasked++;
+				}
+				else if (!(tcr & rsx::vd1_tcq::r_ctx_mask))
+				{
+					c.tc_none++;
+				}
+				else
+				{
+					((tcr & rsx::vd1_tcq::r_inside) ? c.tc_inside : c.tc_overlap)++;
+					c.tc_target += (tcr & (rsx::texture_upload_context::framebuffer_storage | rsx::texture_upload_context::blit_engine_dst)) != 0;
+					c.tc_flushable += (tcr & rsx::vd1_tcq::r_flushable) != 0;
+					c.tc_locked += (tcr & rsx::vd1_tcq::r_locked) != 0;
+				}
+				vd1_lr::g_lr_tally.add((u64{t_ea} << 32) | (u64{id} << 8) | (u64{ki} << 4) | 1u, t_len, tcr, behind ? 1u : 0u);
+			}
+
 			static u32 s_logged = 0;
 			if (s_logged++ < 16)
 			{
@@ -1903,6 +1938,8 @@ namespace rsx
 			{
 				(cls == 0 ? c.early : cls == 1 ? c.clean : c.behind)[site]++;
 				c.off_spacing += vd1_er::g_a.test_n != 0;
+				// vanillad1: X548.3 (f) 2: the window's tally by the first differing word, the gate's and the pointers' apart
+				vd1_lr::g_er_tally.add((u64{x.ea + first_i * 4} << 32) | (u64{site} << 8) | (vd1_er::gated(site, cls) ? 2u : 0u) | 1u, x.v[first_i], b_val, cls);
 			}
 
 			const vd1_er::first_t f{ x.key, x.b_at_a, vd1_stream::g_ring.head.load(std::memory_order_acquire), x.a_seq, wr ? wr->pos : 0,
@@ -1978,11 +2015,34 @@ namespace rsx
 			fmt::append(first, " [%u] %s;", i + 1, vd1_er_name(vd1_er::g_first[i]));
 		}
 
+		// vanillad1: X548.3 (f) 2: this window's addresses (the first differing word of each record), the gate's and the pointers'
+		// apart, the top 8 by count: the word, its site, A's and B's values (the first pair seen; "pairs varied" = later ones with
+		// another pair), the class of the first one
+		static constexpr const char* er_cls[3] = { "early", "clean", "behind" };
+		auto& t = vd1_lr::g_er_tally;
+		const auto er_top = [&](bool gated)
+		{
+			const vd1_lr::tally_t::cell_t* top[8]{};
+			const u32 n = t.top(8, top, [&](const vd1_lr::tally_t::cell_t& x) { return ((x.key & 2u) != 0) == gated; });
+			std::string out;
+			for (u32 i = 0; i < n; ++i)
+			{
+				const auto& x = *top[i];
+				fmt::append(out, " 0x%08x %s: A 0x%08x, B 0x%08x, x%u%s (%s);", static_cast<u32>(x.key >> 32),
+					vd1_er::site_names[std::min<u32>(static_cast<u32>(x.key >> 8) & 0xffu, vd1_er::s_count - 1)], x.a, x.b, x.count,
+					x.varied ? fmt::format(", pairs varied %u", x.varied) : std::string(), er_cls[std::min<u32>(x.c, 2)]);
+			}
+			return out.empty() ? std::string(" none") : out;
+		};
+		const std::string addrs = fmt::format("; this window's addresses (%u, untallied %llu): the gate's top 8:%s the pointers' top 8:%s", t.used, t.untallied,
+			er_top(true), er_top(false));
+		t.clear();
+
 		rsx_log.notice("vanillad1: EARLYREAD 10s: SP80 mode %u; the gate (every difference of the words, spans, cache, look-ahead and RET look; the "
 			"self-jump header's early ones; the acquire's early and behind ones) %llu; the pointers' other differences (the game's own) %llu; self-test %s%s; dropped %llu, not mapped at A %llu; late "
-			"%llu, not mapped at B %llu; B's write log too short %llu; B %.2f ms a second; the first differences since mode 4:%s",
+			"%llu, not mapped at B %llu; B's write log too short %llu; B %.2f ms a second%s; the first differences since mode 4:%s",
 			vd1_halves::g_mode, gate, pointers, test, sites.empty() ? std::string("; nothing recorded") : sites, a.dropped, a.unmapped, bc.late, bc.unmapped,
-			bc.wlog_short, static_cast<f64>(bc.tsc) * 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs, first.empty() ? std::string(" none") : first);
+			bc.wlog_short, static_cast<f64>(bc.tsc) * 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs, addrs, first.empty() ? std::string(" none") : first);
 	}
 
 	void vd1_s2::lr_log(f64 secs)
@@ -2034,6 +2094,57 @@ namespace rsx
 		const std::string test = test_n ? fmt::format("every %u: forced %llu, seen %llu, missed %llu, differences off the spacing %llu", test_n, forced,
 			bc.forced_seen, bc.forced_missed, bc.off_spacing) : std::string("off");
 
+		// vanillad1: X548.3 (f) 2: the unexplained ones (the self-test's left out) by slot type, the texture cache over them at B's
+		// moment, and this window's top 8 addresses (kind, slot, B's range else A's, count, of them behind, the cache's answer at the
+		// first one)
+		std::string by_slot;
+		u64 unexpl = 0;
+		for (u32 k = 0; k < vd1_lr::s_count; ++k)
+		{
+			unexpl += bc.unexpl_slot[k];
+			fmt::append(by_slot, "%s %s %llu", k ? "," : "", vd1_lr::slot_names[k], bc.unexpl_slot[k]);
+		}
+		const auto tc_name = [](u32 r) -> std::string
+		{
+			if (!(r & rsx::vd1_tcq::r_ran))
+			{
+				return "not asked";
+			}
+			if (!(r & rsx::vd1_tcq::r_ctx_mask))
+			{
+				return "no section";
+			}
+			static constexpr const char* ctx[6] = { "texture", "blit source", "blit destination", "render target", "DMA", "vertex watch" };
+			std::string out = (r & rsx::vd1_tcq::r_inside) ? "inside a section (" : "sections over part (";
+			bool any = false;
+			for (u32 b = 0; b < 6; ++b)
+			{
+				if (r & (1u << b))
+				{
+					fmt::append(out, "%s%s", any ? " + " : "", ctx[b]);
+					any = true;
+				}
+			}
+			fmt::append(out, "%s%s)", (r & rsx::vd1_tcq::r_locked) ? ", locked" : "", (r & rsx::vd1_tcq::r_flushable) ? ", flushable" : "");
+			return out;
+		};
+		auto& lt = vd1_lr::g_lr_tally;
+		const vd1_lr::tally_t::cell_t* top[8]{};
+		const u32 top_n = lt.top(8, top, [](const vd1_lr::tally_t::cell_t&) { return true; });
+		std::string addrs;
+		for (u32 i = 0; i < top_n; ++i)
+		{
+			const auto& x = *top[i];
+			fmt::append(addrs, " %s, %s 0x%x+0x%x x%u (the first with %s%s), texture cache %s;", vd1_lr::kind_names[std::min<u32>(static_cast<u32>(x.key >> 4) & 0xfu, vd1_lr::k_count - 1)],
+				vd1_lr_slot(static_cast<u8>(x.key >> 8)), static_cast<u32>(x.key >> 32), x.a, x.count, x.c ? "B behind" : "B caught up",
+				x.varied ? fmt::format(", %u others differ in length or cache answer", x.varied) : std::string(), tc_name(x.b));
+		}
+		const std::string unexpl_line = fmt::format("; the unexplained ones (not the self-test's) %llu by slot:%s; the texture cache over their slot at B's moment: "
+			"no section %llu, over part %llu, the whole range inside one %llu (of those a render target or blit destination %llu, flushable %llu, locked %llu), "
+			"not asked %llu; this window's addresses (%u, untallied %llu), the top 8:%s", unexpl, by_slot, bc.tc_none, bc.tc_overlap, bc.tc_inside,
+			bc.tc_target, bc.tc_flushable, bc.tc_locked, bc.tc_unasked, lt.used, lt.untallied, addrs.empty() ? std::string(" none") : addrs);
+		lt.clear();
+
 		std::string first;
 		for (u32 i = 0; i < vd1_lr::g_first_n; ++i)
 		{
@@ -2046,10 +2157,10 @@ namespace rsx
 
 		rsx_log.notice("vanillad1: LATEREAD 10s: SP80 mode %u; whole ranges %s (caps: program %u KB, index %u KB, vertex array %u KB, texture %u KB, "
 			"transfer source %u KB; else %u-byte windows); self-test %s%s; stale entries %llu; B's write log too short %llu; ms a second: A %.2f, "
-			"B %.2f; the first unexplained differences since mode 4 (clean, or behind with no write of B's own there):%s",
+			"B %.2f%s; the first unexplained differences since mode 4 (clean, or behind with no write of B's own there):%s",
 			vd1_halves::g_mode, vd1_lr_budget(), vd1_lr::cap_program >> 10, vd1_lr::cap_index >> 10, vd1_lr::cap_vertex >> 10,
 			vd1_lr::cap_texture >> 10, vd1_lr::cap_source >> 10, vd1_lr::win, test, kinds, bc.stale, bc.wlog_short, static_cast<f64>(a.tsc) * ms,
-			static_cast<f64>(bc.tsc) * ms, first.empty() ? std::string(" none") : first);
+			static_cast<f64>(bc.tsc) * ms, unexpl_line, first.empty() ? std::string(" none") : first);
 	}
 
 	void thread::cpu_task()
