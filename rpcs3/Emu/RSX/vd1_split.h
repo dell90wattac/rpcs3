@@ -53,11 +53,17 @@
 #include "util/logs.hpp"
 #include "util/sysinfo.hpp"
 #include "util/tsc.hpp"
+#include "util/asm.hpp" // vanillad1: X548.3 T2: utils::pause
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace rsx::vd1_s2
@@ -97,10 +103,71 @@ namespace rsx::vd1_s2
 	};
 	inline a_tail_t g_a_tail{};
 
+	// vanillad1: X548.3 T2 (modes 3-4): on_frame_end runs on B, its A part on A: B puts it here (SPSC, B writes, A takes at
+	// its next post or stop: run_a_tail on A). A stops after the queue event and the flips (a_stops_after), so A takes it at
+	// the frame end's place in the stream, as mode 2 did. B never runs A's part (the flattener is A's, in use on A's thread).
+	struct a_tail_box_t
+	{
+		std::array<a_tail_t, 8> slot{};
+		alignas(64) std::atomic<u32> w{ 0 }; // B
+		alignas(64) std::atomic<u32> r{ 0 }; // A
+		u64 dropped = 0;                     // B: no room (never expected: A takes them at its next post)
+	};
+	inline a_tail_box_t g_a_tail_box;
+
 	// A flip reached inside the executor: its flip work (the SP66=1 check, the 10-s lines) waits for the executor to finish
 	// (t1_review.md finding 1; on_flip, run_flip_tail below)
 	inline bool g_flip_due = false;
 	inline void run_flip_tail();
+
+	// ---- vanillad1: X548.3 T2 (SP80=3 / 4): the two threads' shared state (re/notes/X548.3/t2tb_builder.md "The interface") ----
+	// B = the rsx::thread (its on_task loop runs vd1_b_run in modes 3-4: the stream, the executor, local tasks, flips, flush
+	// requests, the pause); A = a thread of its own (builder A's vd1_athread: the FIFO reader and the handlers, posting). The
+	// ring is SPSC (A writes, B takes). Every field below has one writer; B never waits for A (it only keeps taking); A waits for
+	// B (room in the ring, a stop, its own fault), never holding a lock B takes.
+	struct thr_t
+	{
+		alignas(64) std::atomic<u64> retired{ 0 };  // B: the ring position after the last entry B has fully run (A's stops wait on it)
+		alignas(64) std::atomic<u64> bar_req{ 0 };  // A: a stop's number (A waits until bar_ack reaches it)
+		alignas(64) std::atomic<u64> bar_ack{ 0 };  // B: the last stop answered (B had run everything A posted; SP66: B checked its file)
+		alignas(64) std::atomic<bool> a_parked{ true }; // A: parked (posted its stop, reads and posts nothing until it unparks)
+		std::atomic<bool> a_running{ false };       // A: its loop runs (false once it returned at a stop of the RSX thread)
+		std::atomic<u32> park_want{ 0 };            // B: nonzero = A parks at its next quiet point (park_switch, park_stop)
+		std::atomic<bool> b_in_pause{ false };      // B: B acked the pause (wait_pause) and has not left it: A stays parked
+		std::atomic<bool> stopping{ false };        // B: the RSX thread stops: B throws away what A still posts; A leaves its loop
+		alignas(64) std::atomic<u32> fault_req{ 0 }; // A: 1 = A faulted at fault_addr (fault_write); B serves it once caught up
+		u32 fault_addr = 0;
+		bool fault_write = false;
+		std::atomic<u32> fault_res{ 0 };            // B: on_access_violation's answer (1 handled)
+		bool a_started = false;                     // the RSX thread: A's thread was started (g_a_start)
+	};
+	inline constexpr u32 park_switch = 1, park_stop = 2;
+	inline thr_t g_thr;
+
+	// A's thread, registered by builder A's vd1_athread.cpp at static init (null: mode 3 is refused, logged once): start creates
+	// the thread (once) and returns at once; A parks until park_want is 0 and the mode is 3 or 4. join waits for A's thread to
+	// end (called by the RSX thread's exit after stopping is set and A left its loop).
+	inline void (*g_a_start)(rsx::thread* thr) = nullptr;
+	inline void (*g_a_join)() = nullptr;
+
+	// vanillad1: X548.3 T2 (mode 4): the late-read check's two sides, RSXThread.cpp (vd1_lateread.h: needs the thread)
+	void lr_init();
+	void lr_note_a(event kind, const void* payload, u32 words);
+	void lr_check_b(event kind, const u32* payload, u32 words);
+
+	// vanillad1: X548.3 T2: A's counters at the last 10-s line (B diffs A's never-reset g_ctr_a against it; log_10s)
+	inline vd1_stream::counters_t g_ctr_a_last{};
+
+	// vanillad1: X548.3 T2: the kinds after whose post A stops until B has run it (and everything before it): A reads what B
+	// writes there (the semaphore at the acquire: B's labels and GET first; a transfer's or the inline words' destination may
+	// be A's next command words or a semaphore: the conservative wait-at-each, s2_plan decision 5), or A's part of the frame
+	// end follows B's (the flattener's evaluation at the queue event or the flip, run_a_tail), or the sdsm self-jump's hook
+	// (off in play). Builder A's twins need no wait of their own after these posts.
+	inline constexpr bool a_stops_after(event k)
+	{
+		return k == event::acquire || k == event::transfer_0039 || k == event::transfer_3089 || k == event::inline_308a ||
+			k == event::queue_event || k == event::flip_in_list || k == event::flip_command || k == event::selfjump;
+	}
 
 	struct exec_scope_t
 	{
@@ -132,6 +199,12 @@ namespace rsx::vd1_s2
 
 			if (flags & vd1_ticket::flag_payload)
 			{
+				// vanillad1: X548.3 T2 (mode 4): B's moment of the late read, just before the back half reads guest memory
+				if (vd1_halves::g_mode == vd1_halves::mode_lateread) [[unlikely]]
+				{
+					lr_check_b(kind, payload, words);
+				}
+
 				if (vd1_ev::dispatch(ctx, kind, payload, words)) [[likely]]
 				{
 					sc.execs++;
@@ -242,7 +315,8 @@ namespace rsx::vd1_s2
 		// The check here in mode 2 (mode 1: after the drain): after the apply, before the event, which may change B's file (a
 		// draw's barriers replayed on B's copy; A replays them into the global only after post returns). Not inside a running
 		// event (a nested ticket would compare mid-draw).
-		if (g_exec_depth == 0 && vd1_ticket::check_mode() >= 2) [[unlikely]]
+		// vanillad1: X548.3 T2: not in modes 3-4 (the global is A's, ahead of B: B checks at A's stops, b_serve)
+		if (g_exec_depth == 0 && vd1_ticket::check_mode() >= 2 && !vd1_halves::threaded()) [[unlikely]]
 		{
 			check_b();
 		}
@@ -273,6 +347,19 @@ namespace rsx::vd1_s2
 		const u32 size = t[0];
 		const u32 rf = t[1] >> 16;
 		const event kind = static_cast<event>(t[1] & 0xffff);
+
+		// vanillad1: X548.3 T2 (modes 3-4): an oversize ticket A built on the heap (vd1_ticket::rec_indirect): taken from there
+		// as a ticket, then freed
+		if (rf & vd1_ticket::rec_indirect) [[unlikely]]
+		{
+			u64 bits = 0;
+			std::memcpy(&bits, t + 2, sizeof(bits));
+			vd1_stream::g_ring.pop(size);
+			std::unique_ptr<std::vector<u32>> heap(reinterpret_cast<std::vector<u32>*>(static_cast<uptr>(bits)));
+			vd1_stream::g_ctr.b_indirect++;
+			take_t1(heap->data(), false);
+			return;
+		}
 		const u32* p = t + vd1_ev::rec_hdr_words;
 
 		vd1_ev::carry_t carry{};
@@ -297,7 +384,7 @@ namespace rsx::vd1_s2
 	inline void drain()
 	{
 		auto& ring = vd1_stream::g_ring;
-		if (vd1_ev::t1()) [[unlikely]]
+		if (vd1_halves::posting()) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4 (in 3-4 only B calls this)
 		{
 			while (const u32* t = ring.peek())
 			{
@@ -321,8 +408,32 @@ namespace rsx::vd1_s2
 	}
 
 	// vanillad1: X548.3 T1: A's part of on_frame_end, once no event runs (the outermost ticket is done)
+	// vanillad1: X548.3 T2 (modes 3-4): the A parts B handed over, in order (on A; or on the RSX thread with A parked, at the
+	// switch out of 3-4)
+	inline void take_a_box()
+	{
+		auto& box = g_a_tail_box;
+		u32 r = box.r.load(std::memory_order_relaxed);
+		while (r != box.w.load(std::memory_order_acquire))
+		{
+			const a_tail_t t = box.slot[r % box.slot.size()];
+			box.r.store(++r, std::memory_order_release);
+			t.fn(t.thr, t.draws, t.forced);
+		}
+	}
+
 	inline void run_a_tail()
 	{
+		// vanillad1: X548.3 T2 (modes 3-4): on A, the box; on B nothing (A's own)
+		if (vd1_halves::threaded()) [[unlikely]]
+		{
+			if (vd1_halves::tl_role != vd1_halves::role_b)
+			{
+				take_a_box();
+			}
+			return;
+		}
+
 		if (g_a_tail.fn && g_exec_depth == 0) [[unlikely]]
 		{
 			const a_tail_t t = g_a_tail;
@@ -332,13 +443,31 @@ namespace rsx::vd1_s2
 	}
 
 	// vanillad1: X548.3 T1: on_frame_end inside the executor (mode 2) hands A's part over (RSXThread.cpp)
+	// vanillad1: X548.3 T2: modes 3-4: always (on_frame_end runs on B, inside the executor or in B's local task; A's part is A's)
 	inline bool defer_a_part()
 	{
-		return g_exec_depth != 0;
+		return g_exec_depth != 0 || vd1_halves::threaded();
 	}
 
 	inline void set_a_tail(void (*fn)(void*, u32, bool), void* thr, u32 draws, bool forced)
 	{
+		if (vd1_halves::threaded()) [[unlikely]] // vanillad1: X548.3 T2: into the box for A (B writes it)
+		{
+			auto& box = g_a_tail_box;
+			const u32 w = box.w.load(std::memory_order_relaxed);
+			if (w - box.r.load(std::memory_order_acquire) >= box.slot.size()) [[unlikely]]
+			{
+				if (box.dropped++ < 8)
+				{
+					rsx_log.error("vanillad1: X548.3 T2: A's part of a frame end found no room (A has not taken 8): dropped");
+				}
+				return;
+			}
+			box.slot[w % box.slot.size()] = { fn, thr, draws, forced };
+			box.w.store(w + 1, std::memory_order_release);
+			return;
+		}
+
 		if (g_a_tail.fn) [[unlikely]]
 		{
 			// Two frame ends inside one event (never seen): the older A part first
@@ -354,7 +483,8 @@ namespace rsx::vd1_s2
 	// B's (applying), less the executor's.
 	inline void drain_waiting()
 	{
-		if (!vd1_stream::g_ring.peek()) [[likely]]
+		// vanillad1: X548.3 T2: modes 3-4: only B's loop takes from the ring (a post on A, or B's own sync, waits for nothing here)
+		if (vd1_halves::threaded() || !vd1_stream::g_ring.peek()) [[likely]]
 		{
 			return;
 		}
@@ -367,6 +497,229 @@ namespace rsx::vd1_s2
 		sc.tsc_apply += d - std::min<u64>(sc.tsc_exec - exec0, d);
 	}
 
+	// ---- vanillad1: X548.3 T2 (modes 3-4): A's waits for B (A's thread only; B never waits for A) ----
+
+	// A spins on a condition: pause first, then yield (A's core is its own; B never waits on A, so this only ends sooner)
+	struct a_spin_t
+	{
+		u32 n = 0;
+		void step()
+		{
+			if (++n < 64)
+			{
+				utils::pause();
+			}
+			else
+			{
+				std::this_thread::yield();
+			}
+		}
+	};
+
+	// Back-pressure: room for n words (the ring holds a frame's worth: B is that far behind). B keeps taking, and when the RSX
+	// thread stops it throws entries away, so this always ends.
+	inline u32* a_wait_room(u32 n)
+	{
+		auto& ring = vd1_stream::g_ring;
+		if (u32* out = ring.begin_write(n)) [[likely]]
+		{
+			return out;
+		}
+
+		auto& sc = vd1_stream::g_ctr_a;
+		sc.stop_full++;
+		const u64 t0 = utils::get_tsc();
+		a_spin_t spin;
+		u32* out = nullptr;
+		while (!(out = ring.begin_write(n)))
+		{
+			spin.step();
+		}
+		sc.tsc_full_wait += utils::get_tsc() - t0;
+		return out;
+	}
+
+	// A's stop: A waits until B has run everything A posted (after = the event A stops after, for the count). With SP66 on, A's
+	// marks still pending go first as a ticket, so B's check at the stop compares two equal files (b_serve). False only when the
+	// RSX thread stops (nothing was run; A leaves).
+	inline void sync_slow(event kind, bool clause, const vd1_ticket::extra_t* xin);
+	inline bool a_barrier(event after)
+	{
+		auto& t = g_thr;
+		if (vd1_ticket::check_mode() && vd1_halves::g_pending.load(std::memory_order_relaxed)) [[unlikely]]
+		{
+			sync_slow(event::position, false, nullptr);
+		}
+
+		auto& sc = vd1_stream::g_ctr_a;
+		sc.a_bars++;
+		sc.a_bar_by_kind[static_cast<u32>(after) & 31]++;
+		const u64 t0 = utils::get_tsc();
+		const u64 n = t.bar_req.load(std::memory_order_relaxed) + 1;
+		t.bar_req.store(n, std::memory_order_release);
+
+		a_spin_t spin;
+		while (t.bar_ack.load(std::memory_order_acquire) < n)
+		{
+			if (t.stopping.load(std::memory_order_acquire)) [[unlikely]]
+			{
+				return false;
+			}
+			spin.step();
+		}
+		sc.tsc_a_bar += utils::get_tsc() - t0;
+		return true;
+	}
+
+	// A's own fault (q3: "A is a foreign thread: its fault is a stream barrier"): A never enters the texture cache; B, once it
+	// has run everything A posted (A is stopped in its fault, so that is A's place), runs the fault as its own (the RSX thread's
+	// inline service: is_current_thread() is B) and answers. VKGSRender::on_access_violation sends A here.
+	inline bool a_fault(u32 address, bool is_writing)
+	{
+		auto& t = g_thr;
+		auto& sc = vd1_stream::g_ctr_a;
+		sc.a_faults++;
+		const u64 t0 = utils::get_tsc();
+		t.fault_addr = address;
+		t.fault_write = is_writing;
+		t.fault_req.store(1, std::memory_order_release);
+
+		a_spin_t spin;
+		while (t.fault_req.load(std::memory_order_acquire))
+		{
+			spin.step();
+		}
+		sc.tsc_a_fault += utils::get_tsc() - t0;
+		return t.fault_res.load(std::memory_order_relaxed) != 0;
+	}
+
+	// ---- vanillad1: X548.3 T2 (modes 3-4): B's side of the stream (the RSX thread's loop, vd1_b_run in RSXThread.cpp) ----
+
+	// B has run everything A posted (the ring is empty; B takes an entry off the ring before running it, so this is only
+	// asked between entries, at B's loop)
+	inline bool b_caught_up()
+	{
+		return !vd1_stream::g_ring.peek();
+	}
+
+	// B takes up to max entries; returns how many. Each: off the ring, run (take_t1 / take_rec as in mode 2), retired published,
+	// then a flip's held-back work (run_flip_tail: what mode 2 ran at the end of the post). The time is B's: applying and
+	// taking (tsc_apply), the executor apart (tsc_exec), as on one thread.
+	inline u32 b_take_some(u32 max)
+	{
+		auto& ring = vd1_stream::g_ring;
+		auto& sc = vd1_stream::g_ctr;
+		u32 n = 0;
+		const u64 t0 = utils::get_tsc();
+		const u64 exec0 = sc.tsc_exec;
+		while (n < max)
+		{
+			const u32* t = ring.peek();
+			if (!t)
+			{
+				break;
+			}
+
+			if (g_thr.stopping.load(std::memory_order_relaxed)) [[unlikely]]
+			{
+				// The RSX thread stops: what A still posts is thrown away (A may be waiting for room)
+				if (vd1_ticket::is_record(t) && ((t[1] >> 16) & vd1_ticket::rec_indirect))
+				{
+					u64 bits = 0;
+					std::memcpy(&bits, t + 2, sizeof(bits));
+					delete reinterpret_cast<std::vector<u32>*>(static_cast<uptr>(bits));
+				}
+				ring.pop(t[0]);
+				n++;
+				continue;
+			}
+
+			if (vd1_ticket::is_record(t))
+			{
+				take_rec(t);
+			}
+			else
+			{
+				take_t1(t, true);
+			}
+			g_thr.retired.store(ring.tail.load(std::memory_order_relaxed), std::memory_order_release);
+			run_flip_tail();
+			n++;
+		}
+
+		if (n)
+		{
+			const u64 d = utils::get_tsc() - t0;
+			sc.tsc_apply += d - std::min<u64>(sc.tsc_exec - exec0, d);
+		}
+		return n;
+	}
+
+	// B answers A's stop once caught up: SP66 on = B's file against the global (A waits at its stop and sent its pending marks
+	// first, a_barrier; the global does not move), a difference counted and B's file made the global again; then the answer.
+	// Also B's draw flag against A's (a_in_draw: the thread's in_begin_end, A's, still while A waits; read after the acquire):
+	// the STREAM line's "B's draw flag checked, differs" in modes 3-4 (mode 2 checks at the FIFO loop's point)
+	inline void b_serve_barrier(const bool* a_in_draw)
+	{
+		auto& t = g_thr;
+		const u64 req = t.bar_req.load(std::memory_order_acquire);
+		if (req == t.bar_ack.load(std::memory_order_relaxed) || !b_caught_up())
+		{
+			return;
+		}
+
+		auto& sc = vd1_stream::g_ctr;
+		sc.b_bars++;
+		sc.flag_checks++;
+		sc.flag_diffs += g_b.in_draw != *a_in_draw;
+		if (vd1_ticket::check_mode() && !vd1_halves::g_pending.load(std::memory_order_acquire)) [[unlikely]]
+		{
+			const u64 t0 = utils::get_tsc();
+			sc.b_bar_compares++;
+			vd1_ticket::g_ctr.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
+			{
+				sc.b_bar_diffs += d;
+				vd1_ticket::g_ctr.diff_events++;
+				vd1_ticket::g_ctr.diff_words += d;
+				resync_b();
+			}
+			sc.tsc_compare += utils::get_tsc() - t0;
+		}
+		t.bar_ack.store(req, std::memory_order_release);
+	}
+
+	// The thread's entry into modes 3-4 (switch_mode, on the RSX thread, A parked): the ring starts empty, the stops and the
+	// fault box clear, the frame-end box empty; then A may run (park_want 0) and is started the first time
+	inline void thr_enter(rsx::thread* thr, u32 want)
+	{
+		auto& t = g_thr;
+		auto& ring = vd1_stream::g_ring;
+		t.retired.store(ring.head.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		t.bar_ack.store(t.bar_req.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		t.fault_req.store(0, std::memory_order_relaxed);
+		g_a_tail_box.r.store(g_a_tail_box.w.load(std::memory_order_relaxed), std::memory_order_relaxed);
+		vd1_halves::tl_role = vd1_halves::role_b;
+		if (want == vd1_halves::mode_lateread)
+		{
+			lr_init();
+		}
+		vd1_stream::g_ctr_a = {};
+		g_ctr_a_last = {};
+		t.park_want.store(0, std::memory_order_release);
+		if (!t.a_started)
+		{
+			t.a_started = true;
+			ensure(g_a_start)(thr); // on_flip refuses modes 3-4 without it
+		}
+	}
+
+	// The way out of modes 3-4 (switch_mode, on the RSX thread): A is parked and B ran everything (b_run checked both)
+	inline void thr_leave()
+	{
+		g_thr.park_want.store(park_switch, std::memory_order_release); // A stays parked (it waits for the mode and park_want)
+	}
+
 	// A sync point, mode 1: the marks (and the clause when asked) as one ticket in the stream; B, the same thread, takes it
 	// at once. A sync with nothing to carry builds nothing.
 	// vanillad1: X548.3 T2 cut: mode 2: the stream drained first (drain_waiting); a ticket only with marks pending or a clause
@@ -374,11 +727,22 @@ namespace rsx::vd1_s2
 	// or a stop record: stop_get); a ticket takes all of the carry.
 	// vanillad1: X548.3 T1: mode 2: the same ticket plus A's carry (when due; T2 cut: no longer a reason for a ticket on its
 	// own) and xin's payload (post_raw) or B's own case (post_b); B runs the event in the drain. xin is ignored outside mode 2.
+	// vanillad1: X548.3 T2 (modes 3-4): B never builds (the marks and the ring's writing end are A's): B's own syncs (cpu_wait,
+	// the flip, a missed sync) are nothing there (B's file is current at B's place by construction). On A this is the producer
+	// as in mode 2 but nothing is taken here (B's loop takes it), there is no check here (B checks at A's stops), the counters
+	// are A's own (g_ctr_a), an oversize ticket goes to B from the heap (rec_indirect), and a full ring waits for B (a_wait_room).
 	inline void sync_slow(event kind, bool clause, const vd1_ticket::extra_t* xin = nullptr)
 	{
-		auto& sc = vd1_stream::g_ctr;
+		const bool thr = vd1_halves::threaded();
+		if (thr && vd1_halves::tl_role == vd1_halves::role_b) [[unlikely]]
+		{
+			run_flip_tail();
+			return;
+		}
 
-		const bool m2 = vd1_ev::t1();
+		auto& sc = vd1_stream::ctr_build(thr);
+
+		const bool m2 = vd1_halves::posting(); // vanillad1: X548.3 T2: modes 2-4 (was vd1_ev::t1())
 		vd1_ticket::extra_t xt{};
 		vd1_ev::carry_t carry{};
 		const vd1_ticket::extra_t* x = nullptr;
@@ -407,7 +771,10 @@ namespace rsx::vd1_s2
 					}
 				}
 				run_a_tail();
-				run_flip_tail();
+				if (!thr)
+				{
+					run_flip_tail();
+				}
 				return;
 			}
 
@@ -444,16 +811,27 @@ namespace rsx::vd1_s2
 		// many words here, and writes it in one pass. More than the ring takes in one piece (only a huge inline-array clause can
 		// be) goes to `big`, applied after the tickets before it.
 		std::vector<u32> big;
+		std::unique_ptr<std::vector<u32>> heap; // vanillad1: X548.3 T2 (modes 3-4): the oversize ticket for B
 		const auto reserve = [&](u32 n) -> u32*
 		{
 			if (n > vd1_stream::ring_words / 2) [[unlikely]]
 			{
+				if (thr)
+				{
+					heap = std::make_unique<std::vector<u32>>(n);
+					return heap->data();
+				}
 				big.resize(n);
 				return big.data();
 			}
 			u32* out = ring.begin_write(n);
 			if (!out) [[unlikely]]
 			{
+				if (thr)
+				{
+					return a_wait_room(n); // vanillad1: X548.3 T2: A waits for B (counted there)
+				}
+
 				// Back-pressure: on one thread the producer lets the consumer run first
 				sc.stop_full++;
 				drain();
@@ -469,7 +847,19 @@ namespace rsx::vd1_s2
 		// vanillad1: X548.3 T1: the executor's time and mode 2's check inside the drain are not B's applying
 		const u64 exec0 = sc.tsc_exec, cmp0 = sc.tsc_compare;
 
-		if (!big.empty()) [[unlikely]]
+		if (heap) [[unlikely]]
+		{
+			// vanillad1: X548.3 T2 (modes 3-4): B takes it from the heap (take_rec) and frees it
+			t1 = utils::get_tsc();
+			u32* out = a_wait_room(vd1_ticket::indirect_words);
+			out[0] = vd1_ticket::indirect_words;
+			out[1] = static_cast<u32>(kind) | ((vd1_ev::rec_flag | vd1_ticket::rec_indirect) << 16);
+			const u64 bits = static_cast<u64>(reinterpret_cast<uptr>(heap.release()));
+			std::memcpy(out + 2, &bits, sizeof(bits));
+			ring.commit();
+			sc.oversize++;
+		}
+		else if (!big.empty()) [[unlikely]]
 		{
 			t1 = utils::get_tsc();
 			drain();
@@ -488,7 +878,10 @@ namespace rsx::vd1_s2
 			ring.commit();
 			sc.high_water = std::max<u64>(sc.high_water, ring.used());
 			t1 = utils::get_tsc();
-			drain();
+			if (!thr) // vanillad1: X548.3 T2: modes 3-4: B's loop takes it
+			{
+				drain();
+			}
 
 			if (timed)
 			{
@@ -506,8 +899,11 @@ namespace rsx::vd1_s2
 
 		const u64 t2 = utils::get_tsc();
 		sc.tsc_build += t1 - t0;
-		const u64 not_apply = (sc.tsc_exec - exec0) + (m2 ? sc.tsc_compare - cmp0 : 0);
-		sc.tsc_apply += (t2 - t1) - std::min<u64>(not_apply, t2 - t1);
+		if (!thr) // vanillad1: X548.3 T2: modes 3-4: B's applying is booked by B (b_take_some)
+		{
+			const u64 not_apply = (sc.tsc_exec - exec0) + (m2 ? sc.tsc_compare - cmp0 : 0);
+			sc.tsc_apply += (t2 - t1) - std::min<u64>(not_apply, t2 - t1);
+		}
 		sc.tickets++;
 		sc.words += s.total;
 		sc.words_max = std::max<u64>(sc.words_max, s.total);
@@ -543,8 +939,12 @@ namespace rsx::vd1_s2
 
 		// vanillad1: X548.3 T1: A's part of a frame end the event handed over, before the handler goes on; then a flip's work
 		// held back inside the executor (this ticket's counters are booked: the 10-s lines may reset them now)
+		// vanillad1: X548.3 T2: modes 3-4 (on A): A's parts B handed over so far; the flip's work is B's (b_take_some)
 		run_a_tail();
-		run_flip_tail();
+		if (!thr)
+		{
+			run_flip_tail();
+		}
 	}
 
 	// vanillad1: X548.3 T1: the post (declared in vd1_events.h). Mode 2 only, on A: one ticket of `kind` with the payload's
@@ -575,22 +975,29 @@ namespace rsx::vd1_s2
 	// vanillad1: X548.3 T2 cut: an event record (mode 2, on A; vd1_events.h "the event record"): [0] total words, [1] kind |
 	// (rec_flag | rec_carry | rec_payload) << 16, the carry take_carry gives a record, the payload struct, its tail. Never
 	// applied; B runs it in the drain (take_rec) at once, or at the next post / B sync when b_folds (it is drained first there).
+	// vanillad1: X548.3 T2 (modes 3-4, on A): no folding (B takes every entry as it comes), A's counters, a full ring waits
+	// for B, and nothing is taken here
 	inline void post_record(event kind, const vd1_ticket::extra_t& x, bool pending)
 	{
-		auto& sc = vd1_stream::g_ctr;
+		const bool thr = vd1_halves::threaded();
+		auto& sc = vd1_stream::ctr_build(thr);
 		auto& ring = vd1_stream::g_ring;
 		const u64 t0 = utils::get_tsc();
 
 		// t2cut_review.md finding 1: a held (folded) record takes no carry. GET stays in g_carry, so A's idle marker and stop_get
 		// (get_due()) still see it, and it rides the next post or stop, which drains this record first (the same order)
-		const bool fold = x.payload && b_folds(kind, x.payload, x.payload_words * 4);
+		const bool fold = !thr && x.payload && b_folds(kind, x.payload, x.payload_words * 4);
 		const vd1_ev::carry_t carry = fold ? vd1_ev::carry_t{} : vd1_ev::take_carry(false, pending);
 		const bool with_carry = carry.flags != 0;
 		const u32 pw = x.payload_words + x.tail_words;
 		const u32 total = vd1_ev::rec_hdr_words + (with_carry ? vd1_ticket::carry_words : 0u) + (x.payload ? pw : 0u);
 
 		u32* out = ring.begin_write(total);
-		if (!out) [[unlikely]]
+		if (!out && thr) [[unlikely]]
+		{
+			out = a_wait_room(total); // vanillad1: X548.3 T2: A waits for B
+		}
+		else if (!out) [[unlikely]]
 		{
 			// Never with drain_waiting first (the ring is empty at a post); kept as sync_slow's back-pressure
 			sc.stop_full++;
@@ -639,6 +1046,12 @@ namespace rsx::vd1_s2
 			return; // the next post or B sync drains it first
 		}
 
+		if (thr) // vanillad1: X548.3 T2: B's loop takes it; A's parts of a frame end B handed over so far
+		{
+			run_a_tail();
+			return;
+		}
+
 		const u64 exec0 = sc.tsc_exec;
 		drain();
 		const u64 d = utils::get_tsc() - t1;
@@ -651,12 +1064,52 @@ namespace rsx::vd1_s2
 
 	inline void post_raw(vd1_ticket::event kind, const void* payload, u32 bytes, const u32* tail, u32 tail_words)
 	{
-		ensure(vd1_ev::t1() && payload && bytes % 4 == 0 && (tail || !tail_words));
+		ensure(vd1_halves::posting() && payload && bytes % 4 == 0 && (tail || !tail_words)); // vanillad1: X548.3 T2: modes 2-4
 		vd1_ticket::extra_t x{};
 		x.payload = payload;
 		x.payload_words = bytes / 4;
 		x.tail = tail;
 		x.tail_words = tail_words;
+
+		// vanillad1: X548.3 T2 (modes 3-4): A is the only producer. Mode 4: A's moment of the late read (the stock moment of the
+		// back half) before the post. After the post, A stops where it reads what B writes or A's frame-end part follows B's
+		// (a_stops_after: a_barrier), then runs the A parts B handed over (run_a_tail).
+		if (vd1_halves::threaded()) [[unlikely]]
+		{
+			if (vd1_halves::tl_role == vd1_halves::role_b) [[unlikely]]
+			{
+				// A contract break: B's executor posted (B never writes the ring in modes 3-4). Not run: logged.
+				static u32 s_logged = 0;
+				if (s_logged++ < 8)
+				{
+					rsx_log.error("vanillad1: X548.3 T2: B posted an event of kind %s in mode %u: not run",
+						vd1_ticket::event_names[std::min<u32>(static_cast<u32>(kind), static_cast<u32>(event::count) - 1)], vd1_halves::g_mode);
+				}
+				return;
+			}
+
+			if (vd1_halves::g_mode == vd1_halves::mode_lateread) [[unlikely]]
+			{
+				lr_note_a(kind, payload, bytes / 4);
+			}
+
+			const bool pending = vd1_halves::g_pending.load(std::memory_order_relaxed);
+			if (vd1_ev::wants_ticket(kind, pending))
+			{
+				sync_slow(kind, vd1_ev::carries_clause(kind), &x);
+			}
+			else
+			{
+				post_record(kind, x, pending);
+			}
+
+			if (a_stops_after(kind))
+			{
+				a_barrier(kind);
+				run_a_tail();
+			}
+			return;
+		}
 
 		// vanillad1: X548.3 T2 cut: a folded record first (it may build a ticket of its own: the marks are read after), then
 		// the form: a ticket when the event needs register state, else a record
@@ -674,9 +1127,10 @@ namespace rsx::vd1_s2
 	// vanillad1: X548.3 T2 cut: the RSX thread stops (cpu_wait; on_task's external pause, RSXThread.cpp): GET A recorded goes to
 	// the guest now, as a stop record (A's own stops post theirs: 'E', 'W', 'F'). Nothing outside mode 2 or with no GET due.
 	// why: 'C' cpu_wait, 'P' the external pause.
+	// vanillad1: X548.3 T2: mode 2 only (named, not t1(): in modes 3-4 the RSX thread is B, which never posts; A posts its stops)
 	inline void stop_get(char why)
 	{
-		if (vd1_ev::t1() && vd1_ev::get_due()) [[unlikely]]
+		if (vd1_halves::g_mode == vd1_ev::mode_t1 && vd1_ev::get_due()) [[unlikely]]
 		{
 			post(event::position, vd1_ev::position_t{ vd1_ev::position_stop, static_cast<u32>(why) });
 		}
@@ -685,7 +1139,7 @@ namespace rsx::vd1_s2
 	// vanillad1: X548.3 T1: an event of B's own (no payload; exec_b runs it): abort_draw from recover_fifo (mode 2 only)
 	inline void post_b(event kind)
 	{
-		ensure(vd1_ev::t1());
+		ensure(vd1_halves::posting()); // vanillad1: X548.3 T2: modes 2-4 (on A in 3-4: recover_fifo)
 		vd1_ticket::extra_t x{};
 		x.b_case = true;
 		sync_slow(kind, vd1_ev::carries_clause(kind), &x);
@@ -720,9 +1174,11 @@ namespace rsx::vd1_s2
 
 	// vanillad1: X548.3 s2b: the net's bool (mode 1, or SP66 on). Turned on: no earlier mark counts as missed.
 	// vanillad1: X548.3 T1: mode 2 too (g_mode != 0)
+	// vanillad1: X548.3 T2: modes 3-4: only with SP66 (the net there names reads of B's file off B's thread; nothing is missed
+	// or repaired: B's file is current at B's place by construction), so the timed mode reads with the net off
 	inline void set_net(bool sp66)
 	{
-		const bool on = vd1_halves::g_mode != 0 || sp66;
+		const bool on = (vd1_halves::g_mode != 0 && !vd1_halves::threaded()) || sp66;
 		if (on != vd1_halves::g_net) [[unlikely]]
 		{
 			if (on)
@@ -756,7 +1212,30 @@ namespace rsx::vd1_s2
 
 	inline void log_10s(u64 now_us)
 	{
-		auto& sc = vd1_stream::g_ctr;
+		// vanillad1: X548.3 T2 (modes 3-4, two threads): A's counters (g_ctr_a, never reset: A writes them on its thread) since
+		// the last line are added to B's; maxima (the ring's high water, the largest ticket) are A's since the switch
+		using vd1_stream::counters_t;
+		counters_t merged = vd1_stream::g_ctr;
+		const bool with_a = g_thr.a_started;
+		if (with_a)
+		{
+			constexpr usz n = sizeof(counters_t) / sizeof(u64);
+			u64 now[n], last[n], sum[n];
+			std::memcpy(now, &vd1_stream::g_ctr_a, sizeof(now)); // A may be writing it: at worst one field a step behind
+			std::memcpy(last, &g_ctr_a_last, sizeof(last));
+			std::memcpy(sum, &merged, sizeof(sum));
+			for (usz i = 0; i < n; ++i)
+			{
+				sum[i] += now[i] - last[i];
+			}
+			std::memcpy(&g_ctr_a_last, now, sizeof(now));
+			std::memcpy(&merged, sum, sizeof(sum));
+			merged.t_last_us = vd1_stream::g_ctr.t_last_us;
+			merged.high_water = std::max(vd1_stream::g_ctr.high_water, g_ctr_a_last.high_water);
+			merged.words_max = std::max(vd1_stream::g_ctr.words_max, g_ctr_a_last.words_max);
+		}
+		const counters_t& sc = merged;
+
 		const f64 secs = static_cast<f64>(now_us - sc.t_last_us) / 1e6;
 		const f64 ms_tick = 1000. / static_cast<f64>(utils::get_tsc_freq());
 		const auto ms = [&](u64 t) { return static_cast<f64>(t) * ms_tick / secs; };
@@ -771,7 +1250,6 @@ namespace rsx::vd1_s2
 		}
 
 		// vanillad1: X548.3 s2b: A's parts, from the timed tickets scaled to all of them
-		using vd1_stream::counters_t;
 		const f64 scale = sc.timed ? static_cast<f64>(sc.tickets) / static_cast<f64>(sc.timed) : 0.;
 		const auto pms = [&](u32 k) { return ms(sc.tsc_part[k]) * scale; };
 
@@ -786,8 +1264,8 @@ namespace rsx::vd1_s2
 			pms(counters_t::pt_prog), pms(counters_t::pt_clause), pms(counters_t::pt_clear),
 			ms(sc.tsc_replay), sc.replays, ms(sc.tsc_compare), sc.stop_full, sc.empty_syncs, kinds);
 
-		// vanillad1: X548.3 T1: mode 2's executor (s2t_brief.md "Builder B" 5)
-		if (vd1_halves::g_mode == vd1_ev::mode_t1 || sc.payloads || sc.carries)
+		// vanillad1: X548.3 T1: mode 2's executor (s2t_brief.md "Builder B" 5); T2: modes 2-4
+		if (vd1_halves::g_mode >= vd1_ev::mode_t1 || sc.payloads || sc.carries)
 		{
 			// vanillad1: X548.3 T2 cut: the cut's own line (s2t_brief.md "T2, first piece": tickets, event records, folded events,
 			// A / B ms a second). Tickets = the first line's (posts that needed register state and B's syncs with marks); records
@@ -831,8 +1309,39 @@ namespace rsx::vd1_s2
 				sc.execs + sc.exec_b + sc.exec_none, sc.execs, sc.exec_b, sc.exec_none, ms(sc.tsc_exec), sc.flag_checks, sc.flag_diffs);
 		}
 
-		sc = {};
-		sc.t_last_us = now_us;
+		// vanillad1: X548.3 T2 (modes 3-4): the two threads' waits and B's checks (s2t_brief.md "T2, the threads": SPLIT A / SPLIT B
+		// as each thread's own time: A building above is A's thread, B applying and taking and the executor B's)
+		if (with_a && (vd1_halves::threaded() || sc.a_bars || sc.b_bars))
+		{
+			std::string bkinds;
+			for (u32 k = 0; k < static_cast<u32>(event::count); ++k)
+			{
+				if (sc.a_bar_by_kind[k])
+				{
+					fmt::append(bkinds, " %s %llu", vd1_ticket::event_names[k], sc.a_bar_by_kind[k]);
+				}
+			}
+
+			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; the threads: A waited for room %llu times (%.2f ms a second), stopped for B %llu times "
+				"(%.2f ms a second; after:%s), handed B %llu faults (%.2f ms a second), parked %llu times; B idle %llu times (%.2f ms a second waiting for A), "
+				"local tasks %llu (%.2f ms a second), A's stops answered %llu, the check there (SP66) %llu compares, %llu words different, A's faults "
+				"served %llu, oversize tickets from the heap %llu; A's frame-end parts dropped %llu",
+				vd1_halves::g_mode, sc.stop_full, ms(sc.tsc_full_wait), sc.a_bars, ms(sc.tsc_a_bar), bkinds.empty() ? " none" : bkinds.c_str(), sc.a_faults,
+				ms(sc.tsc_a_fault), sc.a_parks, sc.b_idle, ms(sc.tsc_b_idle), sc.b_locals, ms(sc.tsc_b_local), sc.b_bars, sc.b_bar_compares, sc.b_bar_diffs,
+				sc.b_faults, sc.b_indirect, g_a_tail_box.dropped);
+
+			if (vd1_halves::g_mode == vd1_halves::mode_lateread || sc.lr_noted || sc.lr_compared)
+			{
+				rsx_log.notice("vanillad1: LATEREAD 10s: SP80 mode %u; A hashed %llu events at the stock moment (%.2f ms a second; no room %llu), B compared "
+					"%llu at its moment (%.2f ms a second): different %llu with B caught up at A's moment (another thread wrote in between), %llu with B "
+					"behind (B's own writes still to come may explain them); not compared (A's hash dropped) %llu",
+					vd1_halves::g_mode, sc.lr_noted, ms(sc.tsc_lr_a), sc.lr_dropped, sc.lr_compared, ms(sc.tsc_lr_b), sc.lr_diff_clean, sc.lr_diff_behind,
+					sc.lr_missing);
+			}
+		}
+
+		vd1_stream::g_ctr = {};
+		vd1_stream::g_ctr.t_last_us = now_us;
 	}
 
 	// The way between the modes (at the flip, never inside a draw; into or out of mode 2 at the FIFO loop's point)
@@ -845,7 +1354,7 @@ namespace rsx::vd1_s2
 			return;
 		}
 
-		if (want && g_mode) // vanillad1: X548.3 T1: 1 <-> 2 goes through 0
+		if (want && g_mode) // vanillad1: X548.3 T1: 1 <-> 2 goes through 0; T2: so does every way into or out of 3-4
 		{
 			switch_mode(0, published_get);
 		}
@@ -871,24 +1380,31 @@ namespace rsx::vd1_s2
 			g_back_regs = &g_b_regs;
 			g_back_ctx = &g_b_ctx;
 			set_mode(want);
-			vd1_ticket::set_on((vd1_ticket::g_on & ~12u) | (want << 2));
+			vd1_ticket::set_on((vd1_ticket::g_on & ~28u) | (want << 2)); // vanillad1: X548.3 T2: the mode's bits 2-4
 
-			if (want == vd1_ev::mode_t1) // vanillad1: X548.3 T1: A's state starts; mode 2's handlers in the table
+			if (want >= vd1_ev::mode_t1) // vanillad1: X548.3 T1: A's state starts; mode 2's handlers in the table (T2: modes 2-4)
 			{
 				g_b = {}; // the switch is never inside a draw
 				vd1_ev::enter_t1(published_get);
 				vd1_ev::bind_t1(true);
 			}
 
-			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: on (modes 1 and 2)
+			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: on (modes 1 and 2); T2: modes 3-4 with SP66 only
 			vd1_stream::g_ctr.t_last_us = get_system_time();
+
+			if (want >= mode_thr) // vanillad1: X548.3 T2: last: A may run from here (thr_enter starts it the first time)
+			{
+				thr_enter(g_b_ctx.rsxthr, want);
+			}
 		}
 		else
 		{
 			// The global is always complete (A writes it; A replays the draws' barriers into it): B's copy is let go
-			drain(); // vanillad1: X548.3 T1: mode 2: B runs what is left
+			drain(); // vanillad1: X548.3 T1: mode 2: B runs what is left (T2: modes 3-4: B, A parked, the ring already run by b_run)
 
-			if (from == vd1_ev::mode_t1) // vanillad1: X548.3 T1: A's leftover carry, A's frame-end part, the stock table back
+			// vanillad1: X548.3 T1: A's leftover carry, A's frame-end part, the stock table back (T2: modes 2-4; in 3-4 A is parked
+			// at its stop, so its carry, its frame-end parts in the box and the table are this thread's to touch)
+			if (from >= vd1_ev::mode_t1)
 			{
 				if (vd1_ev::carry_due())
 				{
@@ -896,6 +1412,11 @@ namespace rsx::vd1_s2
 					vd1_ev::g_carry = {};
 					exec_scope_t scope;
 					vd1_ev::apply_carry(&g_b_ctx, c);
+				}
+				if (from >= mode_thr)
+				{
+					take_a_box();
+					thr_leave();
 				}
 				run_a_tail();
 				run_flip_tail(); // vanillad1: X548.3 T1 (t1_review.md finding 1): a held-back flip's work, still in mode 2
@@ -907,13 +1428,15 @@ namespace rsx::vd1_s2
 			g_back_regs = &method_registers;
 			g_back_ctx = g_a_ctx;
 			set_mode(0);
-			vd1_ticket::set_on(vd1_ticket::g_on & ~12u);
+			vd1_ticket::set_on(vd1_ticket::g_on & ~28u);
 			set_net(vd1::live(vd1::lf::SP66) != 0); // vanillad1: X548.3 s2b: off unless SP66 is on
 		}
 
 		static constexpr const char* names[] = { "inline (B reads the global)", "copy on one thread (tickets through the stream into B's own file)",
-			"the executor on one thread (handlers post events, B runs their back halves from the tickets)" };
-		rsx_log.notice("vanillad1: X548.3 S2: the split's mode %u -> %u (SP80): %s", from, want, names[std::min<u32>(want, 2)]);
+			"the executor on one thread (handlers post events, B runs their back halves from the tickets)",
+			"two threads (A reads the FIFO and posts on its own thread, B runs the stream on the RSX thread)",
+			"two threads with the late-read check" };
+		rsx_log.notice("vanillad1: X548.3 S2: the split's mode %u -> %u (SP80): %s", from, want, names[std::min<u32>(want, 4)]);
 	}
 
 	// The flip's work in modes 1 and 2 (the check at the flip, the 10-s lines); vanillad1: X548.3 T1: out of on_flip so a flip
@@ -923,7 +1446,7 @@ namespace rsx::vd1_s2
 	{
 		auto& c = vd1_ticket::g_ctr;
 		c.ev_flip++;
-		if (vd1_ticket::check_mode() == 1)
+		if (vd1_ticket::check_mode() == 1 && !vd1_halves::threaded()) // vanillad1: X548.3 T2: modes 3-4 check at A's stops (b_serve_barrier)
 		{
 			c.compares++;
 			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
@@ -971,6 +1494,11 @@ namespace rsx::vd1_s2
 			switch_mode(want, published_get);
 		}
 
+		if (vd1_halves::threaded()) // vanillad1: X548.3 T2: switched into 3-4 just now: the caller runs B's loop (vd1_b_run)
+		{
+			return;
+		}
+
 		// vanillad1: X548.3 T2 cut: the position sync first (mode 2: it drains the stream, then a ticket only with marks
 		// pending), then the draw flag check: B has run every event A posted (a folded draw_flag record included), so B's
 		// flag must equal A's here by construction (T1 checked before the sync; the order matters only for a folded record)
@@ -998,10 +1526,22 @@ namespace rsx::vd1_s2
 		return; // s2b part c: compiled out (SP80 does nothing)
 #endif
 		const u32 sp = vd1::live(vd1::lf::SP80);
-		const u32 want = sp == 0 ? 0u : sp == vd1_ev::mode_t1 ? vd1_ev::mode_t1 : 1u;
+		u32 want = sp == 0 ? 0u : (sp >= vd1_ev::mode_t1 && sp <= vd1_halves::mode_lateread) ? sp : 1u; // vanillad1: X548.3 T2: 3, 4
+		if (want >= vd1_halves::mode_thr && !g_a_start) [[unlikely]]
+		{
+			// vanillad1: X548.3 T2: A's thread is not in this build (vd1_athread.cpp registers g_a_start): stay as we are
+			static bool s_logged = false;
+			if (!std::exchange(s_logged, true))
+			{
+				rsx_log.error("vanillad1: X548.3 T2: SP80=%u asks for the two threads, but A's thread is not registered (g_a_start): ignored", sp);
+			}
+			want = vd1_halves::g_mode;
+		}
 		if ((want != vd1_halves::g_mode || g_switch_want != no_switch)) [[unlikely]]
 		{
-			if (want == vd1_ev::mode_t1 || vd1_halves::g_mode == vd1_ev::mode_t1)
+			// vanillad1: X548.3 T2: into or out of modes 2-4 the switch is asked for here and made at a loop point (modes 0-2:
+			// loop_point on the FIFO loop; modes 3-4: B's loop once A parked, vd1_b_run)
+			if (want >= vd1_ev::mode_t1 || vd1_halves::g_mode >= vd1_ev::mode_t1)
 			{
 				g_switch_want = want == vd1_halves::g_mode ? no_switch : want;
 			}

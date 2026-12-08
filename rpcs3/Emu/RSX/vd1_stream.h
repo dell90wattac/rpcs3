@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <memory>
+#include <type_traits>
 
 namespace rsx::vd1_stream
 {
@@ -103,7 +104,8 @@ namespace rsx::vd1_stream
 	};
 
 	// What the stream did (one window; the STREAM 10s line)
-	struct counters_t
+	// vanillad1: X548.3 T2: on a cache line of its own (A's and B's copies are written by two threads in modes 3-4)
+	struct alignas(64) counters_t
 	{
 		u64 tickets = 0, words = 0, words_max = 0, clauses = 0, fulls = 0;
 		u64 tsc_build = 0;     // A: measuring and writing the tickets
@@ -159,8 +161,41 @@ namespace rsx::vd1_stream
 		u64 cw_timed = 0;
 		u64 tsc_carry_wait = 0; // the timed carry-only syncs, from sync_slow's start to its return
 		u64 cw_by_kind[32]{};   // carry_waits by the sync's vd1_ticket::event
+
+		// vanillad1: X548.3 T2 (modes 3-4, two threads): each thread its own counters (A's in g_ctr_a, B's in g_ctr: no line
+		// shared between the two, no lost increment). A's side:
+		u64 tsc_full_wait = 0;  // A waiting for room in the ring (stop_full counts the waits)
+		u64 a_bars = 0;         // A's stops that wait for B to run everything posted (vd1_s2::a_barrier)
+		u64 tsc_a_bar = 0;
+		u64 a_bar_by_kind[32]{}; // by the event after which A stopped (position: A's own stops: the park, the FIFO reset, ...)
+		u64 a_faults = 0;       // A's faults handed to B (vd1_s2::a_fault)
+		u64 tsc_a_fault = 0;
+		u64 a_parks = 0;        // A parked (a pause, a switch, the emulator's pause)
+		u64 lr_noted = 0;       // mode 4: events A hashed (vd1_lateread.h)
+		u64 lr_dropped = 0;     // mode 4: hashes the check's queue had no room for
+		u64 tsc_lr_a = 0;
+		// B's side:
+		u64 b_idle = 0;         // B's loop found the ring empty
+		u64 tsc_b_idle = 0;     // B waiting for A (the idle loop, local tasks taken out)
+		u64 b_locals = 0;       // B's local-task blocks
+		u64 tsc_b_local = 0;
+		u64 b_bars = 0;         // A's stops B answered
+		u64 b_bar_compares = 0; // SP66 in modes 3-4: B's file against the global at A's stops (A waiting, the stream run)
+		u64 b_bar_diffs = 0;    // words that differed (B's file then made the global again)
+		u64 b_faults = 0;       // A's faults B served
+		u64 b_indirect = 0;     // oversize tickets taken from the heap
+		u64 lr_compared = 0;    // mode 4: B's hashes compared with A's
+		u64 lr_diff_clean = 0;  // different, B had run everything before A's moment (a write by another thread in between)
+		u64 lr_diff_behind = 0; // different, B was behind at A's moment (B's own writes still to come may explain it)
+		u64 lr_missing = 0;     // A's hash dropped (no room): not compared
+		u64 tsc_lr_b = 0;
 	};
+	static_assert(sizeof(counters_t) % 8 == 0 && std::is_trivially_copyable_v<counters_t>); // vanillad1: X548.3 T2: diffed as u64 words
 
 	inline ring_t g_ring;
 	inline counters_t g_ctr;
+	inline counters_t g_ctr_a; // vanillad1: X548.3 T2: A's own (modes 3-4; never reset: B diffs it against its last copy)
+
+	// vanillad1: X548.3 T2: the counters of the thread that builds (A's in modes 3-4, else the one set)
+	inline counters_t& ctr_build(bool threaded) { return threaded ? g_ctr_a : g_ctr; }
 }
