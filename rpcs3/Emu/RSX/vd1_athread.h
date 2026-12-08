@@ -97,7 +97,8 @@ namespace rsx::vd1_at
 
 	// A's stop: a fence record (with the label batch's flush when label and A may have one open), then A waits until B has
 	// run it. false = given up (the emulator stops). why: a letter for the counters ('Q' acquire, 'T' NV3089, 'I' NV308A,
-	// 'N' NV0039, 'U' push buffer, 'J' the self-jump break, 'Z' the FIFO reset, 'V' recovery (B's recover_fifo), 'K' a fault)
+	// 'N' NV0039, 'U' push buffer, 'J' the self-jump break, 'Z' the FIFO reset, 'V' recovery (B's recover_fifo), 'K' a fault,
+	// 'F' the frame end: frame_end_stop below)
 	bool fence(char why, bool label);
 
 	// The fence's B half (RSXFIFO.cpp vd1_ev::exec_fence): B ran every event before the fence numbered seq
@@ -109,6 +110,13 @@ namespace rsx::vd1_at
 	void post_a_job(void (*fn)(void*, u32, bool), void* thr, u32 draws, bool forced);
 	void run_a_jobs();
 	inline std::atomic<u32> g_jobs_waiting{ 0 }; // A's cheap test
+
+	// vanillad1: X548.3 T2 review, Added (t2_hotspots.md, the lead's choice 2): A's frame-end part at the flip's / queue event's
+	// place in the stream, as stock and mode 2 run it (the loop-top run above stays as a backstop). A, right after posting an
+	// event whose back half may run on_frame_end (rsx_methods.cpp vd1_t1: the driver queue, the flip head, HLE flip_command):
+	// a fence ('F': B has run the event, so its job is queued), then run_a_jobs(), then A reads on. Nothing with FIFO
+	// reordering disabled (on_frame_end hands nothing over then) or off A.
+	void frame_end_stop();
 
 	// ---- A's own stops, counted (the A line, RSXFIFO.cpp vd1_a_posting_log in mode 3) ----
 	struct stops_t

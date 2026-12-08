@@ -155,6 +155,12 @@ namespace rsx
 
 			// B, with the whole file: on_frame_end, the flip request, the flip label cleared
 			vd1_s2::post(vd1_ticket::event::flip_command, vd1_ev::flip_command_t{ arg });
+
+			// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the event's place (vd1_athread.h frame_end_stop)
+			if (vd1_ev::t2()) [[unlikely]]
+			{
+				vd1_at::frame_end_stop();
+			}
 		}
 
 		void user_command(context* /*ctx*/, u32, u32 arg)
@@ -168,6 +174,12 @@ namespace rsx
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
 				vd1_s2::post(vd1_ticket::event::flip_in_list, vd1_ev::flip_in_list_t{ 0, index, arg }); // B: GCM_FLIP_HEAD's lv1 call
+
+				// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here (a flip with no queued frame runs on_frame_end forced, handle_emu_flip) (vd1_athread.h frame_end_stop)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::frame_end_stop();
+				}
 			}
 		};
 
@@ -177,6 +189,12 @@ namespace rsx
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
 				vd1_s2::post(vd1_ticket::event::queue_event, vd1_ev::queue_event_t{ index, arg }); // B: the count, the queue event
+
+				// vanillad1: X548.3 T2 review, Added: modes 3-4: A's frame-end part here, at the queue event's place (sys_rsx 0x103 runs on_frame_end) (vd1_athread.h frame_end_stop)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::frame_end_stop();
+				}
 			}
 		};
 	}

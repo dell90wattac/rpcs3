@@ -293,6 +293,19 @@ namespace rsx::vd1_at
 		s_jobs_lock.clear(std::memory_order_release);
 	}
 
+	void frame_end_stop()
+	{
+		if (!is_a() || g_cfg.video.disable_FIFO_reordering)
+		{
+			return;
+		}
+
+		if (fence('F', false)) // given up only when the emulator stops (the loop-top run or the switch out takes the job then)
+		{
+			run_a_jobs();
+		}
+	}
+
 	void run_a_jobs()
 	{
 		if (!g_jobs_waiting.load(std::memory_order_acquire)) [[likely]]
