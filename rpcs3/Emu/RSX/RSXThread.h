@@ -539,10 +539,12 @@ namespace rsx
 			u32 writes = 0, outside = 0; // writes reported, of them outside every range
 			u64 out_lo = 0, out_hi = 0;  // the first one outside
 		};
-		static inline thread_local vd1_hook_cut_t tl_vd1_hook_cut{};
+		// a function-local thread_local: a static data member's initializer cannot use the struct's default member initializers
+		// inside the enclosing class (clang: "needed within definition of enclosing class")
+		static vd1_hook_cut_t& tl_vd1_hook_cut() { static thread_local vd1_hook_cut_t c{}; return c; }
 		static void vd1_hook_note_write(u64 lo, u64 len)
 		{
-			auto& c = tl_vd1_hook_cut;
+			auto& c = tl_vd1_hook_cut();
 			if (!c.on || !len)
 			{
 				return;
