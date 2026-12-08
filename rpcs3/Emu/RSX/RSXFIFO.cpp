@@ -25,6 +25,61 @@
 
 using spu_rdata_t = std::byte[128];
 
+namespace rsx
+{
+	// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): A idles or waits: a position marker when B has something to do for it: GET
+	// to publish (a game waits for GET == PUT), or (with_label: an empty list or a self-jump, where stock flushes it, 'E') a
+	// label batch B may hold open (B decides whether one is open)
+	static void vd1_t1_idle_marker(bool with_label)
+	{
+		const bool label = with_label && vd1_ev::g_a.label_maybe;
+		if (label || vd1_ev::carry_due())
+		{
+			vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ label ? vd1_ev::position_label : 0u, 'E' });
+			if (label)
+			{
+				vd1_ev::g_a.label_maybe = false;
+			}
+		}
+	}
+
+	// vanillad1: X548.3 T1: exec_position is not a member of rsx::thread and the label batch's members are protected there
+	// (RSXThread.h is neither T1 builder's file): reached through member pointers named in a derived class (never built)
+	struct vd1_label_access : thread
+	{
+		static void flush(thread* t, char why)
+		{
+			if (t->*(&vd1_label_access::m_vd1_label_open))
+			{
+				t->*(&vd1_label_access::m_vd1_flush_why) = why;
+				(t->*(&vd1_label_access::vd1_label_flush))();
+			}
+		}
+	};
+
+	// B's halves (ctx = B's context)
+	void vd1_ev::exec_selfjump(context* ctx, const selfjump_t& p)
+	{
+		thread* const rthr = ctx->rsxthr;
+
+		// vanillad1: sdsm on the GPU (X301.2): the backend times sdsm's self-jump and may finish the job here (it zeroes the
+		// block); stock's test (only while sdsm's GPU path is on: B's flag) and the word compared at the hook's moment
+		if (rthr->m_vd1_sdsm_on)
+		{
+			rthr->vd1_sdsm_selfjump(p.ea, vm::read32(p.ea) == p.cmp);
+		}
+	}
+
+	void vd1_ev::exec_position(context* ctx, const position_t& p)
+	{
+		// GET came with the carry (apply_carry, before this); the label batch: flushed if B has one open (stock's test)
+		if (p.flags & position_label)
+		{
+			vd1_label_access::flush(ctx->rsxthr, static_cast<char>(p.why));
+		}
+	}
+}
+
 extern void mov_rdata(spu_rdata_t& _dst, const spu_rdata_t& _src);
 extern bool cmp_rdata(const spu_rdata_t& _lhs, const spu_rdata_t& _rhs);
 
@@ -46,6 +101,12 @@ namespace rsx
 
 		void FIFO_control::sync_get() const
 		{
+			if (vd1_ev::t1()) [[unlikely]]
+			{
+				vd1_ev::a_publish(m_internal_get); // vanillad1: X548.3 T1: B publishes it at the next ticket (the carry)
+				return;
+			}
+
 			m_ctrl->get.release(m_internal_get);
 		}
 
@@ -69,6 +130,11 @@ namespace rsx
 				// Wait for put to allow us to procceed execution
 				sync_get();
 				invalidate_cache();
+
+				if (vd1_ev::t1()) [[unlikely]]
+				{
+					vd1_t1_idle_marker(false); // vanillad1: X548.3 T1: A waits for the game's argument: GET to B first (stock: no label flush here)
+				}
 
 				// vanillad1: X548.1 instruments: waiting for a packet's argument to be put is an empty command list
 				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_empty, 0, rsx::vd1_wait::m_spin);
@@ -223,6 +289,22 @@ namespace rsx
 		{
 			invalidate_cache();
 
+			// vanillad1: X548.3 T1 (mode 2): the self-jump test on A's own GET (q2's trap at this line: the published GET lags A
+			// by up to a ticket), and B publishes the new one at the next ticket (the carry)
+			if (vd1_ev::t1()) [[unlikely]]
+			{
+				if (spin_cmd && vd1_ev::g_a.get == get)
+				{
+					m_memwatch_addr = get;
+					m_memwatch_cmp = spin_cmd;
+					return;
+				}
+
+				vd1_ev::a_publish(m_internal_get = get);
+				m_remaining_commands = 0;
+				return;
+			}
+
 			if (spin_cmd && m_ctrl->get == get)
 			{
 				m_memwatch_addr = get;
@@ -375,7 +457,12 @@ namespace rsx
 					if (const u32 addr = m_iotable->get_addr(m_memwatch_addr); addr + 1)
 					{
 						// vanillad1: sdsm on the GPU (X301.2): the backend times sdsm's self-jump and may finish the job here (it zeroes the block)
-						if (m_thread->m_vd1_sdsm_on)
+						if (vd1_ev::t1()) [[unlikely]]
+						{
+							// vanillad1: X548.3 T1 (mode 2): B decides (sdsm's flag is B's) and runs the hook (vd1_ev::exec_selfjump)
+							vd1_s2::post(vd1_ticket::event::selfjump, vd1_ev::selfjump_t{ addr, m_memwatch_cmp });
+						}
+						else if (m_thread->m_vd1_sdsm_on)
 						{
 							vd1_s2::sync(vd1_ticket::event::selfjump); // vanillad1: X548.3 S2.1: the hook is back-half work (mode 1 only)
 							m_thread->vd1_sdsm_selfjump(addr, vm::read32(addr) == m_memwatch_cmp);
@@ -411,7 +498,14 @@ namespace rsx
 							m_thread->vd1_label_stall_dump(m_memwatch_addr, put); // vanillad1: label safety (X421)
 
 							invalidate_cache();
-							m_ctrl->get.release(m_internal_get = m_memwatch_addr + 4);
+							if (vd1_ev::t1()) [[unlikely]]
+							{
+								vd1_ev::a_publish(m_internal_get = m_memwatch_addr + 4); // vanillad1: X548.3 T1: B publishes it (the carry)
+							}
+							else
+							{
+								m_ctrl->get.release(m_internal_get = m_memwatch_addr + 4);
+							}
 							m_remaining_commands = 0;
 						}
 					}
@@ -478,7 +572,14 @@ namespace rsx
 
 			if (!count)
 			{
-				m_ctrl->get.release(m_internal_get += 4);
+				if (vd1_ev::t1()) [[unlikely]]
+				{
+					vd1_ev::a_publish(m_internal_get += 4); // vanillad1: X548.3 T1: B publishes it at the next ticket (the carry)
+				}
+				else
+				{
+					m_ctrl->get.release(m_internal_get += 4);
+				}
 				data.reg = FIFO_NOP;
 				return;
 			}
@@ -1426,6 +1527,7 @@ namespace rsx
 			static const std::array<u8, 0x10000 / 4> table = []()
 			{
 				std::array<u8, 0x10000 / 4> t{};
+				const auto& methods = vd1_ev::stock_methods(); // vanillad1: X548.3 T1: the stock table even while mode 2's is bound
 				const rsx_method_t pure[] =
 				{
 					&nv4097::set_surface_dirty_bit, &nv4097::set_surface_format, &nv4097::set_surface_options_dirty_bit,
@@ -1763,6 +1865,9 @@ namespace rsx
 		const bool vd1_tcdrop = vd1::live(vd1::lf::SP58) != 0;    // vanillad1: X535 the constant uploads dropped
 		// vanillad1: X548.3 S1 the draw ticket; S2.1: the split's mode 1 (bit 2) needs the marks too; s2b: and the net's bool
 		vd1_s2::on_fifo_run();
+		// vanillad1: X548.3 T1: mode 2, read once a run (the mode only changes at the flip, a quiet point outside any FIFO run):
+		// the per-command label-flush test below tests this local first
+		const bool vd1_t1_run = vd1_ev::t1();
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -1910,7 +2015,7 @@ namespace rsx
 		if (cmd & (0xffff0000 | RSX_METHOD_NON_METHOD_CMD_MASK)) [[unlikely]]
 		{
 			// vanillad1: label batching (P9): the FIFO ran dry (FIFO_EMPTY, also the jump-to-self spin; not the game's NOP padding, FIFO_NOP): the guest may be waiting for a label
-			if (m_vd1_label_open && cmd == FIFO::FIFO_EMPTY) { vd1_s2::sync(vd1_ticket::event::position); m_vd1_flush_why = 'E'; vd1_label_flush(); } // vanillad1: label safety (X421): why; X548.3 S2.1: a position marker
+			if (m_vd1_label_open && cmd == FIFO::FIFO_EMPTY && !vd1_ev::t1()) { vd1_s2::sync(vd1_ticket::event::position); m_vd1_flush_why = 'E'; vd1_label_flush(); } // vanillad1: label safety (X421): why; X548.3 S2.1: a position marker; T1: mode 2's marker is in the FIFO_EMPTY case
 			// Check for special FIFO commands
 			switch (cmd)
 			{
@@ -1932,6 +2037,11 @@ namespace rsx
 			}
 			case FIFO::FIFO_EMPTY:
 			{
+				if (vd1_ev::t1()) [[unlikely]]
+				{
+					vd1_t1_idle_marker(true); // vanillad1: X548.3 T1 (mode 2): GET and the label batch's flush to B (the stock flush above is skipped)
+				}
+
 				// vanillad1: X548.1 instruments: the idle wait is open (sdsm's self-jump, another self-jump, or an empty list) until
 				// the next method is dispatched (the state block below)
 				if (const u32 vd1_ea = fifo_ctrl->vd1_spin_ea())
@@ -1969,11 +2079,17 @@ namespace rsx
 			}
 
 			// vanillad1: label safety (X421): bit 32 writes an open batch at a jump, call or return; the trace notes them
-			if (m_vd1_label_open && (m_vd1_label_safe & 32)) [[unlikely]]
+			if (m_vd1_label_open && (m_vd1_label_safe & 32) && !vd1_ev::t1()) [[unlikely]]
 			{
 				vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the batch is B's (mode 1 only)
 				m_vd1_flush_why = 'J';
 				vd1_label_flush();
+			}
+			if (vd1_ev::g_a.label_maybe && (m_vd1_label_safe & 32)) [[unlikely]]
+			{
+				// vanillad1: X548.3 T1 (mode 2; the flag is set only there): B flushes if it has a batch open (its own flag)
+				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_label, 'J' });
+				vd1_ev::g_a.label_maybe = false;
 			}
 			if (m_vd1_ltrace) [[unlikely]]
 			{
@@ -2043,7 +2159,7 @@ namespace rsx
 						if ((cmd0 & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD && cpu_flag::dbg_step - state)
 						{
 							fifo_ctrl->set_get(cmd0 & RSX_METHOD_CALL_OFFSET_MASK);
-							last_known_code_start = ctrl->get;
+							last_known_code_start = fifo_ctrl->get_pos(); // vanillad1: X548.3 T1: A's own (stock read ctrl->get: the same value set_get just wrote)
 							fifo_ret_addr += 4;
 							return;
 						}
@@ -2051,7 +2167,7 @@ namespace rsx
 				}
 
 				fifo_ctrl->set_get(std::exchange(fifo_ret_addr, RSX_CALL_STACK_EMPTY));
-				last_known_code_start = ctrl->get;
+				last_known_code_start = fifo_ctrl->get_pos(); // vanillad1: X548.3 T1: A's own (stock read ctrl->get: the same value set_get just wrote)
 				return;
 			}
 
@@ -2345,11 +2461,22 @@ namespace rsx
 			// vanillad1: label safety (X421): bit 2 also before NV406E_SET_REFERENCE; the trace notes references and acquires
 			if (m_vd1_label_open && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
 				reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
-				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE))) [[unlikely]]
+				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE)) && !vd1_ev::t1()) [[unlikely]] // vanillad1: X548.3 T1: mode 2's test follows
 			{
 				vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the batch is B's (mode 1 only)
 				m_vd1_flush_why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
 				vd1_label_flush();
+			}
+			// vanillad1: X548.3 T1 (mode 2; the flag is set only there): the same flush at stock's place (before SP42 / SP58 and the
+			// decode), decided by A's maybe flag and the batch's settings, B testing its own open flag. Before the word's decode:
+			// the marker's ticket carries the earlier words only and the global holds no more (B's file equals it after)
+			if (vd1_t1_run && vd1_ev::g_a.label_maybe && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
+				reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
+				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE))) [[unlikely]]
+			{
+				const u32 why = reg == NV406E_SEMAPHORE_ACQUIRE ? 'A' : (reg == NV406E_SET_REFERENCE ? 'R' : '1');
+				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_label, why });
+				vd1_ev::g_a.label_maybe = false;
 			}
 			if (m_vd1_ltrace && (reg == NV406E_SET_REFERENCE || reg == NV406E_SEMAPHORE_ACQUIRE)) [[unlikely]]
 			{

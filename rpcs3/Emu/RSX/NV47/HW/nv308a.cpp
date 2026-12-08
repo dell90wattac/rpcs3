@@ -91,20 +91,20 @@ namespace rsx
 {
 	namespace nv308a
 	{
-		void color::impl(context* ctx, u32 reg, u32)
+		// vanillad1: X548.3 T1 (vd1_events.h): color::impl split in two, its code unchanged and in its order. The front (A): the
+		// FIFO words, the destination's registers and address, recovery. The back (B): our lighting and sdsm hooks, the copy,
+		// the SPU wake, the fragment-program invalidate. impl runs both (modes 0 and 1: words = the FIFO's own words); mode 2's
+		// handler posts the front's result with the words copied after it, and the executor runs the back
+		// (vd1_ev::exec_inline_308a). t1: stock's strict-mode sync becomes the back's (a flag), or an event before a recovery.
+		static bool vd1_color_front(context* ctx, u32 reg, bool vd1_t, bool t1, vd1_ev::inline_308a_t& p, std::span<const u32>& fifo_span)
 		{
-			vd1_s2::sync(vd1_ticket::event::inline_308a); // vanillad1: X548.3 S2.1: a sync point (our lighting / sdsm hooks and the copy are B's)
-			const bool vd1_t = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X548.3 NV308A 10s
-			vd1_c308a_call vd1_call(vd1_t);
-			auto vd1_mark = [&](u64& acc, u64 t0) { if (vd1_t) acc += utils::get_tsc() - t0; };
-
 			const u32 out_x_max = REGS(ctx)->nv308a_size_out_x();
 			const u32 index = reg - NV308A_COLOR;
 
 			if (index >= out_x_max)
 			{
 				// Skip
-				return;
+				return false;
 			}
 
 			// Get position of the current command arg
@@ -125,7 +125,7 @@ namespace rsx
 			{
 				rsx_log.error("nv308a::color - No data to read/write.");
 				RSX(ctx)->fifo_ctrl->skip_methods(fifo_args_cnt - 1);
-				return;
+				return false;
 			}
 
 			const u32 dst_dma = REGS(ctx)->blit_engine_output_location_nv3062();
@@ -135,7 +135,7 @@ namespace rsx
 			const u32 x = REGS(ctx)->nv308a_x() + index;
 			const u32 y = REGS(ctx)->nv308a_y();
 
-			const auto fifo_span = RSX(ctx)->fifo_ctrl->get_current_arg_ptr(count);
+			fifo_span = RSX(ctx)->fifo_ctrl->get_current_arg_ptr(count);
 
 			if (fifo_span.size() < count)
 			{
@@ -148,11 +148,20 @@ namespace rsx
 
 			// 308A::COLOR can be used to create custom sync primitives.
 			// Hide this behind strict mode due to the potential performance implications.
+			bool strict_sync = false;
 			if (count == 1 && g_cfg.video.strict_rendering_mode && !g_cfg.video.relaxed_zcull_sync)
 			{
-				RSX(ctx)->sync();
+				if (t1)
+				{
+					strict_sync = true; // vanillad1: X548.3 T1: B syncs first (nothing between: the address is a translation)
+				}
+				else
+				{
+					RSX(ctx)->sync();
+				}
 			}
 
+			u32 dst_address = 0;
 			switch (*REGS(ctx)->blit_engine_nv3062_color_format())
 			{
 			case blit_engine::transfer_destination_format::a8r8g8b8:
@@ -162,17 +171,72 @@ namespace rsx
 
 				const u32 data_length = count * 4;
 
-				const auto dst_address = get_address(dst_offset + (x * 4) + (out_pitch * y), dst_dma, data_length);
+				dst_address = get_address(dst_offset + (x * 4) + (out_pitch * y), dst_dma, data_length);
 
 				if (!dst_address)
 				{
+					if (strict_sync) vd1_s2::post(vd1_ticket::event::sync, vd1_ev::sync_t{ 0 }); // vanillad1: X548.3 T1: stock synced first
 					RSX(ctx)->recover_fifo();
-					return;
+					return false;
 				}
+
+				p.format = 0;
+				break;
+			}
+			case blit_engine::transfer_destination_format::r5g6b5:
+			{
+				if (vd1_t) s_vd1_c308a.other_fmt++; // vanillad1: X548.3 NV308A 10s (timed in "the rest")
+				const auto data_length = count * 2;
+
+				dst_address = get_address(dst_offset + (x * 2) + (y * out_pitch), dst_dma, data_length);
+
+				if (!dst_address)
+				{
+					if (strict_sync) vd1_s2::post(vd1_ticket::event::sync, vd1_ev::sync_t{ 0 }); // vanillad1: X548.3 T1: stock synced first
+					RSX(ctx)->recover_fifo();
+					return false;
+				}
+
+				p.format = 1;
+				break;
+			}
+			default:
+			{
+				fmt::throw_exception("Unreachable");
+			}
+			}
+
+			p.dst_address = dst_address;
+			p.dst_dma = dst_dma;
+			p.dst_offset = dst_offset;
+			p.count = count;
+			p.flags = ((RSX(ctx)->fifo_ctrl->last_cmd() & RSX_METHOD_NON_INCREMENT_CMD_MASK) ? vd1_ev::inline_non_inc : 0u) |
+				(strict_sync ? vd1_ev::inline_strict_sync : 0u) | (vd1_t ? vd1_ev::inline_timed : 0u);
+			return true;
+		}
+
+		static void vd1_color_back(context* ctx, const vd1_ev::inline_308a_t& p, const u32* words)
+		{
+			const bool vd1_t = (p.flags & vd1_ev::inline_timed) != 0; // vanillad1: X548.3 NV308A 10s (SP59 at the handler)
+			auto vd1_mark = [&](u64& acc, u64 t0) { if (vd1_t) acc += utils::get_tsc() - t0; };
+
+			const u32 count = p.count;
+			const u32 dst_dma = p.dst_dma;
+			const u32 dst_offset = p.dst_offset;
+			const u32 dst_address = p.dst_address;
+
+			if (p.flags & vd1_ev::inline_strict_sync)
+			{
+				RSX(ctx)->sync(); // mode 2 only: the front synced inline in modes 0 and 1
+			}
+
+			if (p.format == 0) // a8r8g8b8 / y32
+			{
+				const u32 data_length = count * 4;
 
 				// vanillad1: GPU lighting (X300.2): Destiny's "G-buffer ready" word (one inline word 0x60606060 into main
 				// memory): the backend may light the frame on the GPU and retire the SPU job before the word lands
-				if (count == 1 && fifo_span[0] == 0x60606060u) // the backend checks the address (a slot's ready word)
+				if (count == 1 && words[0] == 0x60606060u) // the backend checks the address (a slot's ready word)
 				{
 					const u64 vd1_t0 = vd1_t ? utils::get_tsc() : 0; // vanillad1: X548.3 NV308A 10s
 					RSX(ctx)->vd1_gpu_light_ready(dst_address);
@@ -185,19 +249,19 @@ namespace rsx
 				else if (count == 1 && RSX(ctx)->m_vd1_sdsm_on)
 				{
 					const u64 vd1_t0 = vd1_t ? utils::get_tsc() : 0; // vanillad1: X548.3 NV308A 10s
-					RSX(ctx)->vd1_sdsm_label(dst_address, *reinterpret_cast<const be_t<u32>*>(fifo_span.data()));
+					RSX(ctx)->vd1_sdsm_label(dst_address, *reinterpret_cast<const be_t<u32>*>(words));
 					vd1_mark(s_vd1_c308a.t_sdsm, vd1_t0);
 					if (vd1_t) s_vd1_c308a.sdsm++;
 				}
 
 				const auto dst = vm::_ptr<u8>(dst_address);
-				const auto src = reinterpret_cast<const u8*>(fifo_span.data());
+				const auto src = reinterpret_cast<const u8*>(words);
 
 				const u64 vd1_tl = vd1_t ? utils::get_tsc() : 0; // vanillad1: X548.3 NV308A 10s
 				rsx::reservation_lock<true> rsx_lock(dst_address, data_length);
 				vd1_mark(s_vd1_c308a.t_lock, vd1_tl);
 
-				if (RSX(ctx)->fifo_ctrl->last_cmd() & RSX_METHOD_NON_INCREMENT_CMD_MASK) [[unlikely]]
+				if (p.flags & vd1_ev::inline_non_inc) [[unlikely]] // stock: fifo_ctrl->last_cmd() & RSX_METHOD_NON_INCREMENT_CMD_MASK
 				{
 					// Move last 32 bits
 					reinterpret_cast<u32*>(dst)[0] = reinterpret_cast<const u32*>(src)[count - 1];
@@ -235,22 +299,13 @@ namespace rsx
 				const u64 vd1_ti = vd1_t ? utils::get_tsc() : 0; // vanillad1: X548.3 NV308A 10s
 				RSX(ctx)->invalidate_fragment_program(dst_dma, dst_offset, count * 4);
 				vd1_mark(s_vd1_c308a.t_inval, vd1_ti);
-				break;
 			}
-			case blit_engine::transfer_destination_format::r5g6b5:
+			else // r5g6b5
 			{
-				if (vd1_t) s_vd1_c308a.other_fmt++; // vanillad1: X548.3 NV308A 10s (timed in "the rest")
 				const auto data_length = count * 2;
 
-				const auto dst_address = get_address(dst_offset + (x * 2) + (y * out_pitch), dst_dma, data_length);
 				const auto dst = vm::_ptr<u16>(dst_address);
-				const auto src = utils::bless<const be_t<u32>>(fifo_span.data());
-
-				if (!dst_address)
-				{
-					RSX(ctx)->recover_fifo();
-					return;
-				}
+				const auto src = utils::bless<const be_t<u32>>(words);
 
 				rsx::reservation_lock<true> rsx_lock(dst_address, data_length);
 
@@ -267,12 +322,12 @@ namespace rsx
 					return static_cast<u16>((r << 11) | (g << 5) | b);
 				};
 
-				if (RSX(ctx)->fifo_ctrl->last_cmd() & RSX_METHOD_NON_INCREMENT_CMD_MASK) [[unlikely]]
+				if (p.flags & vd1_ev::inline_non_inc) [[unlikely]] // stock: fifo_ctrl->last_cmd() & RSX_METHOD_NON_INCREMENT_CMD_MASK
 				{
 					// Move last 16 bits
 					dst[0] = convert(src[count - 1]);
 					RSX(ctx)->invalidate_fragment_program(dst_dma, dst_offset, 2);
-					break;
+					return;
 				}
 
 				for (u32 i = 0; i < count; i++)
@@ -281,13 +336,49 @@ namespace rsx
 				}
 
 				RSX(ctx)->invalidate_fragment_program(dst_dma, dst_offset, count * 2);
-				break;
-			}
-			default:
-			{
-				fmt::throw_exception("Unreachable");
-			}
 			}
 		}
+
+		void color::impl(context* ctx, u32 reg, u32)
+		{
+			vd1_s2::sync(vd1_ticket::event::inline_308a); // vanillad1: X548.3 S2.1: a sync point (our lighting / sdsm hooks and the copy are B's)
+			const bool vd1_t = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X548.3 NV308A 10s
+			vd1_c308a_call vd1_call(vd1_t);
+
+			// vanillad1: X548.3 T1: the front, then the back with the FIFO's own words
+			vd1_ev::inline_308a_t p{};
+			std::span<const u32> fifo_span;
+			if (!vd1_color_front(ctx, reg, vd1_t, false, p, fifo_span))
+			{
+				return;
+			}
+
+			vd1_color_back(ctx, p, fifo_span.data());
+		}
+
+		// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): mode 2's handler, bound by vd1_ev::bind_t1 in place of color::impl: the
+		// front, then the event with the words copied behind it (B: vd1_ev::exec_inline_308a, the back)
+		namespace vd1_t1
+		{
+			void color(context* ctx, u32 reg, u32)
+			{
+				const bool vd1_t = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X548.3 NV308A 10s (the call timed as in stock, the event in it)
+				vd1_c308a_call vd1_call(vd1_t);
+
+				vd1_ev::inline_308a_t p{};
+				std::span<const u32> fifo_span;
+				if (!vd1_color_front(ctx, reg, vd1_t, true, p, fifo_span))
+				{
+					return;
+				}
+
+				vd1_s2::post(vd1_ticket::event::inline_308a, p, fifo_span.data(), p.count);
+			}
+		}
+	}
+
+	void vd1_ev::exec_inline_308a(context* ctx, const inline_308a_t& p, const u32* words)
+	{
+		nv308a::vd1_color_back(ctx, p, words);
 	}
 }
