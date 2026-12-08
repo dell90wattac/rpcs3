@@ -19,6 +19,7 @@
 
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/vd1_halves.h"
+#include "Emu/RSX/vd1_events.h" // vanillad1: X548.3 T1: the event kinds (and mode 2's payloads) live there now
 #include "Emu/Cell/timers.hpp"
 #include "Emu/vd1_live.h"
 #include "util/logs.hpp"
@@ -51,24 +52,7 @@ namespace rsx::vd1_ticket
 		bool full = false;               // reset / init / load: the whole state
 	};
 
-	// vanillad1: X548.3 S2.1: the event kinds (S1 had begin, end, flip; q2_waits.md section 4 lists the rest)
-	enum class event : u32
-	{
-		begin, end, flip,
-		clear, label_406e, label_backend, label_texread, reference, report_get, report_clear, render_mode, zcull_state,
-		notify, sync, transfer_0039, transfer_3089, inline_308a, queue_event, flip_in_list, user_command, abort_draw,
-		selfjump, position, full_copy, acquire, missed,
-		count
-	};
-
-	inline constexpr const char* event_names[] =
-	{
-		"begin", "end", "flip",
-		"clear", "label406e", "label_backend", "label_texread", "reference", "report_get", "report_clear", "render_mode", "zcull",
-		"notify", "sync", "nv0039", "nv3089", "nv308a", "queue", "flip_in_list", "user_cmd", "abort_draw",
-		"selfjump", "position", "full_copy", "acquire", "missed",
-	};
-	static_assert(std::size(event_names) == static_cast<usz>(event::count));
+	// vanillad1: X548.3 T1: the event kinds (enum event, event_names) moved to vd1_events.h (this namespace, same names)
 
 	struct counters_t
 	{
