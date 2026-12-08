@@ -839,6 +839,7 @@ VKGSRender::~VKGSRender()
 	}
 
 	//Wait for device to finish up with resources
+	vk::vd1_hold_flush(); // vanillad1: X548.3 flip hold (SP81): a present still held is made (or was dropped) before the device goes idle
 	vk::vd1_cs_help_drain(); // vanillad1: X527 C1 (CSUB): nothing left queued on the submit worker
 	vkDeviceWaitIdle(*m_device);
 
