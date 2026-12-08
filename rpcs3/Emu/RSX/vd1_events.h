@@ -29,6 +29,32 @@
 // - g_on (vd1_ticket.h) must stay nonzero in mode 2 (the marks; RSXFIFO.cpp's mode-2 label check sits in its block).
 // - ctx passed to every exec_* / apply_carry: B's context (g_b_ctx: the thread and B's file). exec_* read only REGS(ctx) (B's
 //   file), the payload and B's own members; never A's FIFO (fifo_ctrl) or the global file.
+//
+// vanillad1: X548.3 T2, first piece: the ticket cut (s2t_brief.md "T2, first piece"; re/notes/X548.3/t2a_builder.md). The
+// lead's rule: a ticket only when the event needs register state; an event that needs none goes as an EVENT RECORD (no
+// register sections, never applied) or is folded into the next ticket; carry-only updates ride the next post, never one of
+// their own. This changes the first two points above (the rest stand). For builder B (the contract, T2):
+// - post_raw picks the form per post (one branch on wants_ticket below):
+//   * a TICKET when wants_ticket(kind, pending): the kind carries the clause, or marks are pending (vd1_halves::g_pending) and
+//     the kind's back half reads B's register file (reads_regs). T1's layout (vd1_ticket.h): marks, clause, carry, payload.
+//   * else an EVENT RECORD (rec_* below): rec_hdr_words header words, the carry when one is taken, the payload:
+//       [0] total words (header included; a record is never the ring's wrap word)
+//       [1] kind | (rec_flag | rec_carry (a carry follows) | rec_payload (a payload follows)) << 16
+//     B: no apply, no SP66 check (with marks pending B's file lags the global by them, by design: the next ticket brings
+//     them), apply_carry if rec_carry, then dispatch. The marks stay pending (a record clears nothing but what it took).
+//   * the carry a post takes: take_carry(ticket, pending) (it clears what it takes): a ticket all of g_carry; a record GET
+//     always, the texture marks only with no marks pending (they are decided with B's sampler and program state, which only
+//     a ticket brings up to date; they stay due for the next ticket).
+//   * may_fold(kind, payload, bytes): a record B may run later (one thread: committed to the stream, not drained; the next
+//     drain takes it, i.e. the next ticket or the next record that is not foldable, in stream order). B may instead pack it
+//     into the next post as a section of its own, run before that post's carry and event (and its apply). Never a ticket.
+//     Positions with position_stop (A stops or idles: GET and the label batch must reach the guest now) never fold.
+// - B's own syncs (sync_slow without a payload: cpu_wait's and loop_point's positions, the flip, a missed sync): a ticket only
+//   with marks pending or a clause; a carry alone builds nothing (A posts its stops' GET itself: position_stop records).
+// - The payload's size is bounded (max_payload_words): a fixed buffer of that many words holds any payload (NV308A's burst
+//   included), no heap.
+// - New kind draw_flag (A changes in_begin_end with no begin / end post: the empty END, the invalid BEGIN): B sets its own
+//   draw flag from it (exec_draw_flag, nv4097.cpp, writes vd1_s2::g_b.in_draw), so B's flag follows A's at every word.
 
 #include "Emu/RSX/vd1_build.h"
 #include "Emu/RSX/vd1_halves.h"
@@ -56,6 +82,7 @@ namespace rsx::vd1_ticket
 		notify, sync, transfer_0039, transfer_3089, inline_308a, queue_event, flip_in_list, user_command, abort_draw,
 		selfjump, position, full_copy, acquire, missed,
 		fb_options, flip_command, // vanillad1: X548.3 T1
+		draw_flag, // vanillad1: X548.3 T2 cut
 		count
 	};
 
@@ -66,6 +93,7 @@ namespace rsx::vd1_ticket
 		"notify", "sync", "nv0039", "nv3089", "nv308a", "queue", "flip_in_list", "user_cmd", "abort_draw",
 		"selfjump", "position", "full_copy", "acquire", "missed",
 		"fb_options", "flip_command",
+		"draw_flag",
 	};
 	static_assert(std::size(event_names) == static_cast<usz>(event::count));
 	static_assert(static_cast<u32>(event::count) <= 32);
@@ -214,6 +242,9 @@ namespace rsx::vd1_ev
 	inline constexpr u32 inline_non_inc = 1;     // fifo_ctrl->last_cmd() has the non-increment bit: only the last word moves
 	inline constexpr u32 inline_strict_sync = 2; // one word in strict mode without relaxed zcull sync: B syncs first
 	inline constexpr u32 inline_timed = 4;       // SP59 was on at the handler (NV308A 10s parts timed by B)
+	// vanillad1: X548.3 T2 cut: the most words one COLOR call takes (the front's method range: min(0x700 - index, out_x_max -
+	// index) <= 0x700; the handler ensure()s it), so the largest payload is known (max_payload_words below)
+	inline constexpr u32 inline_308a_max_words = 0x700;
 
 	struct queue_event_t // rsx_methods.cpp gcm::queue_flip<index> (GCM_DRIVER_QUEUE): B counts the flip notification, then
 	{                    // sys_rsx_context_attribute(0x103)
@@ -246,10 +277,18 @@ namespace rsx::vd1_ev
 
 	struct position_t    // RSXFIFO.cpp / nv406e.cpp: a position marker (A stops, idles, or a label-batch flush point)
 	{
-		u32 flags;       // A: position_label = B flushes its open label batch (if one is open: B's m_vd1_label_open)
-		u32 why;         // A: the flush's reason character (m_vd1_flush_why: 'E' empty, 'J' flow control, 'A' acquire, 'R', '1')
+		u32 flags;       // A: position_label = B flushes its open label batch (if one is open: B's m_vd1_label_open);
+		                 // position_stop (T2 cut) = A stops or idles here (B runs it now: never folded)
+		u32 why;         // A: the flush's reason character (m_vd1_flush_why: 'E' empty, 'J' flow control, 'A' acquire, 'R', '1';
+		                 // T2 cut: 'F' the acquire's flush_fifo, 'W' the wait for a packet's argument, both without a label flush)
 	};
 	inline constexpr u32 position_label = 1;
+	inline constexpr u32 position_stop = 2; // vanillad1: X548.3 T2 cut
+
+	struct draw_flag_t   // vanillad1: X548.3 T2 cut. nv4097.cpp set_begin_end where A changes in_begin_end with no begin / end
+	{                    // post (the empty END: no clause to draw; the invalid primitive's BEGIN): B sets its own draw flag
+		u32 in_draw;     // A: the value A gives in_begin_end there (0 the empty END, 1 the invalid BEGIN)
+	};
 
 	// ---- the A-side carry: A's own deferred state, carried by the next ticket (any kind) in mode 2 ----
 	// GET: A records its position where stock published GET (sync_get, a jump, an empty packet, the 2-s break, a FIFO reset's
@@ -270,11 +309,19 @@ namespace rsx::vd1_ev
 
 	inline bool carry_due() { return g_carry.flags != 0; }
 
+	// vanillad1: X548.3 T2 cut: a GET is waiting for B (A's stops post a record for it; the texture marks alone never do)
+	inline bool get_due() { return (g_carry.flags & carry_get) != 0; }
+
 	// A's own state in mode 2 (never read by B)
 	struct a_state_t
 	{
 		u32 get = 0;              // the last GET A published or asked B to publish (q2 trap :225: A's own position, not ctrl->get)
 		bool label_maybe = false; // a label event was posted since A's last label-flush marker: B may have a batch open
+		// vanillad1: X548.3 T2 cut (t1_review.md finding 6): the watched self-jump A last posted (RSXFIFO.cpp): A posts it at a
+		// watch's first spin and when the compared word changes, not at every spin (sj_ea 0 = none posted for this watch)
+		u32 sj_ea = 0;
+		u32 sj_cmp = 0;
+		bool sj_spinning = false;
 	};
 	inline a_state_t g_a{};
 
@@ -290,6 +337,7 @@ namespace rsx::vd1_ev
 	inline void enter_t1(u32 published_get)
 	{
 		g_carry = {};
+		g_a = {};
 		g_a.get = published_get;
 		g_a.label_maybe = true; // B may hold a batch from the mode before
 	}
@@ -298,6 +346,69 @@ namespace rsx::vd1_ev
 	{
 		g_carry = {};
 		g_a.label_maybe = false;
+		g_a.sj_ea = 0; // vanillad1: X548.3 T2 cut
+	}
+
+	// ---- vanillad1: X548.3 T2 cut: the event record (the contract at the top) ----
+	inline constexpr u32 rec_hdr_words = 2;
+	inline constexpr u32 rec_carry = 8;    // the same bit as vd1_ticket.h's flag_carry (a carry section follows the header)
+	inline constexpr u32 rec_payload = 16; // the same bit as vd1_ticket.h's flag_payload (the payload follows, to the end)
+	inline constexpr u32 rec_flag = 64;    // a record, not a ticket (vd1_ticket.h's flags 1-32 never set with it)
+
+	// The kinds whose back half reads no register (neither B's file through REGS(ctx) / back_regs() nor the global): they go as
+	// a record even with marks pending. Every other kind is a ticket when marks are pending (the default: a kind joins this
+	// list only once its back half is read through; the net counts a wrong entry as a missed sync).
+	//   position:  vd1_label_flush (VKGSRender.cpp: B's label batch, the submit; reads no register) or nothing (GET is the carry's)
+	//   draw_flag: B's own flag
+	// Not here (read, and left as tickets): acquire (the wait after it runs B's local tasks through on_semaphore_acquire_wait
+	// with no sync of its own: the acquire's ticket is what brings B's file up to date first), selfjump (the sdsm retire may
+	// flush the command queue), the labels (release_GCM_label, sync()), the rest (they read registers).
+	inline constexpr bool reads_regs(event k)
+	{
+		return !(k == event::position || k == event::draw_flag);
+	}
+
+	// A post's form: a ticket, or (false) a record. pending = vd1_halves::g_pending (marks since the last ticket).
+	inline constexpr bool wants_ticket(event k, bool pending)
+	{
+		return carries_clause(k) || (pending && reads_regs(k));
+	}
+
+	// The carry a post takes; what it takes is cleared from g_carry (flags 0 in the result = no carry section)
+	inline carry_t take_carry(bool ticket, bool pending)
+	{
+		carry_t c = g_carry;
+		if (ticket || !pending)
+		{
+			g_carry = {};
+			return c;
+		}
+
+		// A record with marks pending: GET only (the texture marks wait for the ticket that brings B's sampler state)
+		c.flags &= carry_get;
+		c.tex_changed = c.tex_same = c.vtex = 0;
+		g_carry.flags &= ~carry_get;
+		return c;
+	}
+
+	// A record B may leave in the stream for the next drain (one thread) or pack into the next post: B-only work that no A
+	// step waits for (the draw flag; a label-batch flush point that is not a stop: 'J', '1', and 'A' / 'R', whose acquire /
+	// reference post follows at once and is never folded)
+	inline bool may_fold(event k, const void* payload, u32 bytes)
+	{
+		if (k == event::draw_flag)
+		{
+			return true;
+		}
+
+		if (k == event::position && payload && bytes >= sizeof(position_t))
+		{
+			position_t p;
+			std::memcpy(&p, payload, sizeof(p));
+			return !(p.flags & position_stop);
+		}
+
+		return false;
 	}
 
 	// ---- the back halves (each defined next to its handler; ctx = B's context) ----
@@ -323,6 +434,12 @@ namespace rsx::vd1_ev
 	void exec_flip_command(context* ctx, const flip_command_t& p);   // rsx_methods.cpp
 	void exec_selfjump(context* ctx, const selfjump_t& p);           // RSXFIFO.cpp
 	void exec_position(context* ctx, const position_t& p);           // RSXFIFO.cpp
+	void exec_draw_flag(context* ctx, const draw_flag_t& p);         // NV47/HW/nv4097.cpp (vanillad1: X548.3 T2 cut)
+
+	// vanillad1: X548.3 T2 cut: the largest payload section in words (NV308A's struct and its most words; every other payload
+	// is smaller): a fixed buffer of this size takes any payload off the ring
+	inline constexpr u32 max_payload_words = static_cast<u32>(sizeof(inline_308a_t) / 4) + inline_308a_max_words;
+	static_assert(sizeof(transfer_3089_t) / 4 <= max_payload_words && sizeof(transfer_0039_t) / 4 <= max_payload_words);
 
 	// B: the carry (GET published, then the texture dirty marks decided with B's sampler and program state); common.cpp
 	void apply_carry(context* ctx, const carry_t& c);
@@ -382,6 +499,7 @@ namespace rsx::vd1_ev
 		case event::acquire: exec_acquire(ctx, read_payload<acquire_t>(payload, words)); return true;
 		case event::fb_options: exec_fb_options(ctx, read_payload<fb_options_t>(payload, words)); return true;
 		case event::flip_command: exec_flip_command(ctx, read_payload<flip_command_t>(payload, words)); return true;
+		case event::draw_flag: exec_draw_flag(ctx, read_payload<draw_flag_t>(payload, words)); return true; // vanillad1: X548.3 T2 cut
 		default: return false;
 		}
 	}
@@ -392,6 +510,8 @@ namespace rsx::vd1_s2
 	// vanillad1: X548.3 T1: the post (declared here, defined by builder B in vd1_split.h; every caller includes vd1_split.h).
 	// Mode 2, on A: one ticket of kind `kind` with the payload's `bytes` (a multiple of 4) and `tail_words` more words (the
 	// NV308A words; tail may be null when tail_words is 0); B runs it before post returns (T1).
+	// vanillad1: X548.3 T2 cut: a ticket or a record by vd1_ev::wants_ticket, the carry by take_carry; a record may_fold()
+	// names may still wait in the stream when this returns (the contract at the top). The signature is T1's.
 	inline void post_raw(vd1_ticket::event kind, const void* payload, u32 bytes, const u32* tail, u32 tail_words);
 
 	template <typename P>
