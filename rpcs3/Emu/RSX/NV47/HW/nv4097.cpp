@@ -843,5 +843,372 @@ namespace rsx
 			vd1_s2::sync(vd1_ticket::event::sync); // vanillad1: X548.3 S2.1: a sync point (NV4097_WAIT_FOR_IDLE)
 			RSX(ctx)->sync();
 		}
+
+		// vanillad1: X548.3 T1 (SP80=2, vd1_events.h; re/notes/X548.3/s2t_brief.md): mode 2's handlers, bound by vd1_ev::bind_t1
+		// in place of the ones above (which stay as they are: modes 0 and 1). Each does A's part (A's file, A's translations,
+		// A's own in_begin_end, recovery) and posts its event; B's part is vd1_ev::exec_* below, run by the executor. One
+		// thread in T1: post returns after B ran the event.
+		namespace vd1_t1
+		{
+			void set_begin_end(context* ctx, u32 /*reg*/, u32 arg)
+			{
+				// Ignore upper bits
+				if (const u8 prim = static_cast<u8>(arg))
+				{
+					const auto primitive_type = to_primitive_type(prim);
+					if (!primitive_type)
+					{
+						RSX(ctx)->in_begin_end = true;
+
+						rsx_log.warning("Invalid NV4097_SET_BEGIN_END value: 0x%x", arg);
+						return;
+					}
+
+					REGS(ctx)->current_draw_clause.reset(primitive_type);
+					vd1_s2::post(vd1_ticket::event::begin, vd1_ev::begin_t{ prim }); // B: thread::begin() (the ticket: the fresh clause)
+					RSX(ctx)->in_begin_end = true; // A's own flag at BEGIN (B's begin sets the same member in T1)
+					return;
+				}
+
+				// Check if we have immediate mode vertex data in a driver-local buffer
+				if (REGS(ctx)->current_draw_clause.command == rsx::draw_command::none)
+				{
+					const u32 push_buffer_vertices_count = RSX(ctx)->GRAPH_frontend().get_push_buffer_vertex_count();
+					const u32 push_buffer_index_count = RSX(ctx)->GRAPH_frontend().get_push_buffer_index_count();
+
+					// Need to set this flag since it overrides some register contents
+					REGS(ctx)->current_draw_clause.is_immediate_draw = true;
+
+					if (push_buffer_index_count)
+					{
+						REGS(ctx)->current_draw_clause.command = rsx::draw_command::indexed;
+						REGS(ctx)->current_draw_clause.append(0, push_buffer_index_count);
+					}
+					else if (push_buffer_vertices_count)
+					{
+						REGS(ctx)->current_draw_clause.command = rsx::draw_command::array;
+						REGS(ctx)->current_draw_clause.append(0, push_buffer_vertices_count);
+					}
+				}
+				else
+				{
+					REGS(ctx)->current_draw_clause.is_immediate_draw = false;
+				}
+
+				if (!REGS(ctx)->current_draw_clause.empty())
+				{
+					REGS(ctx)->current_draw_clause.compile();
+
+					// B: the instancing mark (B's vertex program), then end() or the nop draw, on its own copy of the clause (the
+					// ticket carries the compiled clause); A: its own flag, then the clause's barriers replayed into A's file
+					vd1_s2::post(vd1_ticket::event::end, vd1_ev::end_t{ 0 });
+					RSX(ctx)->in_begin_end = false; // A's own flag at END (B's end clears the same member in T1)
+					vd1_s2::after_draw(ctx);
+				}
+				else
+				{
+					RSX(ctx)->in_begin_end = false;
+				}
+
+				if (RSX(ctx)->pause_on_draw && RSX(ctx)->pause_on_draw.exchange(false))
+				{
+					RSX(ctx)->state -= cpu_flag::dbg_step;
+					RSX(ctx)->state += cpu_flag::dbg_pause;
+					RSX(ctx)->check_state();
+				}
+			}
+
+			void clear(context* /*ctx*/, u32 /*reg*/, u32 arg)
+			{
+				vd1_s2::post(vd1_ticket::event::clear, vd1_ev::clear_t{ arg }); // B: clear_surface(arg), the capture event
+			}
+
+			void get_report(context* ctx, u32 /*reg*/, u32 arg)
+			{
+				const u8 type = arg >> 24;
+				const u32 offset = arg & 0xffffff;
+
+				const u32 address_ptr = util::get_report_data_impl(ctx, offset);
+				if (!address_ptr)
+				{
+					rsx_log.error("Bad argument passed to NV4097_GET_REPORT, arg=0x%X", arg);
+					return;
+				}
+
+				vd1_s2::post(vd1_ticket::event::report_get, vd1_ev::report_get_t{ type, address_ptr }); // B: the stats into the report
+			}
+
+			void clear_report_value(context* /*ctx*/, u32 /*reg*/, u32 arg)
+			{
+				vd1_s2::post(vd1_ticket::event::report_clear, vd1_ev::report_clear_t{ arg }); // B: the bad-type log, clear_zcull_stats
+			}
+
+			void set_render_mode(context* ctx, u32, u32 arg)
+			{
+				const u32 mode = arg >> 24;
+				switch (mode)
+				{
+				case 1:
+					vd1_s2::post(vd1_ticket::event::render_mode, vd1_ev::render_mode_t{ 1, 0 }); // B: disable_conditional_rendering()
+					return;
+				case 2:
+					break;
+				default:
+				{
+					struct logged_t
+					{
+						atomic_t<u8> logged_cause[256]{};
+					};
+
+					const auto& is_error = ::at32(g_fxo->get<logged_t>().logged_cause, mode).try_inc(10);
+					(is_error ? rsx_log.error : rsx_log.trace)("Unknown render mode %d", mode);
+					return;
+				}
+				}
+
+				const u32 offset = arg & 0xffffff;
+				const u32 address_ptr = util::get_report_data_impl(ctx, offset);
+
+				if (!address_ptr)
+				{
+					rsx_log.error("Bad argument passed to NV4097_SET_RENDER_ENABLE, arg=0x%X", arg);
+					return;
+				}
+
+				// Defer conditional render evaluation (B: enable_conditional_rendering)
+				vd1_s2::post(vd1_ticket::event::render_mode, vd1_ev::render_mode_t{ 2, address_ptr });
+			}
+
+			void set_zcull_enable(context* /*ctx*/, u32 reg, u32 /*arg*/)
+			{
+				vd1_s2::post(vd1_ticket::event::zcull_state, vd1_ev::zcull_state_t{ reg }); // B: notify_zcull_info_changed()
+			}
+
+			void set_notify(context* ctx, u32 /*reg*/, u32 /*arg*/)
+			{
+				const u32 location = REGS(ctx)->context_dma_notify();
+				const u32 index = (location & 0x7) ^ 0x7;
+
+				if ((location & ~7) != (CELL_GCM_CONTEXT_DMA_NOTIFY_MAIN_0 & ~7))
+				{
+					if (rsx_log.trace)
+						rsx_log.trace("NV4097_NOTIFY: invalid context = 0x%x", REGS(ctx)->context_dma_notify());
+					return;
+				}
+
+				const u32 addr = RSX(ctx)->iomap_table.get_addr(0xf100000 + (index * 0x40));
+				ensure(addr != umax);
+
+				vd1_s2::post(vd1_ticket::event::notify, vd1_ev::notify_t{ addr }); // B: sync, then the notify (strongly ordered)
+			}
+
+			void texture_read_semaphore_release(context* ctx, u32 reg, u32 arg)
+			{
+				const u32 offset = REGS(ctx)->semaphore_offset_4097();
+
+				if (offset % 16)
+				{
+					rsx_log.error("NV4097 semaphore using unaligned offset, recovering. (offset=0x%x)", offset);
+					RSX(ctx)->recover_fifo();
+					return;
+				}
+
+				const u32 addr = get_address(offset, REGS(ctx)->semaphore_context_dma_4097());
+
+				if (RSX(ctx)->label_addr >> 28 != addr >> 28)
+				{
+					rsx_log.error("NV4097 semaphore unexpected address. Please report to the developers. (offset=0x%x, addr=0x%x)", offset, addr);
+				}
+
+				// B: write_gcm_label<true, strict> (stock's choice by strict_rendering_mode, taken here)
+				const u32 flags = vd1_ev::label_write | (g_cfg.video.strict_rendering_mode ? vd1_ev::label_strict : 0u);
+				vd1_s2::post(vd1_ticket::event::label_texread, vd1_ev::label_t{ reg, addr, arg, flags });
+				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
+			}
+
+			void back_end_write_semaphore_release(context* ctx, u32 reg, u32 arg)
+			{
+				const u32 offset = REGS(ctx)->semaphore_offset_4097();
+
+				if (offset % 16)
+				{
+					rsx_log.error("NV4097 semaphore using unaligned offset, recovering. (offset=0x%x)", offset);
+					RSX(ctx)->recover_fifo();
+					return;
+				}
+
+				const u32 addr = get_address(offset, REGS(ctx)->semaphore_context_dma_4097());
+
+				if (RSX(ctx)->label_addr >> 28 != addr >> 28)
+				{
+					rsx_log.error("NV4097 semaphore unexpected address. Please report to the developers. (offset=0x%x, addr=0x%x)", offset, addr);
+				}
+
+				const u32 val = (arg & 0xff00ff00) | ((arg & 0xff) << 16) | ((arg >> 16) & 0xff);
+				vd1_s2::post(vd1_ticket::event::label_backend, vd1_ev::label_t{ reg, addr, val, vd1_ev::label_write }); // B: write_gcm_label<true, true>
+				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
+			}
+
+			void sync(context* /*ctx*/, u32, u32)
+			{
+				vd1_s2::post(vd1_ticket::event::sync, vd1_ev::sync_t{ 0 }); // B: thread::sync()
+			}
+
+			// The surface options: on_framebuffer_options_changed reads and writes B's state (the framebuffer layout, the
+			// graphics state's rtt bits) with the register file as it is at this word: an event per changed word (the ticket
+			// gives B the word), B runs it and marks pipeline_config_dirty, in stock's order
+			void set_surface_options_dirty_bit(context* ctx, u32 reg, u32 arg)
+			{
+				if (arg != REGS(ctx)->latch)
+				{
+					vd1_s2::post(vd1_ticket::event::fb_options, vd1_ev::fb_options_t{ reg });
+				}
+			}
+
+			void set_color_mask(context* ctx, u32 reg, u32 arg)
+			{
+				if (arg == REGS(ctx)->latch)
+				{
+					return;
+				}
+
+				if (REGS(ctx)->decode<NV4097_SET_COLOR_MASK>(arg).is_invalid()) [[ unlikely ]]
+				{
+					// Rollback
+					REGS(ctx)->decode(reg, REGS(ctx)->latch);
+					return;
+				}
+
+				set_surface_options_dirty_bit(ctx, reg, arg);
+			}
+
+			void set_stencil_op(context* ctx, u32 reg, u32 arg)
+			{
+				if (arg == REGS(ctx)->latch)
+				{
+					return;
+				}
+
+				if (to_stencil_op(arg)) [[ likely ]]
+				{
+					set_surface_options_dirty_bit(ctx, reg, arg);
+					return;
+				}
+
+				// Rollback
+				REGS(ctx)->decode(reg, REGS(ctx)->latch);
+			}
+		}
+	}
+
+	// vanillad1: X548.3 T1 (vd1_events.h): B's halves of the handlers above (ctx = B's context: REGS(ctx) is B's file)
+	void vd1_ev::exec_begin(context* ctx, const begin_t& /*p*/)
+	{
+		RSX(ctx)->begin();
+	}
+
+	void vd1_ev::exec_end(context* ctx, const end_t& /*p*/)
+	{
+		if (g_cfg.video.disable_video_output)
+		{
+			RSX(ctx)->execute_nop_draw();
+			RSX(ctx)->rsx::thread::end();
+			return;
+		}
+
+		// Notify the backend if the drawing style changes (instanced vs non-instanced): B's vertex program, B's clause
+		if (REGS(ctx)->current_draw_clause.is_trivial_instanced_draw != RSX(ctx)->is_current_vertex_program_instanced())
+		{
+			RSX(ctx)->m_graphics_state |= rsx::pipeline_state::xform_instancing_state_dirty;
+		}
+
+		RSX(ctx)->end();
+	}
+
+	void vd1_ev::exec_clear(context* ctx, const clear_t& p)
+	{
+		RSX(ctx)->clear_surface(p.arg);
+
+		RSX_CAPTURE_EVENT("clear");
+	}
+
+	void vd1_ev::exec_report_get(context* ctx, const report_get_t& p)
+	{
+		const u8 type = static_cast<u8>(p.type);
+		const u32 address_ptr = p.address;
+
+		switch (type)
+		{
+		case CELL_GCM_ZPASS_PIXEL_CNT:
+		case CELL_GCM_ZCULL_STATS:
+		case CELL_GCM_ZCULL_STATS1:
+		case CELL_GCM_ZCULL_STATS2:
+		case CELL_GCM_ZCULL_STATS3:
+			RSX(ctx)->get_zcull_stats(type, vm::cast(address_ptr));
+			break;
+		default:
+			rsx_log.error("NV4097_GET_REPORT: Bad type %d", type);
+
+			vm::_ptr<atomic_t<CellGcmReportData>>(address_ptr)->atomic_op([&](CellGcmReportData& data)
+			{
+				data.timer = RSX(ctx)->timestamp();
+				data.padding = 0;
+			});
+			break;
+		}
+	}
+
+	void vd1_ev::exec_report_clear(context* ctx, const report_clear_t& p)
+	{
+		switch (p.arg)
+		{
+		case CELL_GCM_ZPASS_PIXEL_CNT:
+		case CELL_GCM_ZCULL_STATS:
+			break;
+		default:
+			rsx_log.error("NV4097_CLEAR_REPORT_VALUE: Bad type: %d", p.arg);
+			break;
+		}
+
+		RSX(ctx)->clear_zcull_stats(p.arg);
+	}
+
+	void vd1_ev::exec_render_mode(context* ctx, const render_mode_t& p)
+	{
+		if (p.mode == 1)
+		{
+			RSX(ctx)->disable_conditional_rendering();
+			return;
+		}
+
+		RSX(ctx)->enable_conditional_rendering(vm::cast(p.address));
+	}
+
+	void vd1_ev::exec_zcull_state(context* ctx, const zcull_state_t& /*p*/)
+	{
+		RSX(ctx)->notify_zcull_info_changed();
+	}
+
+	void vd1_ev::exec_notify(context* ctx, const notify_t& p)
+	{
+		// Notify ticks are strongly ordered
+		RSX(ctx)->sync();
+
+		vm::_ptr<atomic_t<RsxNotify>>(p.addr)->store(
+		{
+			RSX(ctx)->timestamp(),
+			0
+		});
+	}
+
+	void vd1_ev::exec_sync(context* ctx, const sync_t& /*p*/)
+	{
+		RSX(ctx)->sync();
+	}
+
+	void vd1_ev::exec_fb_options(context* ctx, const fb_options_t& p)
+	{
+		RSX(ctx)->on_framebuffer_options_changed(p.reg);
+		RSX(ctx)->m_graphics_state |= rsx::pipeline_config_dirty;
 	}
 }
