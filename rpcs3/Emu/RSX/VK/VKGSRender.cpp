@@ -7373,6 +7373,42 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	flush_command_queue();
 }
 
+// vanillad1: X548.3 T2 I-cut (RSXThread.h vd1_hook_writes; re/notes/X548.3/icut_builder.md step 1): what NV308A's hooks
+// (nv308a.cpp vd1_color_back: the lighting word first, then sdsm's label for any other single word) write in guest memory,
+// with the hooks' own tests, read from guest memory now. Kept next to the two hooks: a change to what either writes must
+// change this too (B checks A's registration against it at the hooks' moment and counts what lies outside).
+// - The lighting word: the held NV0039 copy is released (nv308a.cpp, every lighting word, any mode), and with the lighting on
+//   the swap may write the slot's tile counter (4 B at P[0x70]; vd1_gpu_light_ready's slot test, a superset of its swap).
+//   The pass's results go to the surfaces on the card: no guest write here.
+// - Any other word: sdsm's hook returns at its first test (mode off, or not g_sdsm_ctx's sync word): nothing.
+// - sdsm's label itself: not knowable (its SDPRE / HO2 write-backs flush the texture cache's sections at that page as they
+//   are at B's moment; a frame whose self-jump never came is finished from B's copy of P; mode 1's counters): false.
+bool VKGSRender::vd1_hook_writes(u32 ea, u32 value, vd1_hook_writes_t& out) const
+{
+	out = {};
+	if (value == 0x60606060u)
+	{
+		out.held = true;
+		if (vd1_gl_get_mode() != vd1_gl_mode::off && ea >= 0x44126c80u && ea < 0x44126c80u + 12 && !(ea & 3))
+		{
+			const u32 P = 0x019562f0u + ((ea - 0x44126c80u) / 4) * 0x280u;
+			if (vd1_be32(P + 0x48) == ea)
+			{
+				out.lo = vd1_be32(P + 0x70);
+				out.hi = out.lo + 4;
+			}
+		}
+		return true;
+	}
+
+	if (!m_vd1_sdsm_on || vd1_sd_get_mode() == sd_off || ea != vd1_sd_be32(vd1_sd_ctx + 0x81c))
+	{
+		return true;
+	}
+
+	return false;
+}
+
 void VKGSRender::vd1_sdsm_selfjump(u32 ea, bool spinning)
 {
 	auto& c = s_vd1_sd;

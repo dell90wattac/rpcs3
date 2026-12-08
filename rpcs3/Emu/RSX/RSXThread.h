@@ -516,6 +516,18 @@ namespace rsx
 		u32 m_vd1_sdsm_wait_ea = 0; // vanillad1: X548.1 instruments: sdsm's self-jump block (set at its label), for FRAME / RSXWAIT
 		virtual void vd1_sdsm_label(u32 /*ea*/, u32 /*value*/) {}
 		virtual void vd1_sdsm_selfjump(u32 /*ea*/, bool /*spinning*/) {}
+		// vanillad1: X548.3 T2 I-cut (re/notes/X548.3/icut_builder.md): what the hooks above (NV308A's vd1_color_back: the
+		// lighting word, then sdsm's label) write in guest memory for ONE 32-bit word `value` into ea, decided from guest memory
+		// now by the backend, next to the hooks and with their tests: [lo, hi) a range a hook may write (lo >= hi: none); held =
+		// the held NV0039 copy is released (its range is the previous NV0039's, A's own). false = not knowable before the hook
+		// runs (sdsm's label: B's surface write-backs, a late frame's outputs; a backend without the rule): the word keeps its
+		// fence. Called on A (mode 3, before the post) and on B (the check, right before the hooks): const, guest reads only.
+		struct vd1_hook_writes_t
+		{
+			u64 lo = 0, hi = 0;
+			bool held = false;
+		};
+		virtual bool vd1_hook_writes(u32 /*ea*/, u32 /*value*/, vd1_hook_writes_t& /*out*/) const { return false; }
 
 
 		// Program public "get" handlers
