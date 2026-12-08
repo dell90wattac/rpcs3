@@ -126,12 +126,12 @@ namespace rsx
 
 			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; A's stops: fences by cause:%s; wait steps: fence %llu, ring full %llu, reservation %llu, "
 				"fetch %llu, argument %llu, semaphore %llu, loop top %llu; pauses %llu; push-buffer appends %llu; handlers given up %llu; "
-				"pauses asked %llu, the request to B's ack %.2f ms a second (worst %.3f ms); frame fence: taken %llu (flattener live), skipped %llu (settled)",
+				"pauses asked %llu, the request to B's ack %.2f ms a second (worst %.3f ms); frame fence: taken %llu (flattener live), taken %llu (behind), skipped %llu (settled)",
 				vd1_halves::g_mode, fences.empty() ? " none" : fences.c_str(), st.waits[vd1_at::wait_fence], st.waits[vd1_at::wait_ring],
 				st.waits[vd1_at::wait_resv], st.waits[vd1_at::wait_fetch], st.waits[vd1_at::wait_arg], st.waits[vd1_at::wait_sema],
 				st.waits[vd1_at::wait_loop], st.pauses,
 				st.push_appends, st.again,
-				pw_n, static_cast<f64>(pw_tsc) * ms_tick / secs, static_cast<f64>(pw_max) * ms_tick, st.frame_taken, st.frame_skipped);
+				pw_n, static_cast<f64>(pw_tsc) * ms_tick / secs, static_cast<f64>(pw_max) * ms_tick, st.frame_taken, st.frame_behind, st.frame_skipped);
 			st = {};
 		}
 

@@ -127,6 +127,8 @@ namespace rsx::vd1_at
 	// that matters wherever it runs (at most unoptimizable -> load_low, with the flattener off), so A posts and reads on, and
 	// the loop-top run takes the job. Tested at every frame end on A (the flattener is A's), so a flattener that comes alive
 	// again (a loading frame's load_low, SP40 set live) gets the fence at its next frame end.
+	// vanillad1: X548.3 T2 review R6: and only when no earlier skipped frame end's job is still outstanding (A more than a frame
+	// ahead of B): then 'F' is taken ("behind"), so the settled test never reads a state an unrun evaluation would change.
 	void frame_end_stop();
 
 	// ---- A's own stops, counted (the A line, RSXFIFO.cpp vd1_a_posting_log in mode 3) ----
@@ -140,6 +142,7 @@ namespace rsx::vd1_at
 		u64 again = 0;         // a handler given up at a stop (the acquire): the word re-decoded, as stock's cpu_flag::again
 		u64 frame_taken = 0;   // vanillad1: X548.3 T2 review R1: frame_end_stop's fence 'F' taken (the flattener live)
 		u64 frame_skipped = 0; // ... and skipped (the flattener settled: its evaluation is a no-op wherever it runs)
+		u64 frame_behind = 0;  // vanillad1: X548.3 T2 review R6: taken because an earlier skipped frame end's job had not run yet
 	};
 	inline stops_t g_stops{}; // A only
 

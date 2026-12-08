@@ -46,6 +46,11 @@ namespace rsx::vd1_at
 	static thread* s_rsx = nullptr;
 	static u64 s_fence_seq = 0; // A only
 
+	// vanillad1: X548.3 T2 review R6: a frame end whose 'F' A skipped (settled) and whose job has not run yet: A set it at the
+	// skip, run_a_jobs clears it once it has run a non-forced job (the frame end's own; forced ones come from GCM_FLIP_HEAD's
+	// forced path). On A, or on B at the switch out / shutdown with A parked or joined.
+	static bool s_frame_owed = false;
+
 	// A stops or idles: GET A recorded (and the label batch, with_label) to B now, as RSXFIFO.cpp's idle marker
 	static void a_stop_marker(char why, bool with_label)
 	{
@@ -286,6 +291,7 @@ namespace rsx::vd1_at
 	{
 		set_cmd(cmd_exit, false);
 		s_thread.reset(); // joins (A's waits give up on cmd_exit)
+		s_frame_owed = false; // vanillad1: X548.3 T2 review R6: a job left unrun goes with the discarded stream
 		g_paused.store(false, std::memory_order_relaxed);
 		g_ctl.store(ctl(cmd_park, st_none), std::memory_order_release);
 		s_rsx = nullptr;
@@ -321,11 +327,27 @@ namespace rsx::vd1_at
 			return;
 		}
 
+		// vanillad1: X548.3 T2 review R6: an earlier skipped frame end's job still outstanding (B had not reached that queue
+		// event when A got here): "settled" read now could be stale (that job may move the hint, e.g. a load frame's
+		// unoptimizable -> load_low, and this frame's evaluation could then turn the flattener on at a loop top). So 'F': it
+		// comes after this frame's event, so run_a_jobs below runs the earlier job AND this one, each at or before its place, and
+		// clears the flag; nothing is left to test for this frame
+		if (s_frame_owed) [[unlikely]]
+		{
+			g_stops.frame_behind++;
+			if (fence('F', false))
+			{
+				run_a_jobs();
+			}
+			return;
+		}
+
 		// vanillad1: X548.3 T2 review R1: no fence with the flattener settled (vd1_athread.h); read every frame end
 		const u32 dmerge = FIFO::vd1m_mode();
 		if (vd1_a_access::flattener_settled(s_rsx) && dmerge != 1 && dmerge != 3 && dmerge != 4) [[likely]]
 		{
 			g_stops.frame_skipped++;
+			s_frame_owed = true; // R6: this frame end's job is owed until run_a_jobs runs it
 			return;
 		}
 
@@ -355,6 +377,11 @@ namespace rsx::vd1_at
 		for (const a_job_t& j : jobs) // oldest first
 		{
 			j.fn(j.thr, j.draws, j.forced);
+
+			if (!j.forced)
+			{
+				s_frame_owed = false; // vanillad1: X548.3 T2 review R6: the skipped frame end's job has run
+			}
 		}
 	}
 }
