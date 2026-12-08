@@ -1729,17 +1729,25 @@ namespace vk
 		}
 
 		const u16 layer_count = (type == rsx::texture_dimension_extended::texture_dimension_cubemap) ? 6 : 1;
+		const bool vd1_tt_on = rsx::vd1_textime::on(); // vanillad1: X548.1 TEXTIME (SP65): each upload's CPU part, its bytes, "sent again"
 		if (vd1_skip_upload)
 		{
 			// vanillad1: X527.15 TEXREUSE: the image already holds these bytes; its layout is moved on first use, as after an upload
+			rsx::vd1_textime::add_reuse_skip(); // vanillad1: X548.1 TEXTIME
 		}
 		else if (vd1_plan) // vanillad1: X515.1 (B, C): the pack's bytes, host memory, every mip of the image
 		{
+			rsx::vd1_textime::upload_scope vd1_tt(rsx::vd1_textime::up_pack, vd1_tt_on ? rsx::vd1_textime::layout_bytes(vd1_plan->layout) : 0,
+				vd1_tt_on ? rsx::vd1_texrepl::reuse_key(*vd1_plan) : 0); // vanillad1: X548.1 TEXTIME
 			vk::upload_image(cmd, image, vd1_plan->layout, gcm_format, false, 1, image->aspect(),
 				*m_texture_upload_heap, upload_heap_align_default, upload_command_flags | source_is_userptr);
 		}
 		else
 		{
+			// vanillad1: X548.1 TEXTIME: a shader read is the guest's texture; the others go to the blit engine
+			const u8 vd1_kind = context == rsx::texture_upload_context::shader_read ? rsx::vd1_textime::up_guest : rsx::vd1_textime::up_blit;
+			rsx::vd1_textime::upload_scope vd1_tt(vd1_kind, vd1_tt_on ? rsx::vd1_textime::layout_bytes(*p_subresource_layout) : 0,
+				(vd1_tt_on && vd1_kind == rsx::vd1_textime::up_guest) ? rsx::vd1_textime::guest_key(rsx_range.start, gcm_format, width, height, depth, mipmaps) : 0);
 			vk::upload_image(cmd, image, *p_subresource_layout, gcm_format, input_swizzled, layer_count, image->aspect(),
 				*m_texture_upload_heap, heap_align, upload_command_flags);
 		}

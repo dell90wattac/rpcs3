@@ -4,6 +4,7 @@
 #include "Core/RSXReservationLock.hpp"
 #include "Host/MM.h"
 #include "RSXThread.h"
+#include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 
 namespace rsx
 {
@@ -353,9 +354,10 @@ namespace rsx
 
 		void ZCULL_control::on_draw()
 		{
+			auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 			if (m_current_task)
 			{
-				if (!m_current_task->num_draws++) m_current_task->vd1_elems = rsx::method_registers.current_draw_clause.get_elements_count(); // vanillad1
+				if (!m_current_task->num_draws++) m_current_task->vd1_elems = regs.current_draw_clause.get_elements_count(); // vanillad1
 				m_current_task->sync_tag = m_timer++;
 			}
 		}

@@ -2,6 +2,7 @@
 #include "Emu/RSX/VK/vkutils/descriptors.h"
 #include "Emu/vd1_live.h"
 #include "stdafx.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1: rsx::back_ctx()
 #include "../Overlays/overlay_compile_notification.h"
 #include "../Overlays/Shaders/shader_loading_dialog_native.h"
 
@@ -15,6 +16,7 @@
 #include "VKResourceManager.h"
 #include "vd1_shadow_scaled.h" // vanillad1: X515.2
 #include "vd1_vxenv.h" // vanillad1: X536 build 2 geometry (SP63)
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME / RSXWAIT (the card's call sites)
 
 #include "vkutils/buffer_object.h"
 #include "vkutils/scratch.h"
@@ -1189,8 +1191,233 @@ namespace vd1_tcw
 	}
 }
 
+// vanillad1: X548.3 S2 census split (RSXWAIT, SP62=1): the game threads' faults as holders of the texture cache's exclusive lock,
+// by thread: how many, read or write, the path, the hold split into its parts (rsx::vd1_xc, texture_cache.h), the top pages. A
+// fault folds its numbers here once at its end (g_mtx, SP62=1 only); the RSX thread logs and empties the table every 10 s
+// (do_local_task): one "RSXWAIT 10s holders" line a thread. The RSX thread's own faults are not in it.
+namespace vd1_xcl
+{
+	enum path : u32 { xp_classify, xp_fast, xp_stock, xp_stock_tcw, xp_other, xp_count }; // vanillad1: s2c: xp_expwb gone with EXPWB
+
+	struct page_t
+	{
+		u32 page;
+		u32 n;
+		u64 tsc;
+	};
+
+	struct row_t
+	{
+		char name[40];
+		u32 n;
+		u32 n_write;
+		u32 n_path[xp_count];
+		u64 hold;
+		u64 hmax;
+		u64 part[rsx::vd1_xc::p_count];
+		page_t pages[8];
+		u32 npages;
+		u64 pages_other;
+	};
+
+	static constexpr u32 k_rows = 12; // vanillad1: X548.3 s2b: 12 (the six SPU kernel threads filled six, the PPU job threads fell into "other")
+	static std::mutex g_mtx;
+	static row_t g_rows[k_rows]{};
+	static u32 g_nrows = 0;
+	static u32 g_other_n = 0;   // faults of threads past the k_rows rows
+	static u64 g_other_hold = 0;
+
+	// The fault's end, on its own thread (tl_on still set)
+	static void fold(u32 page, bool write, u32 path)
+	{
+		namespace xc = rsx::vd1_xc;
+		const u64 hold = xc::tl_hold;
+		const std::string name = thread_ctrl::get_name();
+
+		std::lock_guard lock(g_mtx);
+		row_t* r = nullptr;
+
+		for (u32 i = 0; i < g_nrows; i++)
+		{
+			if (std::strncmp(g_rows[i].name, name.c_str(), sizeof(g_rows[i].name) - 1) == 0)
+			{
+				r = &g_rows[i];
+				break;
+			}
+		}
+
+		if (!r)
+		{
+			if (g_nrows == k_rows)
+			{
+				g_other_n++;
+				g_other_hold += hold;
+				return;
+			}
+
+			r = &g_rows[g_nrows++];
+			*r = {};
+			const usz len = std::min<usz>(name.size(), sizeof(r->name) - 1);
+			std::memcpy(r->name, name.data(), len);
+			r->name[len] = 0;
+		}
+
+		r->n++;
+		r->n_write += write ? 1 : 0;
+		r->n_path[path < xp_count ? path : xp_other]++;
+		r->hold += hold;
+		r->hmax = std::max(r->hmax, hold);
+
+		for (u32 k = 0; k < xc::p_count; k++)
+		{
+			r->part[k] += xc::tl_part[k];
+		}
+
+		for (u32 i = 0; i < r->npages; i++)
+		{
+			if (r->pages[i].page == page)
+			{
+				r->pages[i].n++;
+				r->pages[i].tsc += hold;
+				return;
+			}
+		}
+
+		if (r->npages < 8)
+		{
+			r->pages[r->npages++] = { page, 1, hold };
+			return;
+		}
+
+		r->pages_other += hold;
+	}
+
+	static void log(u64 now_us)
+	{
+		static u64 s_last_us = 0; // RSX thread only
+
+		if (now_us - s_last_us < 10'000'000)
+		{
+			return;
+		}
+
+		const u64 prev_us = s_last_us;
+		s_last_us = now_us;
+
+		row_t rows[k_rows];
+		u32 nrows = 0, other_n = 0;
+		u64 other_hold = 0;
+		{
+			std::lock_guard lock(g_mtx);
+			nrows = g_nrows;
+			std::copy_n(g_rows, nrows, rows);
+			other_n = g_other_n;
+			other_hold = g_other_hold;
+			g_nrows = 0;
+			g_other_n = 0;
+			g_other_hold = 0;
+		}
+
+		if (rsx::vd1_wait::mode() != 1 || !prev_us || (!nrows && !other_n))
+		{
+			return;
+		}
+
+		namespace xc = rsx::vd1_xc;
+		const u64 freq = utils::get_tsc_freq();
+		const double ms = freq ? 1000.0 / static_cast<double>(freq) : 1.0 / 3'000'000.0;
+		const double secs = static_cast<double>(now_us - prev_us) / 1'000'000.0;
+		const auto per_s = [&](u64 t) { return static_cast<double>(t) * ms / secs; };
+
+		for (u32 i = 0; i < nrows; i++)
+		{
+			row_t& r = rows[i];
+			const u64 parts = r.part[xc::p_classify] + r.part[xc::p_writeback] + r.part[xc::p_unprotect] + r.part[xc::p_protect];
+			const u64 other = r.hold > parts ? r.hold - parts : 0;
+
+			std::sort(r.pages, r.pages + r.npages, [](const page_t& a, const page_t& b) { return a.tsc > b.tsc; });
+			std::string pages;
+			u64 rest = r.pages_other;
+
+			for (u32 j = 0; j < r.npages; j++)
+			{
+				if (j < 4)
+				{
+					fmt::append(pages, " 0x%08x %.2f (%u)", r.pages[j].page, per_s(r.pages[j].tsc), r.pages[j].n);
+				}
+				else
+				{
+					rest += r.pages[j].tsc;
+				}
+			}
+
+			rsx_log.notice("vanillad1: RSXWAIT 10s holders: %s: %u faults (write %u; classify only %u, fast path %u, stock %u, stock after a TCWAIT "
+				"pre-wait %u, other %u), exclusive hold %.2f ms a second (classify %.2f, write-back %.2f, unprotect %.2f, its page "
+				"protection %.2f, other %.2f), max %.3f ms a fault; pages (ms a second):%s, "
+				"the rest %.2f",
+				static_cast<const char*>(r.name), r.n, r.n_write, r.n_path[xp_classify], r.n_path[xp_fast], r.n_path[xp_stock], r.n_path[xp_stock_tcw],
+				r.n_path[xp_other], per_s(r.hold), per_s(r.part[xc::p_classify]), per_s(r.part[xc::p_writeback]), per_s(r.part[xc::p_unprotect]),
+				per_s(r.part[xc::p_protect]), per_s(other), static_cast<double>(r.hmax) * ms, pages, per_s(rest));
+		}
+
+		if (other_n)
+		{
+			rsx_log.notice("vanillad1: RSXWAIT 10s holders: other threads: %u faults, exclusive hold %.2f ms a second", other_n, per_s(other_hold));
+		}
+	}
+}
+
+// vanillad1: X548.3 S2 a game thread's fault as a holder of the cache lock: tl_on (rsx::vd1_xc) for the fault's length (the census
+// split, SP62=1); at its end the numbers go to vd1_xcl's table. on = false: nothing
+struct vd1_xc_fault_t
+{
+	bool on = false;
+	bool census = false;
+	bool write = false;
+	u32 page = 0;
+	u32 path = vd1_xcl::xp_classify;
+
+	vd1_xc_fault_t(u32 address, bool is_writing, bool wanted)
+	{
+		if (!wanted || rsx::vd1_xc::tl_on) // the RSX thread, SP62 off, or a fault inside a fault's handling: not booked
+		{
+			return;
+		}
+
+		on = true;
+		census = rsx::vd1_wait::mode() == 1;
+		write = is_writing;
+		page = address & ~0xfffu;
+		rsx::vd1_xc::reset();
+		rsx::vd1_xc::tl_on = true;
+	}
+
+	~vd1_xc_fault_t()
+	{
+		if (!on)
+		{
+			return;
+		}
+
+		rsx::vd1_xc::released(); // a hold still open (none expected)
+
+		if (census)
+		{
+			vd1_xcl::fold(page, write, path);
+		}
+
+		rsx::vd1_xc::tl_on = false;
+	}
+
+	vd1_xc_fault_t(const vd1_xc_fault_t&) = delete;
+	vd1_xc_fault_t& operator=(const vd1_xc_fault_t&) = delete;
+};
+
 bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
+	rsx::vd1_wait::site_tag vd1_st("fault"); // vanillad1: X548.3 build W: the texture cache lock's holder census
+	// vanillad1: X548.3 S2: a game thread's fault books its holds of the cache lock (the census split, SP62=1)
+	vd1_xc_fault_t vd1_xc(address, is_writing, rsx::vd1_wait::rsxwait_on() && !is_current_thread()); // s2b: the gate at the flip (s2c: SP62=1 only)
 	// vanillad1: fault stats (X300.3): VANILLAD1_FAULT_STATS (vd1_fault above), the time from here to each return
 	const bool vd1_stats = rsx::vd1_fault_stats_secs() != 0;
 	const u64 vd1_t0 = vd1_stats ? utils::get_tsc() : 0;
@@ -1242,6 +1469,8 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 	{
 		if (g_fxo->get<rsx::dma_manager>().is_current_thread())
 		{
+			vd1_xc.path = vd1_xcl::xp_other; // vanillad1: X548.3 S2 census split
+
 			// The offloader thread cannot handle flush requests
 			ensure(!(m_queue_status & flush_queue_state::deadlock));
 
@@ -1330,6 +1559,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 
 				rsx::vd1_ff_stats::g_fast++;
 				vd1_scope.fast = true;
+				vd1_xc.path = vd1_xcl::xp_fast; // vanillad1: X548.3 S2 census split
 				return true;
 			}
 
@@ -1346,6 +1576,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 		// first, and a moved cache tag no longer ends the wait (keep_on_retag). 3 = the RSX thread's pre-wait only.
 		const u32 vd1_tcw_mode = vd1::live(vd1::lf::TCWAIT);
 		bool vd1_tcw_would = false;
+		vd1_xc.path = vd1_xcl::xp_stock; // vanillad1: X548.3 S2 census split
 
 		if (vd1_tcw_mode == 1 && !is_current_thread())
 		{
@@ -1353,6 +1584,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 			const u64 vd1_tw = utils::get_tsc();
 			const int vd1_r = m_texture_cache.vd1_tc_prewait(result, vd1_tcw::limit_us, true);
 			vd1_tcw::note(vd1_r, false, utils::get_tsc() - vd1_tw);
+			vd1_xc.path = vd1_r == 1 ? vd1_xcl::xp_stock_tcw : vd1_xcl::xp_stock; // vanillad1: X548.3 S2 census split
 		}
 
 		bool has_queue_ref = false;
@@ -1366,6 +1598,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 
 			std::lock_guard lock(m_flush_queue_mutex);
 
+			rsx::vd1_wait::g_flush_addr.store(address, std::memory_order_relaxed); // vanillad1: X548.1 instruments: RSXWAIT's address
 			m_flush_requests.post(false);
 			m_eng_interrupt_mask |= rsx::backend_interrupt;
 			has_queue_ref = true;
@@ -1409,6 +1642,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 		}
 
 		const u64 vd1_t2 = (vd1_stats || vd1_tcw_would) ? utils::get_tsc() : 0; // vanillad1: fault stats (X300.3): the flush from here
+
 		m_texture_cache.flush_all(*m_secondary_cb_list.next(), result, data_transfer_completed_callback);
 
 		if (vd1_tcw_would) // vanillad1: X527.14 TCWAIT check mode
@@ -1462,6 +1696,8 @@ void VKGSRender::on_semaphore_acquire_wait()
 		(async_flip_requested & flip_request::emu_requested) ||
 		(m_queue_status & flush_queue_state::deadlock))
 	{
+		// vanillad1: X548.1 instruments: this work inside a semaphore or empty-list wait is taken out of it (its own card waits stay card)
+		rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_local, 0, rsx::vd1_wait::m_spin);
 		do_local_task(rsx::FIFO::state::lock_wait);
 	}
 }
@@ -2004,6 +2240,8 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 
 	if (hard_sync)
 	{
+		rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_hard_sync); // vanillad1: X548.1 instruments: the card waits of a hard sync
+
 		// wait for the latest instruction to execute
 		m_current_command_buffer->reset();
 
@@ -2011,9 +2249,22 @@ void VKGSRender::flush_command_queue(bool hard_sync, bool do_not_switch)
 		m_primary_cb_list.poke_all();
 
 		// Drain present queue
+		// vanillad1: X548.1 instruments: the polls that finished no frame are one wait for the card (a poll that did is cleanup work)
+		const bool vd1_drain_on = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() != 2 && !m_queued_frames.empty();
+		u64 vd1_drain = 0;
 		while (!m_queued_frames.empty())
 		{
+			const usz vd1_queued = m_queued_frames.size();
+			const u64 vd1_t0 = vd1_drain_on ? rsx::vd1_wait::clk() : 0;
 			check_present_status();
+			if (vd1_drain_on && m_queued_frames.size() == vd1_queued)
+			{
+				vd1_drain += rsx::vd1_wait::clk() - vd1_t0;
+			}
+		}
+		if (vd1_drain)
+		{
+			rsx::vd1_wait::add_card(rsx::vd1_wait::cs_drain, rsx::vd1_wait::m_spin, vd1_drain);
 		}
 
 		m_flush_requests.clear_pending_flag();
@@ -2595,6 +2846,10 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
 
 void VKGSRender::do_local_task(rsx::FIFO::state state)
 {
+	// vanillad1: X548.3 T1: B's own work (every caller: on_task, cpu_wait, the acquire's wait, the exit): mode 2's net counts
+	// back-half reads outside B (vd1_halves.h; one load and branch otherwise)
+	const rsx::vd1_halves::b_scope vd1_bs;
+
 	// vanillad1: label safety (X421): bit 4, an open batch older than VANILLAD1_LABEL_MAX_US is written now
 	if (m_vd1_label_cb && (m_vd1_label_safe & 4) && get_system_time() - m_vd1_label_open_t >= vd1_label_max_us()) [[unlikely]]
 	{
@@ -2621,7 +2876,9 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 		}
 	}
 
-	vd1_tcw::log(get_system_time()); // vanillad1: X527.14 TCWAIT: its 10-s line
+	const u64 vd1_now_us = get_system_time(); // vanillad1: X548.3 s2b: one clock read for the 10-s lines (S2 added two; s2c: two lines, EXPWB's gone)
+	vd1_tcw::log(vd1_now_us); // vanillad1: X527.14 TCWAIT: its 10-s line
+	vd1_xcl::log(vd1_now_us); // vanillad1: X548.3 S2 census split: "RSXWAIT 10s holders" (SP62=1)
 
 	// vanillad1: X527.14b HOVER (live SP2): its 10-s line (vk::vd1_hover, VKRenderTargets.h)
 	if (const u32 vd1_hv = vd1::live(vd1::lf::SP2))
@@ -2702,7 +2959,12 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 			flush_command_queue();
 
 			m_flush_requests.clear_pending_flag();
-			m_flush_requests.consumer_wait();
+			{
+				// vanillad1: X548.1 instruments: the requesting threads' readbacks (their card waits and copies), by the last fault address
+				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_card, rsx::vd1_wait::cs_flush_service, rsx::vd1_wait::m_spin,
+					rsx::vd1_wait::g_flush_addr.load(std::memory_order_relaxed));
+				m_flush_requests.consumer_wait();
+			}
 			m_flush_queue_mutex.unlock();
 		}
 	}
@@ -3081,7 +3343,7 @@ bool VKGSRender::vd1_prec_begin(vd1_prec_ctx_t& ctx, VkPrimitiveTopology topolog
 		// Stock's decode, its inputs as stock passes them (none is written by get_current_*_program)
 		const vk::vertex_input_assembly_state vertex_state{ topology, restart };
 		m_vd1_prec_decoded = vk::decode_rsx_state(
-			m_ctx,
+			rsx::back_ctx(), // vanillad1: X548.3 S1: the back half's context
 			vertex_state,
 			m_rtts.m_bound_depth_stencil.second,
 			backend_config,
@@ -3613,7 +3875,7 @@ bool VKGSRender::load_program()
 		// vanillad1: X536 PREC: the record step decoded this draw's state already (the same call, same inputs: nothing it
 		// reads changes between there and here); stock's compare is not made twice
 		vk::pipeline_props properties = vd1_pctx.decoded ? m_vd1_prec_decoded : vk::decode_rsx_state(
-			m_ctx,
+			rsx::back_ctx(), // vanillad1: X548.3 S1: the back half's context
 			vertex_state,
 			m_rtts.m_bound_depth_stencil.second,
 			backend_config,
@@ -3946,7 +4208,7 @@ void VKGSRender::load_program_env()
 		fmt::throw_exception("Unreachable right now");
 	}
 
-	const auto& ctx = REGS(m_ctx);
+	const auto& ctx = REGS(rsx::back_ctx());
 	const auto& gpu_limits = m_device->gpu().get_limits();
 
 	const u32 fragment_constants_size = current_fp_metadata.program_constants_buffer_length;
@@ -4511,9 +4773,9 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 		{
 			// TODO: This should be cached aggressively.
 			u32 blend_config[7];
-			blend_config[0] = REGS(m_ctx)->registers[NV4097_SET_BLEND_EQUATION];
-			blend_config[1] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_SFACTOR];
-			blend_config[2] = REGS(m_ctx)->registers[NV4097_SET_BLEND_FUNC_DFACTOR];
+			blend_config[0] = REGS(rsx::back_ctx())->registers[NV4097_SET_BLEND_EQUATION];
+			blend_config[1] = REGS(rsx::back_ctx())->registers[NV4097_SET_BLEND_FUNC_SFACTOR];
+			blend_config[2] = REGS(rsx::back_ctx())->registers[NV4097_SET_BLEND_FUNC_DFACTOR];
 
 			const auto blend_colors = rsx::get_constant_blend_colors();
 			blend_config[3] = std::bit_cast<u32>(blend_colors[0]);
@@ -4559,7 +4821,7 @@ void VKGSRender::update_vertex_env(u32 id, const vk::vertex_upload_info& vertex_
 
 	const auto vd1_is_immediate = [&]()
 	{
-		const auto& clause = REGS(m_ctx)->current_draw_clause;
+		const auto& clause = REGS(rsx::back_ctx())->current_draw_clause;
 		return clause.is_immediate_draw || clause.command == rsx::draw_command::inlined_array;
 	};
 
@@ -6773,6 +7035,7 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	const u32 tile_ea = vd1_sd_be32(P + 0x248), abort_ea = vd1_sd_be32(P + 0x24c), claim_ea = vd1_sd_be32(P + 0x254);
 	const u32 wait_ea = vd1_sd_be32(P + 0x25c);
 	m_vd1_sd.wait_ea = wait_ea;   // the stats time the SPUs' frames too
+	m_vd1_sdsm_wait_ea = wait_ea; // vanillad1: X548.1 instruments: FRAME / RSXWAIT book the FIFO's spin there as sdsm's
 	m_vd1_sd.state = 2;
 
 	// vanillad1: X527 SDPRE (live, with the SPUs doing the job: VANILLAD1_GPU_SDSM=stats): the six SPU instances read the depth
@@ -6867,13 +7130,17 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	}
 	// vanillad1: X527: at a resolution scale (vd1_sd_scaled) the host image is bigger than the guest's w x h; the pass works at
 	// the guest size through a nearest shrink and grow (below). sd_hw x sd_hh = the host pixels behind the guest's w x h.
+	// vanillad1: X549.2: also a host image SMALLER than the guest's (a scale below 100: the Deck at 75 % has 768 against 1,024).
+	// The same nearest shrink-or-grow both ways: the input grows from sd_hw x sd_hh to w x h, the linear depth shrinks back.
+	// Above 100 the test and the sizes are as before (sd_down false).
 	const u32 sd_gw = zs->get_surface_width<rsx::surface_metrics::pixels>(), sd_gh = zs->get_surface_height<rsx::surface_metrics::pixels>();
-	const bool sd_scaled = vd1_sd_scaled() && sd_gw == w && sd_gh >= h && zs->width() > w;
+	const bool sd_down = zs->width() < w;
+	const bool sd_scaled = vd1_sd_scaled() && sd_gw == w && sd_gh >= h && zs->width() != w;
 	const u32 sd_hw = sd_scaled ? static_cast<u32>(zs->width()) : w;
 	const u32 sd_hh = sd_scaled ? static_cast<u32>((u64{ zs->height() } * h) / std::max<u32>(sd_gh, 1u)) : h;
 	const bool ok = !zs->is_depth_surface() && zs->samples() == 1 && zs->format() == VK_FORMAT_B8G8R8A8_UNORM &&
 		sd_gw == w && sd_gh >= h &&
-		(sd_scaled ? (sd_hh >= h) : (zs->width() == w && zs->height() >= h)) && zs->get_rsx_pitch() == w * 4;
+		(sd_scaled ? (sd_down ? (sd_hw > 0 && sd_hh > 0 && sd_hh <= h) : (sd_hh >= h)) : (zs->width() == w && zs->height() >= h)) && zs->get_rsx_pitch() == w * 4;
 	if (log_now || !ok)
 	{
 		static u32 s_bad_logs = 0;
@@ -7146,6 +7413,7 @@ void VKGSRender::vd1_sdsm_retire(bool late)
 	pd.state = 0;
 
 	const u64 t0 = get_system_time();
+	rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_sdsm_retire); // vanillad1: X548.1 instruments
 	if (vk::wait_for_event(m_vd1_sd_event.get(), 2'000'000) != VK_SUCCESS)
 	{
 		c.timeouts++;

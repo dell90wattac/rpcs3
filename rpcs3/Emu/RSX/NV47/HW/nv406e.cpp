@@ -3,6 +3,8 @@
 #include "nv47_sync.hpp"
 
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the semaphore wait (FRAME / RSXWAIT)
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 #include "Emu/system_config.h"
 
 #include "context_accessors.define.h"
@@ -13,6 +15,7 @@ namespace rsx
 	{
 		void set_reference(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::reference); // vanillad1: X548.3 S2.1: a sync point
 			RSX(ctx)->sync();
 
 			// Write ref+get (get will be written again with the same value at command end)
@@ -23,6 +26,7 @@ namespace rsx
 
 		void semaphore_acquire(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::acquire); // vanillad1: X548.3 S2.1: a sync point (S2.3: A waits here until B ran every ticket before it)
 			RSX(ctx)->sync_point_request.release(true);
 			const u32 addr = get_address(REGS(ctx)->semaphore_offset_406e(), REGS(ctx)->semaphore_context_dma_406e());
 
@@ -50,6 +54,9 @@ namespace rsx
 
 			u64 start = get_system_time();
 			u64 last_check_val = start;
+
+			// vanillad1: X548.1 instruments: the wait for the semaphore's value, by its address
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_semaphore, 0, rsx::vd1_wait::m_spin, addr);
 
 			while (sema != arg)
 			{
@@ -100,6 +107,7 @@ namespace rsx
 
 		void semaphore_release(context* ctx, u32 reg, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::label_406e); // vanillad1: X548.3 S2.1: a sync point
 			const u32 offset = REGS(ctx)->semaphore_offset_406e();
 
 			if (offset % 4)
@@ -136,5 +144,202 @@ namespace rsx
 
 			util::write_gcm_label<false, true>(ctx, reg, addr, arg);
 		}
+
+		// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): mode 2's handlers, bound by vd1_ev::bind_t1 in place of the three above
+		// (which stay as they are: modes 0 and 1). A's part, then the event; B's part is vd1_ev::exec_* below.
+		namespace vd1_t1
+		{
+			// A's flush_fifo (RSXThread.cpp: sync_get, then the fetch cache dropped): A's position goes to B as GET in a position
+			// marker (B publishes it in stream order), the cache is A's own
+			static void vd1_flush_fifo(context* ctx)
+			{
+				vd1_ev::a_publish(RSX(ctx)->fifo_ctrl->get_pos());
+				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_stop, 'F' }); // vanillad1: X548.3 T2 cut: a stop (stock's flush_fifo publishes GET here, before A waits or delays): a record, run now
+				RSX(ctx)->fifo_ctrl->invalidate_cache();
+			}
+
+			void set_reference(context* ctx, u32 /*reg*/, u32 arg)
+			{
+				// B: sync, then GET (A's position at this method) and REF; A's own GET is the one B writes
+				const u32 get = RSX(ctx)->fifo_ctrl->get_pos();
+				vd1_ev::g_a.get = get;
+				vd1_s2::post(vd1_ticket::event::reference, vd1_ev::reference_t{ arg, get });
+			}
+
+			void semaphore_acquire(context* ctx, u32 /*reg*/, u32 arg)
+			{
+				const u32 addr = get_address(REGS(ctx)->semaphore_offset_406e(), REGS(ctx)->semaphore_context_dma_406e());
+
+				// B: the sync request and the rehash mark, stock's two acts before the word is read (A's stop in T2: B has run
+				// every ticket before this one when A reads the word)
+				vd1_s2::post(vd1_ticket::event::acquire, vd1_ev::acquire_t{ addr });
+
+				const auto& sema = vm::_ref<RsxSemaphore>(addr);
+				const auto& atomic_sema = vm::_ref<atomic_t<RsxSemaphore>>(addr);
+
+				if (sema == arg)
+				{
+					// Flip semaphore doesnt need wake-up delay
+					if (addr != RSX(ctx)->label_addr + 0x10)
+					{
+						vd1_flush_fifo(ctx);
+						RSX(ctx)->fifo_wake_delay(2);
+					}
+
+					return;
+				}
+				else
+				{
+					vd1_flush_fifo(ctx);
+				}
+
+				u64 start = get_system_time();
+				u64 last_check_val = start;
+
+				// vanillad1: X548.1 instruments: the wait for the semaphore's value, by its address
+				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_semaphore, 0, rsx::vd1_wait::m_spin, addr);
+
+				while (sema != arg)
+				{
+					if (RSX(ctx)->test_stopped())
+					{
+						RSX(ctx)->state += cpu_flag::again;
+						return;
+					}
+
+					if (const auto tdr = static_cast<u64>(g_cfg.video.driver_recovery_timeout))
+					{
+						const u64 current = get_system_time();
+
+						if (current - last_check_val > 20'000)
+						{
+							// Suspicious amnount of time has passed
+							// External pause such as debuggers' pause or operating system sleep may have taken place
+							// Ignore it
+							start += current - last_check_val;
+						}
+
+						last_check_val = current;
+
+						if ((current - start) > tdr)
+						{
+							// If longer than driver timeout force exit
+							rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
+							break;
+						}
+					}
+
+					if (RSX(ctx)->external_interrupt_lock ||
+						(RSX(ctx)->state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause)
+					{
+						RSX(ctx)->cpu_wait({});
+						continue;
+					}
+
+					// T1: B's local tasks (flush requests, async flips) still run here, on the one thread (T2: B serves them itself)
+					RSX(ctx)->on_semaphore_acquire_wait();
+
+					// Wait until the value changes or until 100us pass.
+					utils::spin_on_cacheline_once(atomic_sema, sema, 100);
+				}
+
+				RSX(ctx)->fifo_wake_delay();
+				RSX(ctx)->performance_counters.idle_time += (get_system_time() - start);
+			}
+
+			void semaphore_release(context* ctx, u32 reg, u32 arg)
+			{
+				const u32 offset = REGS(ctx)->semaphore_offset_406e();
+
+				if (offset % 4)
+				{
+					rsx_log.warning("NV406E semaphore release is using unaligned semaphore, ignoring. (offset=0x%x)", offset);
+					return;
+				}
+
+				const u32 ctxt = REGS(ctx)->semaphore_context_dma_406e();
+
+				// By avoiding doing this on flip's semaphore release
+				// We allow last gcm's registers reset to occur in case of a crash
+				const bool is_flip_sema = (offset == 0x10 && ctxt == CELL_GCM_CONTEXT_DMA_SEMAPHORE_R);
+				const u32 request = is_flip_sema ? 0u : vd1_ev::label_request_sync; // B: sync_point_request.release(true)
+
+				const u32 addr = get_address(offset, ctxt);
+
+				// TODO: Check if possible to write on reservations
+				if (RSX(ctx)->label_addr >> 28 != addr >> 28)
+				{
+					rsx_log.error("NV406E semaphore unexpected address. Please report to the developers. (offset=0x%x, addr=0x%x)", offset, addr);
+					if (request)
+					{
+						vd1_s2::post(vd1_ticket::event::label_406e, vd1_ev::label_t{ reg, addr, arg, request }); // stock's request came first
+					}
+					RSX(ctx)->recover_fifo();
+					return;
+				}
+
+				if (addr == RSX(ctx)->device_addr + 0x30 && !arg)
+				{
+					// HW flip synchronization related, 1 is not written without display queue command (TODO: make it behave as real hw)
+					arg = 1;
+				}
+
+				vd1_s2::post(vd1_ticket::event::label_406e, vd1_ev::label_t{ reg, addr, arg, vd1_ev::label_write | request }); // B: write_gcm_label<false, true>
+				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
+			}
+		}
+	}
+
+	// vanillad1: X548.3 T1 (vd1_events.h): B's halves (ctx = B's context). The three label kinds: the request (406e), then the
+	// label as the stock handler writes it (nv47_sync.hpp; FlushDMA / FlushPipe by kind)
+	void vd1_ev::exec_label(context* ctx, event kind, const label_t& p)
+	{
+		if (p.flags & label_request_sync)
+		{
+			RSX(ctx)->sync_point_request.release(true);
+		}
+
+		if (!(p.flags & label_write))
+		{
+			return;
+		}
+
+		switch (kind)
+		{
+		case event::label_406e:
+			util::write_gcm_label<false, true>(ctx, p.reg, p.addr, p.value);
+			break;
+		case event::label_backend:
+			util::write_gcm_label<true, true>(ctx, p.reg, p.addr, p.value);
+			break;
+		default: // label_texread
+			if (p.flags & label_strict)
+			{
+				util::write_gcm_label<true, true>(ctx, p.reg, p.addr, p.value);
+			}
+			else
+			{
+				util::write_gcm_label<true, false>(ctx, p.reg, p.addr, p.value);
+			}
+			break;
+		}
+	}
+
+	void vd1_ev::exec_reference(context* ctx, const reference_t& p)
+	{
+		RSX(ctx)->sync();
+
+		// Write ref+get (get will be written again with the same value at command end)
+		auto& dma = *vm::_ptr<RsxDmaControl>(RSX(ctx)->dma_address);
+		dma.get.release(p.get);
+		dma.ref.store(p.arg);
+	}
+
+	void vd1_ev::exec_acquire(context* ctx, const acquire_t& /*p*/)
+	{
+		RSX(ctx)->sync_point_request.release(true);
+
+		// Syncronization point, may be associated with memory changes without actually changing addresses
+		RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_needs_rehash;
 	}
 }

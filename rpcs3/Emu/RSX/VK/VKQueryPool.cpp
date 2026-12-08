@@ -6,6 +6,7 @@
 #include "VKResourceManager.h"
 #include "util/asm.hpp"
 #include "VKGSRender.h"
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: a query's result polled
 
 namespace vk
 {
@@ -173,10 +174,15 @@ namespace vk
 		{
 			poke_query(query_info, index, result_flags);
 
-			while (!query_info.ready)
+			// vanillad1: X548.1 instruments: only a result not ready at the first look is a wait for the card
+			if (!query_info.ready)
 			{
-				utils::pause();
-				poke_query(query_info, index, result_flags);
+				rsx::vd1_wait::card_scope vd1_ws(rsx::vd1_wait::cs_query, rsx::vd1_wait::m_spin);
+				while (!query_info.ready)
+				{
+					utils::pause();
+					poke_query(query_info, index, result_flags);
+				}
 			}
 		}
 

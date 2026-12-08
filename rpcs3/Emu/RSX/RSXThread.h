@@ -513,6 +513,7 @@ namespace rsx
 		// word into main memory (sdsm's start label when the address is its sync word). The self-jump hook: the FIFO spins on a
 		// jump-to-self at ea (spinning = still a jump); the backend may finish sdsm there and zero the block.
 		bool m_vd1_sdsm_on = false;
+		u32 m_vd1_sdsm_wait_ea = 0; // vanillad1: X548.1 instruments: sdsm's self-jump block (set at its label), for FRAME / RSXWAIT
 		virtual void vd1_sdsm_label(u32 /*ea*/, u32 /*value*/) {}
 		virtual void vd1_sdsm_selfjump(u32 /*ea*/, bool /*spinning*/) {}
 

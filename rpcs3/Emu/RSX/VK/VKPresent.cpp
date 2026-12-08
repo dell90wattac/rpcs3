@@ -8,6 +8,7 @@
 #include "Emu/RSX/NV47/HW/nv0039.h" // vanillad1: G-buffer byte on the GPU (X300.7)
 #include "VKRenderPass.h" // vanillad1: X542
 #include "VKHelpers.h"    // vanillad1: X542
+#include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the flip's waits for the card
 #include "Emu/Cell/Modules/cellVideoOut.h"
 
 #include "upscalers/bilinear_pass.hpp"
@@ -214,7 +215,14 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 		// and it is here, so the worker stays idle during it; other threads' inline submits beside a present are stock behaviour)
 		vk::vd1_cs_help_drain();
 
-		switch (VkResult error = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image))
+		// vanillad1: X548.1 instruments: vkQueuePresentKHR timed as a card wait (inside the driver)
+		const auto vd1_present = [&]()
+		{
+			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_card, rsx::vd1_wait::cs_present, rsx::vd1_wait::m_driver);
+			return m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image);
+		};
+
+		switch (VkResult error = vd1_present())
 		{
 		case VK_SUCCESS:
 			break;
@@ -314,6 +322,7 @@ void VKGSRender::frame_context_cleanup(vk::frame_context_t *ctx)
 	ensure(ctx->swap_command_buffer);
 
 	// Perform hard swap here
+	rsx::vd1_wait::tag vd1_tag(rsx::vd1_wait::cs_frame_cleanup); // vanillad1: X548.1 instruments: a queued frame still on the card
 	if (ctx->swap_command_buffer->wait(FRAME_PRESENT_TIMEOUT) != VK_SUCCESS)
 	{
 		// Lost surface/device, release swapchain
@@ -750,7 +759,15 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 	ensure(m_current_frame->swap_command_buffer == nullptr);
 
 	u64 timeout = m_swapchain->get_swap_image_count() <= 2? 0ull: 100000000ull;
-	while (VkResult status = m_swapchain->acquire_next_swapchain_image(m_current_frame->acquire_signal_semaphore, timeout, &m_current_frame->present_image))
+
+	// vanillad1: X548.1 instruments: vkAcquireNextImageKHR timed as a card wait (inside the driver)
+	const auto vd1_acquire = [&]()
+	{
+		rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_card, rsx::vd1_wait::cs_acquire, rsx::vd1_wait::m_driver);
+		return m_swapchain->acquire_next_swapchain_image(m_current_frame->acquire_signal_semaphore, timeout, &m_current_frame->present_image);
+	};
+
+	while (VkResult status = vd1_acquire())
 	{
 		switch (status)
 		{

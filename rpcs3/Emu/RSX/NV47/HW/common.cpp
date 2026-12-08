@@ -3,9 +3,13 @@
 
 #include "Emu/RSX/Common/TextureUtils.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
+#include "Emu/RSX/vd1_events.h" // vanillad1: X548.3 T1: the carry (the texture dirty marks, GET)
+
+#include <bit>
 
 #define RSX(ctx) ctx->rsxthr
-#define REGS(ctx) (&rsx::method_registers)
+#define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
 
 namespace rsx
 {
@@ -39,6 +43,7 @@ namespace rsx
 			info.frequency = 0;
 			info.stride = 0;
 			REGS(ctx)->register_vertex_info[attrib_index].data[channel_select] = value;
+			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_vinfo(attrib_index); // vanillad1: X548.3 S1
 		}
 
 		void push_draw_parameter_change(rsx::context* ctx, rsx::command_barrier_type type, u32 reg, u32 arg0, u32 arg1, u32 index)
@@ -84,6 +89,72 @@ namespace rsx
 			if (RSX(ctx)->current_vp_metadata.referenced_textures_mask & (1 << index))
 			{
 				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::vertex_program_state_dirty;
+			}
+		}
+
+		// vanillad1: X548.3 T1 (mode 2): the handler's test reads B's state (the unit's sampler: volatile or not; the program's
+		// texture mask), so A only records the unit, split by what A can see (a new value, or the value the register held),
+		// and B decides at the next ticket with the state it has then (no B work runs between: the same state stock read)
+		void vd1_t1_fragment_texture_dirty_bit(rsx::context* ctx, u32 arg, u32 index)
+		{
+			auto& c = vd1_ev::g_carry;
+			if (REGS(ctx)->latch == arg)
+			{
+				c.tex_same |= 1u << index;
+			}
+			else
+			{
+				c.tex_changed |= 1u << index;
+			}
+			c.flags |= vd1_ev::carry_tex;
+		}
+
+		void vd1_t1_vertex_texture_dirty_bit(rsx::context* /*ctx*/, u32 index)
+		{
+			auto& c = vd1_ev::g_carry;
+			c.vtex |= 1u << index;
+			c.flags |= vd1_ev::carry_tex;
+		}
+	}
+
+	// vanillad1: X548.3 T1 (mode 2, vd1_events.h): B takes A's carry at a ticket, before the ticket's event: GET as A published
+	// it (FIFO_control::sync_get's store), then the texture units A recorded, decided as the stock handlers above decide
+	void vd1_ev::apply_carry(context* ctx, const carry_t& c)
+	{
+		thread* const rthr = RSX(ctx);
+
+		if (c.flags & carry_get)
+		{
+			rthr->ctrl->get.release(c.get);
+		}
+
+		if (c.flags & carry_tex)
+		{
+			for (u32 m = c.tex_changed | c.tex_same; m; m &= m - 1)
+			{
+				const u32 index = static_cast<u32>(std::countr_zero(m));
+				if (!(c.tex_changed & (1u << index)) && !util::is_volatile_TIU(ctx, index))
+				{
+					continue; // the same value on a unit that is not volatile: stock returns here
+				}
+
+				rthr->m_textures_dirty[index] = true;
+
+				if (rthr->current_fp_metadata.referenced_textures_mask & (1 << index))
+				{
+					rthr->m_graphics_state |= rsx::pipeline_state::fragment_program_state_dirty;
+				}
+			}
+
+			for (u32 m = c.vtex; m; m &= m - 1)
+			{
+				const u32 index = static_cast<u32>(std::countr_zero(m));
+				rthr->m_vertex_textures_dirty[index] = true;
+
+				if (rthr->current_vp_metadata.referenced_textures_mask & (1 << index))
+				{
+					rthr->m_graphics_state |= rsx::pipeline_state::vertex_program_state_dirty;
+				}
 			}
 		}
 	}

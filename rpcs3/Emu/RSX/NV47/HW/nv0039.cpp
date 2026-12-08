@@ -4,6 +4,7 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
 #include "Emu/RSX/Host/MM.h"
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 
 #include "Utilities/deferred_op.hpp"
 
@@ -261,8 +262,11 @@ namespace rsx
 			}
 		}
 
+		static void vd1_buffer_notify_back(thread* rthr, vd1_nv0039_args a); // vanillad1: X548.3 T1: below
+
 		void buffer_notify(context* ctx, u32, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::transfer_0039); // vanillad1: X548.3 S2.1: a sync point
 			vd1_nv0039_args a{};
 			a.in_pitch = REGS(ctx)->nv0039_input_pitch();
 			a.out_pitch = REGS(ctx)->nv0039_output_pitch();
@@ -286,9 +290,16 @@ namespace rsx
 			a.dst_offset = REGS(ctx)->nv0039_output_offset();
 			a.dst_dma = REGS(ctx)->nv0039_output_location();
 
+			vd1_buffer_notify_back(RSX(ctx), a); // vanillad1: X548.3 T1: the back half below (mode 2 runs it from vd1_ev::exec_transfer_0039)
+		}
+
+		// vanillad1: X548.3 T1: buffer_notify's back half, moved out unchanged so mode 2's executor runs the same code: the
+		// G-buffer hold (B's state: the held copy, the GPU lighting pass), then the copy with its invalidate and barriers
+		static void vd1_buffer_notify_back(thread* rthr, vd1_nv0039_args a)
+		{
 			if (const int vd1_mode = vd1_gbuf_gpu_mode()) [[unlikely]] // vanillad1: G-buffer byte on the GPU (X300.7)
 			{
-				vd1_release_held(RSX(ctx));
+				vd1_release_held(rthr);
 
 				// Only the 4 -> 1 byte gather out of local memory (a render target) into main memory, one byte a 4-byte pixel
 				if (a.in_format == 4 && a.out_format == 1 && a.src_dma != a.dst_dma && a.in_pitch > 0 && a.out_pitch > 0)
@@ -298,7 +309,7 @@ namespace rsx
 					if (a.src >= rsx::constants::local_mem_base && a.dst < rsx::constants::local_mem_base)
 					{
 						a.state = vd1_mode == 1 ? vd1_nv0039_args::held : vd1_nv0039_args::check;
-						RSX(ctx)->m_vd1_nv0039_held = a;
+						rthr->m_vd1_nv0039_held = a;
 						static u32 s_logs = 0;
 						if (s_logs++ < 4)
 							rsx_log.notice("vanillad1: gbuf gpu: NV0039 0x%x (pitch %d) -> 0x%x (pitch %d), %u x %u, %s",
@@ -311,7 +322,57 @@ namespace rsx
 				}
 			}
 
-			do_buffer_notify(RSX(ctx), a);
+			do_buffer_notify(rthr, a);
 		}
+
+		// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): mode 2's handler, bound by vd1_ev::bind_t1 in place of buffer_notify:
+		// A reads and validates the registers, B runs the back half above (vd1_ev::exec_transfer_0039)
+		namespace vd1_t1
+		{
+			void buffer_notify(context* ctx, u32, u32 arg)
+			{
+				vd1_ev::transfer_0039_t p{};
+				p.in_pitch = REGS(ctx)->nv0039_input_pitch();
+				p.out_pitch = REGS(ctx)->nv0039_output_pitch();
+				p.line_length = REGS(ctx)->nv0039_line_length();  // Number of columns per row
+				p.line_count = REGS(ctx)->nv0039_line_count();    // Number of rows to copy
+				p.out_format = REGS(ctx)->nv0039_output_format();  // Column stride in bytes. Only the first byte is actually written to.
+				p.in_format = REGS(ctx)->nv0039_input_format();    // Column stride in bytes. Only the first byte is actually read from.
+				const u32 notify = arg;
+
+				if (!validate_buffer_notify(p.line_length, p.line_count, p.in_format, p.out_format))
+				{
+					return;
+				}
+
+				rsx_log.trace("NV0039_BUFFER_NOTIFY: pitch(in=0x%x, out=0x%x), line(len=0x%x, cnt=0x%x), fmt(in=0x%x, out=0x%x), notify=0x%x",
+					p.in_pitch, p.out_pitch, p.line_length, p.line_count, p.in_format, p.out_format, notify);
+
+				p.src_offset = REGS(ctx)->nv0039_input_offset();
+				p.src_dma = REGS(ctx)->nv0039_input_location();
+
+				p.dst_offset = REGS(ctx)->nv0039_output_offset();
+				p.dst_dma = REGS(ctx)->nv0039_output_location();
+
+				vd1_s2::post(vd1_ticket::event::transfer_0039, p);
+			}
+		}
+	}
+
+	void vd1_ev::exec_transfer_0039(context* ctx, const transfer_0039_t& p)
+	{
+		vd1_nv0039_args a{};
+		a.in_pitch = p.in_pitch;
+		a.out_pitch = p.out_pitch;
+		a.line_length = p.line_length;
+		a.line_count = p.line_count;
+		a.out_format = static_cast<u8>(p.out_format);
+		a.in_format = static_cast<u8>(p.in_format);
+		a.src_offset = p.src_offset;
+		a.src_dma = p.src_dma;
+		a.dst_offset = p.dst_offset;
+		a.dst_dma = p.dst_dma;
+
+		nv0039::vd1_buffer_notify_back(RSX(ctx), a);
 	}
 }

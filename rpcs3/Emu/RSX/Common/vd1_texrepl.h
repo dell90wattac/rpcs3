@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "Emu/vd1_live.h" // vanillad1: X527.15 PACKMAP, TEXREUSE
+#include "vd1_textime.h" // vanillad1: X548.1 instruments: TEXTIME 10s (SP65)
 
 namespace fs
 {
@@ -378,6 +379,7 @@ namespace rsx::vd1_texrepl
 		if (!pk && !log_on()) return false;
 
 		const auto t0 = std::chrono::steady_clock::now();
+		const u64 vd1_tt0 = vd1_textime::clock_if_on(); // vanillad1: X548.1 TEXTIME: the lookup (hashes and index searches)
 		u64 h_tail = 0, h_own = 0, n_tail = 0, n_own = 0;
 		const bool ok_tail = hash_rows(layout[1], bb, h_tail, n_tail);
 		const pack_entry* e = nullptr;
@@ -397,6 +399,7 @@ namespace rsx::vd1_texrepl
 		}
 		st.hashed_bytes += n_tail + n_own;
 		st.hash_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		vd1_textime::add_hash(n_tail + n_own, vd1_tt0); // vanillad1: X548.1 TEXTIME
 
 		// The entry's shape against the bind's: the same, or 2^s on both sides
 		const char* verdict = pk ? "miss" : (in_heap ? "log only" : "outside heap 0");
@@ -452,10 +455,12 @@ namespace rsx::vd1_texrepl
 			base = mapped + e->offset;
 			st.pm_served++;
 			st.pm_served_bytes += e->length;
+			vd1_textime::add_pack_mapped(e->length); // vanillad1: X548.1 TEXTIME
 		}
 		else
 		{
 			const auto r0 = packmap ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+			const u64 vd1_tr0 = vd1_textime::clock_if_on(); // vanillad1: X548.1 TEXTIME: the pack file's read
 			pl.storage.resize((e->length + 15) / 16);
 			if (pk->file.read_at(e->offset, pl.storage.data(), e->length) != e->length)
 			{
@@ -463,6 +468,7 @@ namespace rsx::vd1_texrepl
 				return false;
 			}
 			base = reinterpret_cast<const u8*>(pl.storage.data());
+			vd1_textime::add_pack_read(e->length, vd1_tr0); // vanillad1: X548.1 TEXTIME
 
 			if (packmap)
 			{
@@ -543,7 +549,10 @@ namespace rsx::vd1_texrepl
 	inline bool recheck(const plan_t& pl, const std::vector<rsx::subresource_layout>& guest_layout)
 	{
 		u64 hsh = 0, n = 0;
-		if (pl.check_index >= guest_layout.size() || !hash_rows(guest_layout[pl.check_index], block_bytes(pl.gcm_format), hsh, n) || hsh != pl.check_hash)
+		const u64 vd1_tt0 = vd1_textime::clock_if_on(); // vanillad1: X548.1 TEXTIME: the recheck's hash
+		const bool vd1_hashed = pl.check_index < guest_layout.size() && hash_rows(guest_layout[pl.check_index], block_bytes(pl.gcm_format), hsh, n);
+		vd1_textime::add_recheck(n, vd1_tt0);
+		if (!vd1_hashed || hsh != pl.check_hash)
 		{
 			stats().stale++;
 			return false;

@@ -94,7 +94,7 @@ namespace rsx
 		void set_aa_control(context* ctx, u32 reg, u32 arg);
 
 #define RSX(ctx) ctx->rsxthr
-#define REGS(ctx) (&rsx::method_registers)
+#define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
 
 		/**
 		* id = base method register
@@ -244,6 +244,43 @@ namespace rsx
 				util::set_vertex_texture_dirty_bit(ctx, index);
 			}
 		};
+
+		// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): mode 2's handlers, bound in place of the stock ones by vd1_ev::bind_t1
+		// (rsx_methods.cpp) while mode 2 runs: A's part, then an event for B (the stock handlers above are untouched)
+		namespace vd1_t1
+		{
+			template <u32 index>
+			struct set_fragment_texture_dirty_bit
+			{
+				static void impl(context* ctx, u32 /*reg*/, u32 arg)
+				{
+					util::vd1_t1_fragment_texture_dirty_bit(ctx, arg, index);
+				}
+			};
+
+			template <u32 index>
+			struct set_vertex_texture_dirty_bit
+			{
+				static void impl(context* ctx, u32 /*reg*/, u32 /*arg*/)
+				{
+					util::vd1_t1_vertex_texture_dirty_bit(ctx, index);
+				}
+			};
+
+			void set_begin_end(context* ctx, u32 reg, u32 arg);
+			void clear(context* ctx, u32 reg, u32 arg);
+			void get_report(context* ctx, u32 reg, u32 arg);
+			void clear_report_value(context* ctx, u32 reg, u32 arg);
+			void set_render_mode(context* ctx, u32 reg, u32 arg);
+			void set_zcull_enable(context* ctx, u32 reg, u32 arg); // the three zcull enables
+			void set_notify(context* ctx, u32 reg, u32 arg);
+			void texture_read_semaphore_release(context* ctx, u32 reg, u32 arg);
+			void back_end_write_semaphore_release(context* ctx, u32 reg, u32 arg);
+			void sync(context* ctx, u32 reg, u32 arg);
+			void set_surface_options_dirty_bit(context* ctx, u32 reg, u32 arg);
+			void set_color_mask(context* ctx, u32 reg, u32 arg);
+			void set_stencil_op(context* ctx, u32 reg, u32 arg);
+		}
 
 #undef RSX
 #undef REGS
