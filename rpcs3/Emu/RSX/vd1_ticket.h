@@ -404,6 +404,17 @@ namespace rsx::vd1_ticket
 	inline constexpr u32 carry_words = static_cast<u32>(sizeof(vd1_ev::carry_t) / 4);
 	static_assert(sizeof(vd1_ev::carry_t) % 4 == 0 && std::is_trivially_copyable_v<vd1_ev::carry_t>);
 
+	// vanillad1: X548.3 T2 cut (mode 2): an event record (vd1_events.h rec_*; vd1_split.h post_record / take_rec) is not a
+	// ticket: two header words, then the carry and the payload, never applied. Its flags share the ticket's bits for the carry
+	// and the payload (the executor reads both alike); rec_flag is a bit no ticket sets. A ticket's 8-word header and a
+	// record's 2-word one both start with the size and the kind | flags << 16.
+	static_assert(vd1_ev::rec_carry == flag_carry && vd1_ev::rec_payload == flag_payload);
+	static_assert((vd1_ev::rec_flag & (flag_full | flag_clause | flag_fresh | flag_carry | flag_payload | flag_b)) == 0);
+	static_assert(vd1_ev::rec_hdr_words < hdr_words);
+
+	// vanillad1: X548.3 T2 cut: the header word 1 marks a record (vd1_split.h drain)
+	inline bool is_record(const u32* t) { return ((t[1] >> 16) & vd1_ev::rec_flag) != 0; }
+
 	// vanillad1: X548.3 T1: what a mode 2 ticket carries besides the marks and the clause (null = nothing: mode 1's ticket)
 	struct extra_t
 	{
@@ -589,6 +600,7 @@ namespace rsx::vd1_ticket
 	}
 
 	// B: a ticket's values into B's file (never the live file); vanillad1: X548.3 T1: returns mode 2's sections
+	// vanillad1: X548.3 T2 cut: tickets only (a record is never applied: vd1_split.h take_rec)
 	inline parts_t apply_ex(const u32* t, rsx_state& dst)
 	{
 		const u32 flags = t[1] >> 16;
