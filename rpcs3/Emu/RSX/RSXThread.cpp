@@ -5065,9 +5065,19 @@ namespace rsx
 	{
 		external_interrupt_lock++;
 
+		// vanillad1: X548.3 T2 review finding 12: modes 3-4: the wait from this request to B's ack is timed (A's stops line);
+		// one load in the other modes (a pause is rare: iomap, unmap, the FIFO set)
+		const bool vd1_timed = vd1_halves::threaded();
+		const u64 vd1_t0 = vd1_timed ? utils::get_tsc() : 0;
+
 		while (!external_interrupt_ack && !is_stopped())
 		{
 			utils::pause();
+		}
+
+		if (vd1_timed) [[unlikely]]
+		{
+			vd1_at::note_pause_wait(utils::get_tsc() - vd1_t0);
 		}
 	}
 

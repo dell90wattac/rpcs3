@@ -122,6 +122,27 @@ namespace rsx::vd1_at
 	};
 	inline stops_t g_stops{}; // A only
 
+	// vanillad1: X548.3 T2 review finding 12 (modes 3-4): a pause's wait from the request to B's ack (rsx::thread::pause, on the
+	// pausing thread: iomap / iounmap / vm unmap under the vm writer lock, the FIFO set, ...), the whole drain of A's backlog
+	// included. Written by any pausing thread (atomics), read and reset by A's stops line (RSXFIFO.cpp).
+	struct pause_wait_t
+	{
+		std::atomic<u64> n{ 0 };
+		std::atomic<u64> tsc{ 0 };
+		std::atomic<u64> tsc_max{ 0 };
+	};
+	inline pause_wait_t g_pause_wait;
+
+	inline void note_pause_wait(u64 d)
+	{
+		g_pause_wait.n.fetch_add(1, std::memory_order_relaxed);
+		g_pause_wait.tsc.fetch_add(d, std::memory_order_relaxed);
+		u64 m = g_pause_wait.tsc_max.load(std::memory_order_relaxed);
+		while (d > m && !g_pause_wait.tsc_max.compare_exchange_weak(m, d, std::memory_order_relaxed))
+		{
+		}
+	}
+
 	// A's cpu_flag::again (mode 3: A is not the cpu thread): set by a handler that gave up at a stop; run_FIFO takes it
 	inline bool g_again = false;
 	inline bool take_again() { const bool a = g_again; g_again = false; return a; }

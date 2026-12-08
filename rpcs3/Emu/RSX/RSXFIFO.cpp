@@ -118,12 +118,20 @@ namespace rsx
 				}
 			}
 
+			// vanillad1: X548.3 T2 review finding 12: the pausing threads' wait from the request to B's ack (vd1_athread.h g_pause_wait)
+			auto& pw = vd1_at::g_pause_wait;
+			const u64 pw_n = pw.n.exchange(0, std::memory_order_relaxed);
+			const u64 pw_tsc = pw.tsc.exchange(0, std::memory_order_relaxed);
+			const u64 pw_max = pw.tsc_max.exchange(0, std::memory_order_relaxed);
+
 			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; A's stops: fences by cause:%s; wait steps: fence %llu, ring full %llu, reservation %llu, "
-				"fetch %llu, argument %llu, semaphore %llu, loop top %llu; pauses %llu; push-buffer appends %llu; handlers given up %llu",
+				"fetch %llu, argument %llu, semaphore %llu, loop top %llu; pauses %llu; push-buffer appends %llu; handlers given up %llu; "
+				"pauses asked %llu, the request to B's ack %.2f ms a second (worst %.3f ms)",
 				vd1_halves::g_mode, fences.empty() ? " none" : fences.c_str(), st.waits[vd1_at::wait_fence], st.waits[vd1_at::wait_ring],
 				st.waits[vd1_at::wait_resv], st.waits[vd1_at::wait_fetch], st.waits[vd1_at::wait_arg], st.waits[vd1_at::wait_sema],
 				st.waits[vd1_at::wait_loop], st.pauses,
-				st.push_appends, st.again);
+				st.push_appends, st.again,
+				pw_n, static_cast<f64>(pw_tsc) * ms_tick / secs, static_cast<f64>(pw_max) * ms_tick);
 			st = {};
 		}
 
