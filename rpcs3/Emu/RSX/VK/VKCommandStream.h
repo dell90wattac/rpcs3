@@ -83,4 +83,23 @@ namespace vk
 	void vd1_cs_help_drain();   // runs every queued submit on the calling thread (no-op when none is queued or running)
 	void vd1_cs_wake();         // wakes the submit worker (X527 CSREC=3: a chunk was published)
 	void vd1_cs_help_drain_try(); // X527 CSTRY: a poller's help-drain that never waits (live CSTRY; 0 = vd1_cs_help_drain)
+
+	// vanillad1: X548.3 (c) the flip hold (live SP81 = L us, 0 = off): a frame's present handed to the submit worker with a host
+	// target time; the worker presents at the target (VKCommandStream.cpp), the RSX thread goes on. One slot: the RSX thread
+	// empties it (vd1_hold_flush) before its next acquire or any swapchain change. The pairing of a picture with its own frame
+	// start and the clock map are in VKPresent.cpp (re/notes/X548.3/t2hold_builder.md).
+	using vd1_present_fn = VkResult (*)(void* swapchain, VkSemaphore wait, u32 image);
+
+	struct vd1_hold_outcome
+	{
+		bool any = false;      // a held present was in the slot
+		bool cut = false;      // its target had not come: presented by vd1_hold_flush, at once
+		VkResult result = VK_SUCCESS;
+		u64 done_us = 0;       // get_system_time() at its vkQueuePresentKHR
+	};
+
+	bool vd1_hold_post(vd1_present_fn fn, void* swapchain, VkSemaphore wait, u32 image, u64 target_us); // false: no worker, nothing posted
+	vd1_hold_outcome vd1_hold_flush();     // RSX thread: present a held one now if its target has not come; empties the slot
+	void vd1_hold_wait_until(u64 target_us); // the RSX thread's fallback (no worker): sleep, then yield to the target
+	void vd1_hold_sample_on_submit();      // VKPresent.cpp: the pairing's sampler, from queue_submit on the RSX thread (SP81 != 0)
 }
