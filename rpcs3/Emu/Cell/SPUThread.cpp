@@ -4431,6 +4431,8 @@ namespace vd1_jq
 		u32 ea[census_kinds];
 		u64 n[census_kinds], us[census_kinds], push[census_kinds];
 		u64 n_flush;
+		u64 seen;  // X549 build 2: this thread's last beat (census_fresh), us
+		u32 beats; // X549 build 2: hooked GETLLARs, every 32nd beats
 	};
 
 	static thread_local census_state t_c{};
@@ -4447,6 +4449,67 @@ namespace vd1_jq
 		const u64 w = s_cen_last_us.load();
 		const u64 start = std::max(from, w);
 		return to > start ? to - start : 0;
+	}
+
+	// X549 build 2: the census's first line after SP49 comes back (the Deck's part 7: idle 1,554,789.8 ms, "152 SPUs", in a
+	// 10.2-s line after about 300 s off). While SP49 (and SP50) are 0 nothing of the census runs, so a thread's stamps
+	// (t_take, t_close, t_idle) and its unflushed counts stay as they were when it went off, and the window start
+	// s_cen_last_us stays at the last line before. When it came back the threads booked their stretches from those stamps
+	// cut at the stale window start (the whole off stretch: census_span's cut only works with a fresh window), and the first
+	// flush printed a line over the whole off stretch; the others' bookings went into the next line. Now every thread beats
+	// (census_fresh: at every 32nd hooked GETLLAR, which runs for a SPURS thread also when it is kept out, and before every
+	// booking of a stamp): a thread silent for over 1 s drops its idle and kernel stamps and its unflushed counts (an open job
+	// counts on from the beat); the first beat after the census was silent on every thread for over 1 s starts a new window
+	// at that moment (the old one is not printed). While SP49 stays 1 neither happens as long as the SPU threads run (the
+	// event waits are bounded; a kept-out SPU GETLLARs every few hundred us); only after a stop of every SPU thread over 1 s
+	// (a pause, a load), whose booking X549.2 already called a fault of the old figure.
+	constexpr u64 census_silent_us = 1'000'000;
+	constexpr u64 census_beat_us = 50'000;
+	static atomic_t<u64> s_cen_beat_us{0};
+
+	static void census_fresh(u64 now)
+	{
+		if (now - t_c.seen > census_silent_us)
+		{
+			if (t_c.t_take)
+			{
+				t_c.t_take = now; // the job stays open (SP50 and SPUOUT test it), its length counts from here
+			}
+
+			t_c.t_close = 0;
+			t_c.t_idle = 0;
+			t_c.zero_reads = 0;
+
+			for (u32 i = 0; i < 11; i++)
+			{
+				t_c.c[i] = 0;
+			}
+
+			for (u32 i = 0; i < census_kinds; i++)
+			{
+				t_c.n[i] = 0;
+				t_c.us[i] = 0;
+				t_c.push[i] = 0;
+			}
+		}
+
+		if (now - t_c.seen < census_beat_us)
+		{
+			return;
+		}
+
+		t_c.seen = now;
+
+		// Only the first beat after a silence everywhere gets the old stamp (an exchange)
+		if (const u64 prev = s_cen_beat_us.exchange(now); now > prev && now - prev > census_silent_us)
+		{
+			s_cen_last_us.release(now); // first, so no flush prints the old window from here
+
+			for (auto& v : s_cen) v.release(0);
+			for (auto& v : s_cen_n) v.release(0);
+			for (auto& v : s_cen_us) v.release(0);
+			for (auto& v : s_cen_push) v.release(0);
+		}
 	}
 
 	// SP70 = SPUOUT (X549.2, the Deck's build 1): where a SPURS thread's time goes, above all while it holds no job. The
@@ -5510,6 +5573,7 @@ namespace vd1_jq
 	static void census_take(u32 pc)
 	{
 		const u64 now = get_system_time();
+		census_fresh(now); // X549 build 2: stamps from before a silence (SP49 off) are dropped first
 
 		if (t_c.t_take)
 		{
@@ -5549,6 +5613,7 @@ namespace vd1_jq
 		}
 
 		const u64 now = get_system_time();
+		census_fresh(now); // X549 build 2: an open job from before a silence counts from the beat (t_take stays non-zero)
 		const u64 us = now - t_c.t_take;
 		const u32 raw = spu._ref<u32>(ls_image_ea);
 		const u32 ea = raw ? raw : 1; // 0 marks a free slot
@@ -5601,7 +5666,13 @@ namespace vd1_jq
 
 			if (!t_c.t_idle && t_c.t_close)
 			{
-				t_c.t_idle = get_system_time();
+				const u64 now = get_system_time();
+				census_fresh(now); // X549 build 2: a stale t_close is dropped (then no idle stamp until the next job's end)
+
+				if (t_c.t_close)
+				{
+					t_c.t_idle = now;
+				}
 			}
 
 			// The line must go on printing while no job ends
@@ -5609,6 +5680,7 @@ namespace vd1_jq
 			{
 				// An idle stretch is booked as it grows, so a long one shows in the line it happens in
 				const u64 now = get_system_time();
+				census_fresh(now); // X549 build 2
 
 				if (t_c.t_idle)
 				{
@@ -7402,6 +7474,13 @@ namespace vd1_jq
 
 		// X527.16e: the diagnostics and the 10-s line (every hooked GETLLAR)
 		heartbeat(spu, pc);
+
+		// X549 build 2: the census's beat (every 32nd hooked GETLLAR with the census on, before the SPURS kernel's return
+		// below, so a kept-out SPU beats too)
+		if ((vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50)) && !(++t_c.beats & 31u))
+		{
+			census_fresh(get_system_time());
+		}
 
 		if (pc == ls_load_getllar)
 		{
