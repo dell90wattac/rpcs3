@@ -15,5 +15,5 @@
 // SPLIT AB 10s. SP62 and SP65 then do nothing, SP59 / SP41 keep only their pre-X548 lines (METHODTIME, SPLIT). The switches,
 // EXPWB and the split are untouched. Default 0 = today's exe.
 #ifndef VD1_NOINSTR
-#define VD1_NOINSTR 0
+#define VD1_NOINSTR 1
 #endif
