@@ -51,6 +51,8 @@
 //     Positions with position_stop (A stops or idles: GET and the label batch must reach the guest now) never fold.
 // - B's own syncs (sync_slow without a payload: cpu_wait's and loop_point's positions, the flip, a missed sync): a ticket only
 //   with marks pending or a clause; a carry alone builds nothing (A posts its stops' GET itself: position_stop records).
+//   Even when they build nothing they drain the stream first (folded records run before B's own work, as stock ordered
+//   them: a label batch flushed before a local task's submit).
 // - The payload's size is bounded (max_payload_words): a fixed buffer of that many words holds any payload (NV308A's burst
 //   included), no heap.
 // - New kind draw_flag (A changes in_begin_end with no begin / end post: the empty END, the invalid BEGIN): B sets its own

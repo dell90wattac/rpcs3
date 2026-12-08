@@ -30,16 +30,39 @@ namespace rsx
 	// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): A idles or waits: a position marker when B has something to do for it: GET
 	// to publish (a game waits for GET == PUT), or (with_label: an empty list or a self-jump, where stock flushes it, 'E') a
 	// label batch B may hold open (B decides whether one is open)
-	static void vd1_t1_idle_marker(bool with_label)
+	// vanillad1: X548.3 T2 cut: a stop (position_stop: B runs it now, a record: it reads no register), posted for GET only
+	// (get_due: the texture marks alone wait for the next ticket, they matter only at a draw); why: 'E' the empty list or a
+	// self-jump, 'W' the wait for a packet's argument (no label flush there, as stock)
+	static void vd1_t1_idle_marker(bool with_label, char why)
 	{
 		const bool label = with_label && vd1_ev::g_a.label_maybe;
-		if (label || vd1_ev::carry_due())
+		if (label || vd1_ev::get_due())
 		{
-			vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ label ? vd1_ev::position_label : 0u, 'E' });
+			vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ (label ? vd1_ev::position_label : 0u) | vd1_ev::position_stop, static_cast<u32>(why) });
 			if (label)
 			{
 				vd1_ev::g_a.label_maybe = false;
 			}
+		}
+	}
+
+	// vanillad1: X548.3 T2 cut (t1_review.md finding 6): A at a watched self-jump in mode 2. T1 posted the hook's event (a full
+	// ticket) at every spin; the hook (VKGSRender::vd1_sdsm_selfjump) acts only at a spin's first call (the timing's start;
+	// the retire with sdsm on) and at the call that finds the word changed (the release): the calls between only stamp a time
+	// nothing reads (m_vd1_sd_spin_last), and no label (the only writer of sdsm's state besides the hook) runs while A spins.
+	// So A posts at the watch's first spin and when the compared word changes: the hook sees every call that does anything.
+	// Only with sdsm's GPU path on (m_vd1_sdsm_on: set once in the backend's constructor, before any FIFO run; stock calls the
+	// hook only then). spinning = A's own read of the word, the value the event's B reads at once on one thread.
+	static void vd1_t1_selfjump(u32 ea, u32 cmp)
+	{
+		auto& a = vd1_ev::g_a;
+		const bool spinning = vm::read32(ea) == cmp;
+		if (a.sj_ea != ea || a.sj_cmp != cmp || a.sj_spinning != spinning)
+		{
+			a.sj_ea = ea;
+			a.sj_cmp = cmp;
+			a.sj_spinning = spinning;
+			vd1_s2::post(vd1_ticket::event::selfjump, vd1_ev::selfjump_t{ ea, cmp });
 		}
 	}
 
@@ -133,7 +156,7 @@ namespace rsx
 
 				if (vd1_ev::t1()) [[unlikely]]
 				{
-					vd1_t1_idle_marker(false); // vanillad1: X548.3 T1: A waits for the game's argument: GET to B first (stock: no label flush here)
+					vd1_t1_idle_marker(false, 'W'); // vanillad1: X548.3 T1: A waits for the game's argument: GET to B first (stock: no label flush here); T2 cut: a stop
 				}
 
 				// vanillad1: X548.1 instruments: waiting for a packet's argument to be put is an empty command list
@@ -459,8 +482,12 @@ namespace rsx
 						// vanillad1: sdsm on the GPU (X301.2): the backend times sdsm's self-jump and may finish the job here (it zeroes the block)
 						if (vd1_ev::t1()) [[unlikely]]
 						{
-							// vanillad1: X548.3 T1 (mode 2): B decides (sdsm's flag is B's) and runs the hook (vd1_ev::exec_selfjump)
-							vd1_s2::post(vd1_ticket::event::selfjump, vd1_ev::selfjump_t{ addr, m_memwatch_cmp });
+							// vanillad1: X548.3 T1 (mode 2): B runs the hook (vd1_ev::exec_selfjump); T2 cut: only with sdsm's GPU path
+							// on (a constant since the backend's constructor), at the watch's first spin and when the word changes
+							if (m_thread->m_vd1_sdsm_on)
+							{
+								vd1_t1_selfjump(addr, m_memwatch_cmp);
+							}
 						}
 						else if (m_thread->m_vd1_sdsm_on)
 						{
@@ -514,6 +541,7 @@ namespace rsx
 				s_spin_get = umax;
 				m_memwatch_addr = 0;
 				m_memwatch_cmp = 0;
+				vd1_ev::g_a.sj_ea = 0; // vanillad1: X548.3 T2 cut: the watch is over (mode 2's next watch posts its first spin; one store a watch's end in every mode)
 			}
 
 			if (!g_cfg.core.rsx_fifo_accuracy) [[ likely ]]
@@ -2039,7 +2067,7 @@ namespace rsx
 			{
 				if (vd1_ev::t1()) [[unlikely]]
 				{
-					vd1_t1_idle_marker(true); // vanillad1: X548.3 T1 (mode 2): GET and the label batch's flush to B (the stock flush above is skipped)
+					vd1_t1_idle_marker(true, 'E'); // vanillad1: X548.3 T1 (mode 2): GET and the label batch's flush to B (the stock flush above is skipped); T2 cut: a stop
 				}
 
 				// vanillad1: X548.1 instruments: the idle wait is open (sdsm's self-jump, another self-jump, or an empty list) until

@@ -154,7 +154,7 @@ namespace rsx
 			static void vd1_flush_fifo(context* ctx)
 			{
 				vd1_ev::a_publish(RSX(ctx)->fifo_ctrl->get_pos());
-				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ 0, 'F' });
+				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ vd1_ev::position_stop, 'F' }); // vanillad1: X548.3 T2 cut: a stop (stock's flush_fifo publishes GET here, before A waits or delays): a record, run now
 				RSX(ctx)->fifo_ctrl->invalidate_cache();
 			}
 

@@ -858,6 +858,8 @@ namespace rsx
 					const auto primitive_type = to_primitive_type(prim);
 					if (!primitive_type)
 					{
+						// vanillad1: X548.3 T2 cut: no begin for B here (stock calls none), but A's flag changes: B's follows it
+						vd1_s2::post(vd1_ticket::event::draw_flag, vd1_ev::draw_flag_t{ 1 });
 						RSX(ctx)->in_begin_end = true;
 
 						rsx_log.warning("Invalid NV4097_SET_BEGIN_END value: 0x%x", arg);
@@ -912,6 +914,10 @@ namespace rsx
 				}
 				else
 				{
+					// vanillad1: X548.3 T2 cut: the empty END (nothing to draw: stock calls no end), A's flag goes down: B's follows
+					// it (a record). In T1 B's flag stayed up here until the next drawn END: likely T1's 36 k differences a 10 s (begin
+					// posts outnumbered end posts by ~40 k a 10 s in T1's read)
+					vd1_s2::post(vd1_ticket::event::draw_flag, vd1_ev::draw_flag_t{ 0 });
 					RSX(ctx)->in_begin_end = false;
 				}
 
@@ -1215,5 +1221,11 @@ namespace rsx
 	{
 		RSX(ctx)->on_framebuffer_options_changed(p.reg);
 		RSX(ctx)->m_graphics_state |= rsx::pipeline_config_dirty;
+	}
+
+	// vanillad1: X548.3 T2 cut: B's own draw flag where A's changes with no begin / end (vd1_s2::g_b: B's state, vd1_split.h)
+	void vd1_ev::exec_draw_flag(context* /*ctx*/, const draw_flag_t& p)
+	{
+		vd1_s2::g_b.in_draw = p.in_draw != 0;
 	}
 }
