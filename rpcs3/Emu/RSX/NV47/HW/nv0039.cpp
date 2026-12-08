@@ -355,6 +355,12 @@ namespace rsx
 				p.dst_dma = REGS(ctx)->nv0039_output_location();
 
 				vd1_s2::post(vd1_ticket::event::transfer_0039, p);
+
+				// vanillad1: X548.3 T2 (mode 3): B's copy writes guest memory A could read next: A's stop at each (as NV3089's)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::fence('N', false);
+				}
 			}
 		}
 	}

@@ -374,6 +374,13 @@ namespace rsx
 
 				ensure(p.count <= vd1_ev::inline_308a_max_words); // vanillad1: X548.3 T2 cut: the payload's bound (vd1_ev::max_payload_words)
 				vd1_s2::post(vd1_ticket::event::inline_308a, p, fifo_span.data(), p.count);
+
+				// vanillad1: X548.3 T2 (mode 3): B writes the words into guest memory A could read next (the SPU jobs' start words,
+				// command memory): A's stop at each, the conservative form (s2_plan.md decision 5)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::fence('I', false);
+				}
 			}
 		}
 	}

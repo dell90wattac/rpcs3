@@ -7,6 +7,8 @@
 #include "Emu/system_config.h"
 #include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
 #include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
+// vanillad1: X548.3 T2: the stock handlers that run on A in mode 3 write and test the graphics-state flags through VD1_GS(ctx)
+// (vd1_events.h): A's own there, carried to B in stream order; the thread's member otherwise (one test of the mode)
 
 #define RSX(ctx) ctx->rsxthr
 #define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
@@ -21,7 +23,7 @@ namespace rsx
 		void set_shader_program_dirty(context* ctx, u32, u32)
 		{
 			RSX(ctx)->m_vd1_fpscan.by_set++; // vanillad1: start scan cap (X301.1)
-			RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_ucode_dirty;
+			VD1_GS(ctx) |= rsx::pipeline_state::fragment_program_ucode_dirty;
 		}
 
 		void set_transform_constant::decode_one([[maybe_unused]] context* ctx, u32 reg, u32 arg)
@@ -125,7 +127,7 @@ namespace rsx
 
 			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_slots(load + constant_id, (subreg + rcount + 3) / 4); // vanillad1: X548.3 S1
 
-			if (RSX(ctx)->m_graphics_state & rsx::pipeline_state::transform_constants_dirty)
+			if (VD1_GS(ctx) & rsx::pipeline_state::transform_constants_dirty)
 			{
 				// Minor optimization: don't compare values if we already know we need invalidation
 				copy_data_swap_u32(values, fifo_span.data(), rcount);
@@ -135,7 +137,7 @@ namespace rsx
 				if (copy_data_swap_u32_cmp(values, fifo_span.data(), rcount))
 				{
 					// Transform constants invalidation is expensive (~8k bytes per update)
-					RSX(ctx)->m_graphics_state |= rsx::pipeline_state::transform_constants_dirty;
+					VD1_GS(ctx) |= rsx::pipeline_state::transform_constants_dirty;
 				}
 			}
 
@@ -187,7 +189,7 @@ namespace rsx
 
 			pipeline_state to_set_dirty = rsx::pipeline_state::vertex_program_ucode_dirty;
 
-			if (rcount >= 4 && !RSX(ctx)->m_graphics_state.test(rsx::pipeline_state::vertex_program_ucode_dirty))
+			if (rcount >= 4 && !VD1_GS(ctx).test(rsx::pipeline_state::vertex_program_ucode_dirty))
 			{
 				// Assume clean
 				to_set_dirty = {};
@@ -214,7 +216,7 @@ namespace rsx
 				to_set_dirty = rsx::pipeline_state::vertex_program_ucode_dirty;
 			}
 
-			RSX(ctx)->m_graphics_state |= to_set_dirty;
+			VD1_GS(ctx) |= to_set_dirty;
 			REGS(ctx)->transform_program_load_set(load_pos + ((rcount + index % 4) / 4));
 			if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1: the program words and the load advance
 			{
@@ -238,18 +240,20 @@ namespace rsx
 			switch (reg)
 			{
 			case NV4097_SET_SURFACE_COLOR_TARGET:
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::pipeline_config_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::pipeline_config_dirty;
 				break;
 			case NV4097_SET_SURFACE_CLIP_VERTICAL:
 			case NV4097_SET_SURFACE_CLIP_HORIZONTAL:
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::vertex_state_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::vertex_state_dirty;
 				break;
 			default:
 				break;
 			}
 
-			RSX(ctx)->m_graphics_state.set(rtt_config_dirty);
-			RSX(ctx)->m_graphics_state.clear(rtt_config_contested);
+			VD1_GS(ctx).set(rtt_config_dirty);
+			// vanillad1: X548.3 T2 (mode 3): A clears its own (carried: B clears then sets, in stream order)
+			if (vd1_ev::a_gs_here()) [[unlikely]] vd1_ev::a_gs_clear(rtt_config_contested);
+			else RSX(ctx)->m_graphics_state.clear(rtt_config_contested);
 		}
 
 		void set_surface_format(context* ctx, u32 reg, u32 arg)
@@ -261,7 +265,7 @@ namespace rsx
 			}
 
 			// The important parameters have changed (format, type, antialias)
-			RSX(ctx)->m_graphics_state |= rsx::pipeline_state::pipeline_config_dirty;
+			VD1_GS(ctx) |= rsx::pipeline_state::pipeline_config_dirty;
 
 			// Check if we need to also update fragment state
 			const auto current = REGS(ctx)->decode<NV4097_SET_SURFACE_FORMAT>(arg);
@@ -270,25 +274,25 @@ namespace rsx
 			// Check for different ROP emulation
 			if (current.is_integer_color_format() != previous.is_integer_color_format())
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_state_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::fragment_program_state_dirty;
 			}
 
 			// If swizzle remap changed, we have to flag both the shader and the ROP parameters
 			if (current.is_remapped_format() != previous.is_remapped_format())
 			{
-				RSX(ctx)->m_graphics_state |=
+				VD1_GS(ctx) |=
 					rsx::pipeline_state::fragment_program_state_dirty |
 					rsx::pipeline_state::fragment_state_dirty;
 			}
 			// If we're still remapping outputs but the format changed, reload ROP params
 			else if ((current.is_remapped_format() && *current.color_fmt() != *previous.color_fmt()))
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_state_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::fragment_state_dirty;
 			}
 			// If antialias control has changed, also update ROP parameters
 			else if (*current.antialias() != *previous.antialias())
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_state_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::fragment_state_dirty;
 			}
 
 			set_surface_dirty_bit(ctx, reg, arg);
@@ -346,7 +350,7 @@ namespace rsx
 			}
 
 			// Reconfigure pipeline.
-			RSX(ctx)->m_graphics_state |= rsx::pipeline_config_dirty;
+			VD1_GS(ctx) |= rsx::pipeline_config_dirty;
 
 			// If we support A2C in hardware, leave the rest upto the hardware. The pipeline config should take care of it.
 			const auto& backend_config = RSX(ctx)->get_backend_config();
@@ -361,7 +365,7 @@ namespace rsx
 			const auto a2c_new = REGS(ctx)->decode<NV4097_SET_ANTI_ALIASING_CONTROL>(arg).msaa_alpha_to_coverage();
 			if (a2c_old != a2c_new)
 			{
-				RSX(ctx)->m_graphics_state |= rsx::fragment_program_state_dirty;
+				VD1_GS(ctx) |= rsx::fragment_program_state_dirty;
 			}
 		}
 
@@ -371,6 +375,7 @@ namespace rsx
 		{
 			if (RSX(ctx)->in_begin_end)
 			{
+				util::vd1_push_gate(); // vanillad1: X548.3 T2 (mode 3): the push buffers are B's too
 				RSX(ctx)->GRAPH_frontend().append_array_element(arg & 0xFFFF);
 				RSX(ctx)->GRAPH_frontend().append_array_element(arg >> 16);
 			}
@@ -379,7 +384,10 @@ namespace rsx
 		void set_array_element32(context* ctx, u32, u32 arg)
 		{
 			if (RSX(ctx)->in_begin_end)
+			{
+				util::vd1_push_gate(); // vanillad1: X548.3 T2 (mode 3): the push buffers are B's too
 				RSX(ctx)->GRAPH_frontend().append_array_element(arg);
+			}
 		}
 
 		void draw_arrays(context* ctx, u32 /*reg*/, u32 arg) // vanillad1: X548.3 S1 step 0: REGS(ctx) is the context's file now
@@ -409,7 +417,7 @@ namespace rsx
 		{
 			if (REGS(ctx)->registers[reg] != REGS(ctx)->latch)
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::vertex_program_ucode_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::vertex_program_ucode_dirty;
 			}
 		}
 
@@ -417,7 +425,7 @@ namespace rsx
 		{
 			if (REGS(ctx)->registers[reg] != REGS(ctx)->latch)
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_state::vertex_program_state_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_state::vertex_program_state_dirty;
 			}
 		}
 
@@ -578,7 +586,7 @@ namespace rsx
 
 			if (valid) [[ likely ]]
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_config_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_config_dirty;
 			}
 			else
 			{
@@ -596,7 +604,7 @@ namespace rsx
 			if (to_blend_equation(arg & 0xFFFF) &&
 				to_blend_equation((arg >> 16) & 0xFFFF)) [[ likely ]]
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_config_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_config_dirty;
 				return;
 			}
 
@@ -614,7 +622,7 @@ namespace rsx
 			if (to_blend_factor(arg & 0xFFFF) &&
 				to_blend_factor((arg >> 16) & 0xFFFF)) [[ likely ]]
 			{
-				RSX(ctx)->m_graphics_state |= rsx::pipeline_config_dirty;
+				VD1_GS(ctx) |= rsx::pipeline_config_dirty;
 				return;
 			}
 
@@ -725,7 +733,7 @@ namespace rsx
 
 			if (to_shading_mode(arg))
 			{
-				RSX(ctx)->m_graphics_state |= rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty;
+				VD1_GS(ctx) |= rsx::vertex_program_state_dirty | rsx::fragment_program_state_dirty;
 				return;
 			}
 
@@ -875,8 +883,12 @@ namespace rsx
 				// Check if we have immediate mode vertex data in a driver-local buffer
 				if (REGS(ctx)->current_draw_clause.command == rsx::draw_command::none)
 				{
-					const u32 push_buffer_vertices_count = RSX(ctx)->GRAPH_frontend().get_push_buffer_vertex_count();
-					const u32 push_buffer_index_count = RSX(ctx)->GRAPH_frontend().get_push_buffer_index_count();
+					// vanillad1: X548.3 T2 (mode 3): B clears the push buffers at its drawn END, which may not have run yet: the counts
+					// are A's own appends since its last drawn END (each clause's first append fenced: util::vd1_push_gate), else 0 as
+					// stock reads them after that clear
+					const bool vd1_push_read = !vd1_ev::t2() || vd1_ev::g_a.push_used;
+					const u32 push_buffer_vertices_count = vd1_push_read ? RSX(ctx)->GRAPH_frontend().get_push_buffer_vertex_count() : 0u;
+					const u32 push_buffer_index_count = vd1_push_read ? RSX(ctx)->GRAPH_frontend().get_push_buffer_index_count() : 0u;
 
 					// Need to set this flag since it overrides some register contents
 					REGS(ctx)->current_draw_clause.is_immediate_draw = true;
@@ -905,6 +917,7 @@ namespace rsx
 					// ticket carries the compiled clause); A: its own flag, then the clause's barriers replayed into A's file
 					vd1_s2::post(vd1_ticket::event::end, vd1_ev::end_t{ 0 });
 					RSX(ctx)->in_begin_end = false; // A's own flag at END (B's end clears the same member in T1)
+					vd1_ev::g_a.push_used = false; // vanillad1: X548.3 T2: B clears the push buffers at this END (its end())
 					vd1_s2::after_draw(ctx);
 
 					if (g_cfg.video.disable_video_output)
@@ -925,7 +938,13 @@ namespace rsx
 				{
 					RSX(ctx)->state -= cpu_flag::dbg_step;
 					RSX(ctx)->state += cpu_flag::dbg_pause;
-					RSX(ctx)->check_state();
+
+					// vanillad1: X548.3 T2 (mode 3): A is not the cpu thread: A parks at its loop top on dbg_pause (RSXFIFO.cpp),
+					// B in its own check_state
+					if (!vd1_ev::t2())
+					{
+						RSX(ctx)->check_state();
+					}
 				}
 			}
 

@@ -26,6 +26,11 @@ namespace rsx
 		void vd1_t1_fragment_texture_dirty_bit(rsx::context* ctx, u32 arg, u32 index);
 
 		void vd1_t1_vertex_texture_dirty_bit(rsx::context* ctx, u32 index);
+
+		// vanillad1: X548.3 T2 (mode 3, on A): before an append to the draw processor's push buffers (immediate mode), which B
+		// reads and clears at its drawn END: the first append since A's last drawn END post fences (B has run that END); counted.
+		// Nothing outside mode 3 (one test of the mode).
+		void vd1_push_gate();
 	}
 }
  
