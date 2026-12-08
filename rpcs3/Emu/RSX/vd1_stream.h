@@ -124,6 +124,17 @@ namespace rsx::vd1_stream
 		u64 timed = 0;         // tickets timed by parts
 		u64 tsc_part[pt_count]{};
 		u64 fresh = 0;         // begin tickets whose clause went as the two fresh words
+
+		// vanillad1: X548.3 T1 (mode 2, SP80=2): the executor (vd1_s2::execute; s2t_brief.md "Builder B" 5)
+		u64 payloads = 0;      // tickets with a payload section (posted events)
+		u64 payload_words = 0; // their payload words (struct + tail)
+		u64 carries = 0;       // tickets with A's carry (GET and the texture dirty marks)
+		u64 execs = 0;         // events B ran from a payload (vd1_ev::dispatch)
+		u64 exec_b = 0;        // events of B's own run from the ticket (abort_draw)
+		u64 exec_none = 0;     // a payload whose kind dispatch() does not know (a contract break: logged)
+		u64 tsc_exec = 0;      // the executor's time (outermost only: a nested ticket's time is inside its outer one)
+		u64 flag_checks = 0;   // B's own draw flag (vd1_s2::g_b) against A's in_begin_end at the FIFO loop's point
+		u64 flag_diffs = 0;
 	};
 
 	inline ring_t g_ring;
