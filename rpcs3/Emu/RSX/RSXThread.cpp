@@ -933,11 +933,9 @@ namespace rsx
 
 	void thread::begin()
 	{
-		if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1 (S1's event, mode 0); T1: mode 2's B draw flag (vd1_s2::g_b)
-		{
-			if (vd1_ev::t1()) vd1_s2::g_b.in_draw = true;
-			else vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin);
-		}
+		// vanillad1: X548.3 S1 (S1's event, mode 0: on_event returns at once in modes 1 and 2). T2 cut: mode 2's B draw flag is
+		// set by the executor from the begin event (vd1_s2::execute), no longer here
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::begin);
 
 		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (cond_render_ctrl.hw_cond_active)
@@ -987,11 +985,9 @@ namespace rsx
 
 	void thread::end()
 	{
-		if (vd1_ticket::g_on) [[unlikely]] // vanillad1: X548.3 S1 (S1's event, mode 0); T1: mode 2's B draw flag (vd1_s2::g_b)
-		{
-			if (vd1_ev::t1()) vd1_s2::g_b.in_draw = false;
-			else vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end);
-		}
+		// vanillad1: X548.3 S1 (S1's event, mode 0: on_event returns at once in modes 1 and 2). T2 cut: mode 2's B draw flag is
+		// cleared by the executor from the end / abort_draw event (vd1_s2::execute), no longer here
+		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::end);
 
 		auto& regs = rsx::back_regs(); // vanillad1: X548.3 S1 G2: the back half's register file
 		if (capture_current_frame)
@@ -1216,6 +1212,9 @@ namespace rsx
 	void thread::cpu_wait(bs_t<cpu_flag> old)
 	{
 		vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the local task below is back-half work (mode 1 only)
+		// vanillad1: X548.3 T2 cut: mode 2: the sync above builds no ticket for A's carry alone; the thread waits here, so a GET
+		// A recorded goes to the guest now (a stop record; one test with SP80=0)
+		vd1_s2::stop_get('C');
 
 		if (external_interrupt_lock)
 		{
@@ -1468,6 +1467,10 @@ namespace rsx
 			// Wait for external pause events
 			if (external_interrupt_lock)
 			{
+				// vanillad1: X548.3 T2 cut: mode 2: a GET A recorded goes to the guest before the thread pauses (t1_review.md finding
+				// 7's window: the pausing thread may read ctrl->get; a stop record, between two commands; nothing with SP80=0)
+				vd1_s2::stop_get('P');
+
 				{ rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); wait_pause(); } // vanillad1: X548.1 instruments
 
 				if (!rsx_thread_running)
@@ -4325,7 +4328,9 @@ namespace rsx
 		std::this_thread::sleep_for(2ms);
 		fifo_ctrl->abort();
 
-		if (std::exchange(in_begin_end, false) && !rsx::method_registers.current_draw_clause.empty())
+		// vanillad1: X548.3 T2 cut: A's flag read and cleared as stock's exchange did (vd1_was), so mode 2 can tell B's flag
+		const bool vd1_was = std::exchange(in_begin_end, false);
+		if (vd1_was && !rsx::method_registers.current_draw_clause.empty())
 		{
 			// vanillad1: X548.3 S2.1: the open clause goes to B (abort draw); the command side replays its barriers after
 			const u32 vd1_b = vd1_halves::g_mode;
@@ -4341,6 +4346,12 @@ namespace rsx
 				rsx::thread::end();
 			}
 			if (vd1_b) [[unlikely]] vd1_s2::after_draw(m_ctx);
+		}
+		else if (vd1_was && vd1_ev::t1()) [[unlikely]]
+		{
+			// vanillad1: X548.3 T2 cut: an open draw with an empty clause: A's flag went down with no draw for B (stock calls no
+			// end), so B's flag follows it by the draw_flag event, as A's empty END posts it (B's flag stayed up here in T1)
+			vd1_s2::post(vd1_ticket::event::draw_flag, vd1_ev::draw_flag_t{ 0 });
 		}
 
 		recovered_fifo_cmds_history.push({fifo_ctrl->last_cmd(), current_time});
