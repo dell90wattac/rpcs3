@@ -2846,6 +2846,10 @@ void VKGSRender::sync_hint(rsx::FIFO::interrupt_hint hint, rsx::reports::sync_hi
 
 void VKGSRender::do_local_task(rsx::FIFO::state state)
 {
+	// vanillad1: X548.3 T1: B's own work (every caller: on_task, cpu_wait, the acquire's wait, the exit): mode 2's net counts
+	// back-half reads outside B (vd1_halves.h; one load and branch otherwise)
+	const rsx::vd1_halves::b_scope vd1_bs;
+
 	// vanillad1: label safety (X421): bit 4, an open batch older than VANILLAD1_LABEL_MAX_US is written now
 	if (m_vd1_label_cb && (m_vd1_label_safe & 4) && get_system_time() - m_vd1_label_open_t >= vd1_label_max_us()) [[unlikely]]
 	{
