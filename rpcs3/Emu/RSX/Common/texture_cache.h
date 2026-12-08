@@ -13,6 +13,7 @@
 #include "surface_utils.h" // vanillad1: RCB range (P13): vd1_rcb_covers
 #include "vd1_texrepl.h" // vanillad1: X515.1 texture replacement
 #include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: RSXWAIT (the readback's address, the cache's lock)
+#include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 V1: VD1_NOINSTR
 #include "util/asm.hpp" // vanillad1: X548.3 S2 EXPWB: utils::pause
 
 #include <unordered_map>
@@ -258,6 +259,15 @@ namespace rsx
 			}
 		}
 
+#if VD1_NOINSTR
+		// vanillad1: X548.3 V1: the census split compiled out: a part scope is nothing (no gate read, no clock)
+		struct part_scope
+		{
+			explicit part_scope(u32) {}
+			part_scope(const part_scope&) = delete;
+			part_scope& operator=(const part_scope&) = delete;
+		};
+#else
 		struct part_scope
 		{
 			u64 t0 = 0;
@@ -288,6 +298,7 @@ namespace rsx
 			part_scope(const part_scope&) = delete;
 			part_scope& operator=(const part_scope&) = delete;
 		};
+#endif // VD1_NOINSTR
 	}
 
 	// vanillad1: fault fast path (X300.3): VANILLAD1_FAULT_FAST_WAIT_US=<n> (decimal, read once; default 1000, 0 = never wait):
@@ -1054,6 +1065,13 @@ namespace rsx
 		 * Variable declarations
 		 */
 
+#if VD1_NOINSTR
+		// vanillad1: X548.3 V1: the census compiled out: stock's plain lock. EXPWB's downgrade / upgrade are the lock's own.
+		shared_mutex m_cache_mutex;
+		using vd1_cache_mutex_t = shared_mutex;
+		void vd1_cache_downgrade() { m_cache_mutex.lock_downgrade(); }
+		bool vd1_cache_try_upgrade() { return m_cache_mutex.try_lock_upgrade(); }
+#else
 		// vanillad1: X548.3 build W: the lock notes its exclusive holder for RSXWAIT's census (SP62=1 only; shared holders not)
 		// vanillad1: X548.3 S2 census split: with SP62=1 a game thread's fault also times its own exclusive hold (vd1_xc held /
 		// released, thread-local, only while its tl_on is set); EXPWB turns its hold into a reader lock and back (vd1_downgrade,
@@ -1076,12 +1094,43 @@ namespace rsx
 			bool vd1_try_upgrade() { if (!m.try_lock_upgrade()) return false; if (rsx::vd1_wait::mode() == 1) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
 		};
 		vd1_census_mutex m_cache_mutex;
+		using vd1_cache_mutex_t = vd1_census_mutex; // vanillad1: X548.3 V1: the lock's type and EXPWB's two calls, either form
+		void vd1_cache_downgrade() { m_cache_mutex.vd1_downgrade(); }
+		bool vd1_cache_try_upgrade() { return m_cache_mutex.vd1_try_upgrade(); }
+#endif // VD1_NOINSTR
 
 		// vanillad1: RSX timers (P3): time the RSX thread blocked on m_cache_mutex (debug overlay only). A pre-wait:
 		// try the lock; only when it is taken, a timed lock / unlock, then the site locks as usual.
 		// vanillad1: X548.1 instruments: also with RSXWAIT (live SP62=1), booked there as a lock wait (an OS wait after a short spin)
 		void vd1_wait_cache_mutex(bool exclusive)
 		{
+#if VD1_NOINSTR
+			// vanillad1: X548.3 V1: stock's form (the profiler's own pre-wait; FRAME / RSXWAIT and the census compiled out)
+			auto* rsxthr = rsx::get_current_renderer();
+			if (!rsxthr || !rsxthr->profiling_enabled() || !rsxthr->is_current_thread()) [[likely]]
+			{
+				return;
+			}
+
+			if (exclusive ? m_cache_mutex.try_lock() : m_cache_mutex.try_lock_shared())
+			{
+				exclusive ? m_cache_mutex.unlock() : m_cache_mutex.unlock_shared();
+				return;
+			}
+
+			const u64 t0 = get_system_time();
+			if (exclusive)
+			{
+				m_cache_mutex.lock();
+				m_cache_mutex.unlock();
+			}
+			else
+			{
+				m_cache_mutex.lock_shared();
+				m_cache_mutex.unlock_shared();
+			}
+			rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0);
+#else
 			// vanillad1: X548.3 build W: timed whenever FRAME runs (SP62 != 2), so FRAME 5s carries the lock in play (was SP62=1 only)
 			const bool vd1_rw = rsx::vd1_wait::tl_rsx && rsx::vd1_wait::mode() != 2;
 			auto* rsxthr = rsx::get_current_renderer();
@@ -1113,6 +1162,7 @@ namespace rsx
 			}
 			if (vd1_census) rsx::vd1_wait::count_holder(vd1_h, utils::get_tsc() - vd1_c0); // vanillad1: X548.3 build W
 			if (rsxthr->profiling_enabled()) rsxthr->get_stats().vd1_cachewait += static_cast<s64>(get_system_time() - t0); // vanillad1: X548.1: the profiler's own
+#endif // VD1_NOINSTR
 		}
 		ranged_storage m_storage;
 		std::unordered_multimap<u32, std::pair<deferred_subresource, image_view_type>> m_temporary_subresource_cache;
@@ -2896,7 +2946,7 @@ namespace rsx
 		{
 			struct guard_t // unlocks what is held if anything below throws
 			{
-				vd1_census_mutex& m;
+				vd1_cache_mutex_t& m; // vanillad1: X548.3 V1: either lock form
 				u32 held = 2; // 2 exclusive, 1 reader
 				~guard_t() { if (held == 2) m.unlock(); else if (held == 1) m.unlock_shared(); }
 			};
@@ -2934,7 +2984,7 @@ namespace rsx
 			out.x_ticks = t1 - t0;
 
 			// B (reader): the pages open, rw first, then ro, as unprotect_set
-			m_cache_mutex.vd1_downgrade();
+			vd1_cache_downgrade(); // vanillad1: X548.3 V1: either lock form
 			guard.held = 1;
 			{
 				const vd1_xc::part_scope vd1_xps(vd1_xc::p_shared_protect);
@@ -2946,7 +2996,7 @@ namespace rsx
 			out.p_ticks = t2 - t1;
 
 			// C (exclusive, once the other readers have left; never the blocking upgrade, which may queue behind a writer)
-			for (u32 i = 0; !m_cache_mutex.vd1_try_upgrade(); i++)
+			for (u32 i = 0; !vd1_cache_try_upgrade(); i++) // vanillad1: X548.3 V1: either lock form
 			{
 				if (i < 256)
 				{

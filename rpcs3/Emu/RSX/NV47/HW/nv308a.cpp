@@ -9,6 +9,7 @@
 #include "util/sysinfo.hpp"
 #include "util/tsc.hpp"
 #include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
+#include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 V1: VD1_NOINSTR
 
 // vanillad1 (X531, SP55): an inline word has landed in main memory: SPUs asleep on a held job look again (SPUThread.cpp)
 void vd1_jq_wake();
@@ -94,7 +95,8 @@ namespace rsx
 		void color::impl(context* ctx, u32 reg, u32)
 		{
 			vd1_s2::sync(vd1_ticket::event::inline_308a); // vanillad1: X548.3 S2.1: a sync point (our lighting / sdsm hooks and the copy are B's)
-			const bool vd1_t = vd1::live(vd1::lf::SP59) != 0; // vanillad1: X548.3 NV308A 10s
+			// vanillad1: X548.3 NV308A 10s; V1: VD1_NOINSTR makes it the constant false (no live read; every timer below folds away)
+			const bool vd1_t = !VD1_NOINSTR && vd1::live(vd1::lf::SP59) != 0;
 			vd1_c308a_call vd1_call(vd1_t);
 			auto vd1_mark = [&](u64& acc, u64 t0) { if (vd1_t) acc += utils::get_tsc() - t0; };
 
@@ -211,7 +213,9 @@ namespace rsx
 					// May overlap
 					if (vd1_t) vd1_in_copy = true; // vanillad1: X548.3
 					std::memmove(dst, src, data_length);
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: NV308A 10s compiled out
 					vd1_in_copy = false;
+#endif
 					vd1_mark(s_vd1_c308a.t_copy, vd1_tc);
 
 					// vanillad1 (X531, SP55): the lighting ready word and sdsm's label are such single words: the SPU jobs
@@ -228,7 +232,9 @@ namespace rsx
 					// Never overlaps
 					if (vd1_t) vd1_in_copy = true; // vanillad1: X548.3
 					std::memcpy(dst, src, data_length);
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: NV308A 10s compiled out
 					vd1_in_copy = false;
+#endif
 					vd1_mark(s_vd1_c308a.t_copy, vd1_tc);
 				}
 

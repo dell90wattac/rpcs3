@@ -38,6 +38,7 @@
 #include <unordered_set>
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
 #include "vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME 5s, RSXWAIT 10s (SP62)
+#include "vd1_build.h" // vanillad1: X548.3 V1: VD1_NOINSTR
 #include "Common/vd1_textime.h" // vanillad1: X548.1 instruments: TEXTIME 10s (SP65)
 #include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 #include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80), its sync points and the stream
@@ -839,6 +840,7 @@ namespace rsx
 	{
 		g_access_violation_handler = [this](u32 address, bool is_writing)
 		{
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: NV308A 10s compiled out
 			if (rsx::nv308a::vd1_in_copy) [[unlikely]] // vanillad1: X548.3 NV308A 10s: a fault inside the inline image copy
 			{
 				const u64 t0 = utils::get_tsc();
@@ -846,6 +848,7 @@ namespace rsx
 				rsx::nv308a::vd1_fault(utils::get_tsc() - t0);
 				return r;
 			}
+#endif
 			return on_access_violation(address, is_writing);
 		};
 
@@ -1201,7 +1204,9 @@ namespace rsx
 
 	void thread::on_task()
 	{
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: FRAME / RSXWAIT / TEXTIME compiled out
 		rsx::vd1_wait::tl_rsx = true; // vanillad1: X548.1 instruments: FRAME / RSXWAIT / TEXTIME count on this thread only
+#endif
 
 		g_tls_log_prefix = []
 		{

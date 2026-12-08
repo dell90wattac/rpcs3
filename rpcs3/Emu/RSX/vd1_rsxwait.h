@@ -31,6 +31,9 @@
 #include "Emu/vd1_live.h"
 #include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 s2b part c: VD1_NOSPLIT compiles FRAME 5s / RSXWAIT out
 
+// vanillad1: X548.3 V1: FRAME 5s / RSXWAIT (and the census' holder note) compiled out by VD1_NOSPLIT or by VD1_NOINSTR
+#define VD1_WAIT_OFF (VD1_NOSPLIT || VD1_NOINSTR)
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -121,7 +124,7 @@ namespace rsx::vd1_wait
 	struct site_tag
 	{
 		const char* prev;
-#if VD1_NOSPLIT // vanillad1: X548.3 s2b part c: the census compiled out with RSXWAIT
+#if VD1_WAIT_OFF // vanillad1: X548.3 s2b part c: the census compiled out with RSXWAIT
 		explicit site_tag(const char*) : prev(nullptr) {}
 #else
 		explicit site_tag(const char* s) : prev(tl_lock_site) { tl_lock_site = s; }
@@ -153,7 +156,7 @@ namespace rsx::vd1_wait
 	// vanillad1: X548.3 s2b: the lock's unlock test (a holder was noted: SP62=1); false with VD1_NOSPLIT
 	inline bool holder_noted()
 	{
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		return false;
 #else
 		return g_cache_holder.name[0] != 0;
@@ -337,7 +340,7 @@ namespace rsx::vd1_wait
 
 	inline u32 mode()
 	{
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		return 2; // vanillad1: X548.3 s2b part c: "nothing" as a constant: FRAME 5s and RSXWAIT compiled out (SP62 does nothing)
 #else
 		return vd1::live(vd1::lf::SP62);
@@ -352,7 +355,9 @@ namespace rsx::vd1_wait
 
 	inline void refresh_xc()
 	{
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: the census split compiled out: the gate stays off, no live read a flip
 		g_xc_on.store(mode() == 1 || vd1::live(vd1::lf::EXPWB) != 0, std::memory_order_relaxed);
+#endif
 	}
 
 	inline u64 clk()
@@ -419,7 +424,7 @@ namespace rsx::vd1_wait
 
 	inline bool push(u8 k, u8 site, u8 how, u32 addr)
 	{
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		return false; // vanillad1: X548.3 s2b part c
 #endif
 		if (!tl_rsx || mode() == 2)
@@ -472,7 +477,7 @@ namespace rsx::vd1_wait
 	struct card_scope
 	{
 		bool on;
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		card_scope(u8, u8) : on(false) {} // vanillad1: X548.3 s2b part c
 #else
 		card_scope(u8 dflt, u8 how)
@@ -488,7 +493,7 @@ namespace rsx::vd1_wait
 	struct tag
 	{
 		bool set;
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		tag(u8, u32 = 0) : set(false) {} // vanillad1: X548.3 s2b part c
 #else
 		tag(u8 site, u32 addr = 0) : set(tl_rsx && tl_site == 0xff)
@@ -516,7 +521,7 @@ namespace rsx::vd1_wait
 	// run_FIFO's FIFO_EMPTY: the idle wait of this kind at this address is open (switched if another was)
 	inline void idle([[maybe_unused]] u8 k, [[maybe_unused]] u32 addr)
 	{
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		return; // vanillad1: X548.3 s2b part c
 #endif
 		auto& s = g_state;
@@ -543,7 +548,7 @@ namespace rsx::vd1_wait
 	// run_FIFO, before a method is dispatched after an idle stretch
 	inline void idle_end()
 	{
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		return; // vanillad1: X548.3 s2b part c
 #endif
 		auto& s = g_state;
@@ -562,7 +567,7 @@ namespace rsx::vd1_wait
 	struct local_scope
 	{
 		bool on;
-		local_scope() : on(!VD1_NOSPLIT && g_state.idle_open && push(k_local, 0, m_spin, 0)) {} // vanillad1: s2b part c: off
+		local_scope() : on(!VD1_WAIT_OFF && g_state.idle_open && push(k_local, 0, m_spin, 0)) {} // vanillad1: s2b part c: off
 		~local_scope() { if (on) pop(); }
 		local_scope(const local_scope&) = delete;
 		local_scope& operator=(const local_scope&) = delete;
@@ -660,7 +665,7 @@ namespace rsx::vd1_wait
 	// thread::flip for a guest flip (info.emu_flip), on the RSX thread: the flip-to-flip time, the 5-s and 10-s lines
 	inline void on_flip()
 	{
-#if VD1_NOSPLIT
+#if VD1_WAIT_OFF
 		return; // vanillad1: X548.3 s2b part c: FRAME 5s compiled out
 #endif
 		auto& s = g_state;

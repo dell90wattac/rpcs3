@@ -16,6 +16,7 @@
 #include "vd1_shadow_scaled.h" // vanillad1: X515.2
 #include "vd1_vxenv.h" // vanillad1: X536 build 2 geometry (SP63)
 #include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME / RSXWAIT (the card's call sites)
+#include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 V1: VD1_NOINSTR
 
 #include "vkutils/buffer_object.h"
 #include "vkutils/scratch.h"
@@ -1199,6 +1200,8 @@ namespace vd1_xcl
 {
 	enum path : u32 { xp_classify, xp_fast, xp_stock, xp_stock_tcw, xp_expwb, xp_other, xp_count };
 
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: the census table compiled out (the path names stay: the fault's marks)
+
 	struct page_t
 	{
 		u32 page;
@@ -1365,8 +1368,16 @@ namespace vd1_xcl
 			rsx_log.notice("vanillad1: RSXWAIT 10s holders: other threads: %u faults, exclusive hold %.2f ms a second", other_n, per_s(other_hold));
 		}
 	}
+#endif // VD1_NOINSTR
 }
 
+#if VD1_NOINSTR
+// vanillad1: X548.3 V1: the census compiled out: the fault's path marks only (dead stores, nothing reads them)
+struct vd1_xc_fault_t
+{
+	u32 path = vd1_xcl::xp_classify;
+};
+#else
 // vanillad1: X548.3 S2 a game thread's fault as a holder of the cache lock: tl_on (rsx::vd1_xc) for the fault's length (the census
 // split with SP62=1, EXPWB's timing with EXPWB on); at its end the numbers go to vd1_xcl's table (SP62=1). on = false: nothing
 struct vd1_xc_fault_t
@@ -1412,6 +1423,7 @@ struct vd1_xc_fault_t
 	vd1_xc_fault_t(const vd1_xc_fault_t&) = delete;
 	vd1_xc_fault_t& operator=(const vd1_xc_fault_t&) = delete;
 };
+#endif // VD1_NOINSTR
 
 // vanillad1: X548.3 S2 EXPWB (live): the counters of vk::texture_cache::vd1_expwb_flush_all (any game thread's fault), logged by the
 // RSX thread every 10 s (do_local_task): "vanillad1: EXPWB 10s: ..." while EXPWB is on or a counter moved
@@ -1514,7 +1526,11 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
 	rsx::vd1_wait::site_tag vd1_st("fault"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 	// vanillad1: X548.3 S2: a game thread's fault books its holds of the cache lock (census split SP62=1, EXPWB's timing)
+#if VD1_NOINSTR
+	vd1_xc_fault_t vd1_xc; // vanillad1: X548.3 V1: the census compiled out (no gate read, nothing booked)
+#else
 	vd1_xc_fault_t vd1_xc(address, is_writing, rsx::vd1_wait::g_xc_on.load(std::memory_order_relaxed) && !is_current_thread()); // s2b: the gate (SP62=1 or EXPWB, at the flip)
+#endif
 	// vanillad1: fault stats (X300.3): VANILLAD1_FAULT_STATS (vd1_fault above), the time from here to each return
 	const bool vd1_stats = rsx::vd1_fault_stats_secs() != 0;
 	const u64 vd1_t0 = vd1_stats ? utils::get_tsc() : 0;
@@ -1695,7 +1711,9 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 
 			std::lock_guard lock(m_flush_queue_mutex);
 
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: compiled out with RSXWAIT
 			rsx::vd1_wait::g_flush_addr.store(address, std::memory_order_relaxed); // vanillad1: X548.1 instruments: RSXWAIT's address
+#endif
 			m_flush_requests.post(false);
 			m_eng_interrupt_mask |= rsx::backend_interrupt;
 			has_queue_ref = true;
@@ -2992,7 +3010,9 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 
 	const u64 vd1_now_us = get_system_time(); // vanillad1: X548.3 s2b: one clock read for the three 10-s lines (S2 added two)
 	vd1_tcw::log(vd1_now_us); // vanillad1: X527.14 TCWAIT: its 10-s line
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: the census compiled out
 	vd1_xcl::log(vd1_now_us); // vanillad1: X548.3 S2 census split: "RSXWAIT 10s holders" (SP62=1)
+#endif
 	vd1_expwb::log(vd1_now_us); // vanillad1: X548.3 S2 EXPWB: its 10-s line
 
 	// vanillad1: X527.14b HOVER (live SP2): its 10-s line (vk::vd1_hover, VKRenderTargets.h)
@@ -3074,12 +3094,16 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 			flush_command_queue();
 
 			m_flush_requests.clear_pending_flag();
+#if VD1_NOINSTR
+			m_flush_requests.consumer_wait(); // vanillad1: X548.3 V1: stock's form (FRAME / RSXWAIT compiled out)
+#else
 			{
 				// vanillad1: X548.1 instruments: the requesting threads' readbacks (their card waits and copies), by the last fault address
 				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_card, rsx::vd1_wait::cs_flush_service, rsx::vd1_wait::m_spin,
 					rsx::vd1_wait::g_flush_addr.load(std::memory_order_relaxed));
 				m_flush_requests.consumer_wait();
 			}
+#endif
 			m_flush_queue_mutex.unlock();
 		}
 	}
@@ -7150,7 +7174,9 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	const u32 tile_ea = vd1_sd_be32(P + 0x248), abort_ea = vd1_sd_be32(P + 0x24c), claim_ea = vd1_sd_be32(P + 0x254);
 	const u32 wait_ea = vd1_sd_be32(P + 0x25c);
 	m_vd1_sd.wait_ea = wait_ea;   // the stats time the SPUs' frames too
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: compiled out with FRAME / RSXWAIT
 	m_vd1_sdsm_wait_ea = wait_ea; // vanillad1: X548.1 instruments: FRAME / RSXWAIT book the FIFO's spin there as sdsm's
+#endif
 	m_vd1_sd.state = 2;
 
 	// vanillad1: X527 SDPRE (live, with the SPUs doing the job: VANILLAD1_GPU_SDSM=stats): the six SPU instances read the depth

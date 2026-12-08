@@ -13,6 +13,7 @@
 #include "gcm_printing.h" // vanillad1: X527.17d MCOUNT (method names)
 #include "vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 #include "vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME 5s, RSXWAIT 10s (SP62)
+#include "vd1_build.h" // vanillad1: X548.3 V1: VD1_NOINSTR
 
 #include "util/asm.hpp"
 
@@ -400,7 +401,9 @@ namespace rsx
 							if (now - s_spin_since < 2'000'000 || put == m_memwatch_addr || put - m_memwatch_addr - 1 < 0x200u || vm::read32(addr + 4) != 0)
 							{
 								// Still spinning in place
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: compiled out with FRAME / RSXWAIT
 								m_vd1_spin_ea = addr; // vanillad1: X548.1 instruments: run_FIFO books the spin to this self-jump
+#endif
 								data.reg = FIFO_EMPTY;
 								return;
 							}
@@ -1717,6 +1720,7 @@ namespace rsx
 			static_cast<f64>(c.acquires) / secs, static_cast<f64>(c.releases) / secs, static_cast<f64>(c.references) / secs,
 			static_cast<f64>(c.reports) / secs, static_cast<f64>(c.transfers) / secs, static_cast<f64>(c.flips) / secs, c.queue_words, c.queue_differ);
 
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: SPLIT AB compiled out (SP41's own SPLIT line stays)
 		// vanillad1: X548.3 SPLIT AB: the same window as the two halves of the split would carve it (inline today)
 		{
 			const f64 b_others = ms(c.b_other_tsc_sampled) * 8.;
@@ -1726,6 +1730,7 @@ namespace rsx
 				vd1::live(vd1::lf::SP41), fetch + (others - b_others), fetch, others - b_others, ms(c.end_tsc) + b_others, ms(c.end_tsc), b_others);
 			c.b_other_tsc_sampled = 0;
 		}
+#endif // VD1_NOINSTR
 
 		vd1_mtime_log(secs, ms_per_tick); // vanillad1: X535 METHODTIME (SP59): empty unless SP59 was on in the window
 
@@ -1734,6 +1739,7 @@ namespace rsx
 		c.last_log_us = now;
 	}
 
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: SPLIT AB compiled out
 	// vanillad1: X548.3 SPLIT AB (with SP41): a handler the split's back half runs, by split.md's order rule and its ownership:
 	// clears, transfers (NV3089, NV0039), the inline image words (NV308A), labels and reports, references, flips. In inline
 	// mode (today) A = fetch and parse + every other handler, B = the draw's begin / end + these.
@@ -1753,6 +1759,7 @@ namespace rsx
 			return (reg >= NV308A_COLOR && reg < NV308A_COLOR + 0x700) || (reg >= GCM_DRIVER_QUEUE && reg < GCM_DRIVER_QUEUE + 8);
 		}
 	}
+#endif // VD1_NOINSTR
 
 	void thread::run_FIFO()
 	{
@@ -1932,6 +1939,7 @@ namespace rsx
 			}
 			case FIFO::FIFO_EMPTY:
 			{
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: compiled out with FRAME / RSXWAIT
 				// vanillad1: X548.1 instruments: the idle wait is open (sdsm's self-jump, another self-jump, or an empty list) until
 				// the next method is dispatched (the state block below)
 				if (const u32 vd1_ea = fifo_ctrl->vd1_spin_ea())
@@ -1942,6 +1950,7 @@ namespace rsx
 				{
 					rsx::vd1_wait::idle(rsx::vd1_wait::k_empty, 0);
 				}
+#endif
 
 				if (performance_counters.state == FIFO::state::running)
 				{
@@ -2449,7 +2458,9 @@ namespace rsx
 						{
 							c.other_tsc_sampled += d;
 							c.sampled_words++;
+#if !VD1_NOINSTR // vanillad1: X548.3 V1: SPLIT AB compiled out
 							if (vd1_split_b_method(reg)) c.b_other_tsc_sampled += d; // vanillad1: X548.3 SPLIT AB
+#endif
 							if (vd1_mtime_on) [[unlikely]] // vanillad1: X535 METHODTIME (SP59)
 							{
 								auto& mt = vd1_mtime();

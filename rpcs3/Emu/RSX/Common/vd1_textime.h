@@ -25,6 +25,7 @@
 #include "util/logs.hpp"
 #include "Emu/vd1_live.h"
 #include "Emu/RSX/vd1_rsxwait.h"
+#include "Emu/RSX/vd1_build.h" // vanillad1: X548.3 V1: VD1_NOINSTR
 
 #include <algorithm>
 #include <unordered_set>
@@ -65,7 +66,11 @@ namespace rsx::vd1_textime
 
 	inline bool on()
 	{
+#if VD1_NOINSTR // vanillad1: X548.3 V1: TEXTIME compiled out: every site's clock and count folds away (SP65 does nothing)
+		return false;
+#else
 		return vd1::live(vd1::lf::SP65) != 0 && vd1_wait::tl_rsx;
+#endif
 	}
 
 	// The TSC when on, else 0 (nothing timed)
@@ -192,6 +197,9 @@ namespace rsx::vd1_textime
 	// thread::flip (guest flips, the RSX thread): the 10-s line while SP65 is on
 	inline void on_flip()
 	{
+#if VD1_NOINSTR
+		return; // vanillad1: X548.3 V1: TEXTIME compiled out
+#endif
 		auto& c = g_ctr;
 		const bool now_on = on();
 		if (now_on != c.on)
