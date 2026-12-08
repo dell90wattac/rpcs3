@@ -158,6 +158,9 @@ namespace
 			u32 unpaired = 0;       // no own start: sampler not ready, an id off the ring, a map that disagreed, not a WSI swapchain
 			u64 wait_sum = 0;       // held: how far the present moved past the moment it was ready (us)
 			u64 wait_max = 0;
+			u32 call_n = 0;         // the worker's vkQueuePresentKHR calls, timed (a blocking driver shows here)
+			u64 call_sum = 0;
+			u64 call_max = 0;
 			u32 newer[4]{};         // the own start was the newest start / 1 / 2 / 3+ older
 			u32 o0_moves = 0;
 			u32 n = 0;              // start -> present samples
@@ -224,12 +227,12 @@ namespace
 
 			rsx_log.notice("vanillad1: PRESENT 10s: SP81=%u: held %u (mean %llu / max %llu wait us), late %u (past L), start->present p50 %.1f / p90 %.1f / max %.1f ms; "
 				"present intervals %u: within 1 / 2.1 ms of %.3f ms %.1f / %.1f %%, p99 %.1f ms; "
-				"held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
+				"worker present call mean %llu / max %llu us (%u); held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
 				L, s.held, s.held ? s.wait_sum / s.held : 0ull, s.wait_max, s.late,
 				percentile_ms(s.hist, s.n, 0.5), percentile_ms(s.hist, s.n, 0.9), s.sp_max / 1000.,
 				s.iv_n, s_pair.period / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
 				percentile_ms(s.iv_hist, s.iv_n, 0.99),
-				s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
+				s.call_n ? s.call_sum / s.call_n : 0ull, s.call_max, s.call_n, s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
 
 			const u64 last_present = s.last_present;
 			s = {};
@@ -414,6 +417,12 @@ namespace
 			s.cut += o.cut;
 			s.wait_sum += wait;
 			s.wait_max = std::max(s.wait_max, wait);
+			if (o.by_worker)
+			{
+				s.call_n++;
+				s.call_sum += o.call_us;
+				s.call_max = std::max(s.call_max, o.call_us);
+			}
 			on_present(o.done_us, h.own_start_us);
 		}
 	}
@@ -584,7 +593,13 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 				vd1_fh::s_stats.last_present = 0;
 			}
 			else if (vd1_fh::harvest(vk::vd1_hold_flush()); // the slot is empty here (the flip's top emptied it); kept as the guard
-				vk::vd1_hold_post(vd1_fh::present_thunk, m_swapchain.get(), ctx->present_wait_semaphore, ctx->present_image, vd1_target))
+				vk::vd1_hold_post(vd1_fh::present_thunk, m_swapchain.get(), ctx->present_wait_semaphore, ctx->present_image, vd1_target,
+					[&]() // the present queue is one vkQueueSubmit also uses: the worker presents under the submit lock (review H3)
+					{
+						const auto& vd1_dev = m_swapchain->get_device();
+						const VkQueue vd1_pq = vd1_dev.get_present_queue();
+						return vd1_pq == vd1_dev.get_graphics_queue() || vd1_pq == vd1_dev.get_transfer_queue();
+					}()))
 			{
 				vd1_fh::s_posted = { true, vd1_own, vd1_now };
 				ctx->present_image = -1; // as after a present: the slot carries the image and the semaphore by value

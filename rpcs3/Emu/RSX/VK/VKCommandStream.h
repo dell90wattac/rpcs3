@@ -96,9 +96,12 @@ namespace vk
 		bool cut = false;      // its target had not come: presented by vd1_hold_flush, at once
 		VkResult result = VK_SUCCESS;
 		u64 done_us = 0;       // get_system_time() at its vkQueuePresentKHR
+		u64 call_us = 0;       // how long the vkQueuePresentKHR call itself took
+		bool by_worker = false; // made by the worker (else by vd1_hold_flush on the RSX thread)
 	};
 
-	bool vd1_hold_post(vd1_present_fn fn, void* swapchain, VkSemaphore wait, u32 image, u64 target_us); // false: no worker, nothing posted
+	// false: no worker, nothing posted. shares_submit_queue: the present queue is a queue vkQueueSubmit uses (graphics or transfer)
+	bool vd1_hold_post(vd1_present_fn fn, void* swapchain, VkSemaphore wait, u32 image, u64 target_us, bool shares_submit_queue);
 	vd1_hold_outcome vd1_hold_flush();     // RSX thread: present a held one now if its target has not come; empties the slot
 	void vd1_hold_sample_on_submit();      // VKPresent.cpp: the pairing's sampler, from queue_submit on the RSX thread (SP81 != 0)
 }

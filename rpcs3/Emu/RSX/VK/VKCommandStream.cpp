@@ -112,18 +112,26 @@ namespace vk
 		static bool s_done = false;
 		static VkResult s_result = VK_SUCCESS;
 		static u64 s_done_us = 0;
+		static u64 s_call_us = 0;
+		static bool s_by_worker = false;
+		static bool s_shared = true;   // the present queue is one vkQueueSubmit uses
 
 		// The last stretch before a target is yielded through, not slept (a timed wait can overshoot by about half a ms on Windows)
 		static constexpr u64 spin_us = 700;
 
-		// The caller holds s_mtx and s_target != 0. vkQueuePresentKHR under the submit lock: every vkQueueSubmit takes it
-		// (queue_submit_impl), so the queue is used by one thread at a time (stock's present on the RSX thread takes none)
-		static void present_locked()
+		// The caller holds s_mtx and s_target != 0. Queue external sync (review H3): a present queue that vkQueueSubmit also uses
+		// (graphics or transfer) is used under the submit lock, which every vkQueueSubmit takes (queue_submit_impl); a present
+		// queue of its own is used only by presents, and s_mtx is that queue's lock: held presents run under it one at a time,
+		// and the RSX thread's own (unheld) present never overlaps one, as the slot is emptied before it. The call is timed: a
+		// driver that blocks in vkQueuePresentKHR shows on the PRESENT line
+		static void present_locked(bool by_worker)
 		{
-			acquire_global_submit_lock();
+			if (s_shared) acquire_global_submit_lock();
 			s_done_us = get_system_time(); // the moment the present is made (the stock path's numbers are taken the same way)
 			s_result = s_fn(s_sc, s_sem, s_image);
-			release_global_submit_lock();
+			s_call_us = get_system_time() - s_done_us;
+			if (s_shared) release_global_submit_lock();
+			s_by_worker = by_worker;
 			s_done = true;
 			s_target.store(0);
 		}
@@ -144,7 +152,7 @@ namespace vk
 				return;
 			}
 
-			present_locked();
+			present_locked(true);
 		}
 	}
 
@@ -301,7 +309,7 @@ namespace vk
 	}
 
 	// vanillad1: X548.3 (c) the flip hold (SP81), VKCommandStream.h
-	bool vd1_hold_post(vd1_present_fn fn, void* swapchain, VkSemaphore wait, u32 image, u64 target_us)
+	bool vd1_hold_post(vd1_present_fn fn, void* swapchain, VkSemaphore wait, u32 image, u64 target_us, bool shares_submit_queue)
 	{
 		if (!vd1_cs::s_running || !target_us)
 		{
@@ -323,6 +331,9 @@ namespace vk
 			vd1_hold::s_done = false;
 			vd1_hold::s_result = VK_SUCCESS;
 			vd1_hold::s_done_us = 0;
+			vd1_hold::s_call_us = 0;
+			vd1_hold::s_by_worker = false;
+			vd1_hold::s_shared = shares_submit_queue;
 			vd1_hold::s_pending.store(1);
 			vd1_hold::s_target.store(target_us);
 		}
@@ -345,7 +356,7 @@ namespace vk
 		{
 			// Still held (its target has not come, or the worker has not woken yet): presented here, at once, before the caller's acquire
 			out.cut = get_system_time() < target;
-			vd1_hold::present_locked();
+			vd1_hold::present_locked(false);
 		}
 
 		if (vd1_hold::s_done)
@@ -353,6 +364,8 @@ namespace vk
 			out.any = true;
 			out.result = vd1_hold::s_result;
 			out.done_us = vd1_hold::s_done_us;
+			out.call_us = vd1_hold::s_call_us;
+			out.by_worker = vd1_hold::s_by_worker;
 		}
 
 		// Else the worker dropped it on its way out: nothing was presented
