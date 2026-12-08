@@ -408,7 +408,7 @@ namespace
 			if (!o.any)
 			{
 				s_stats.last_present = 0;
-				return; // dropped by a stopping worker
+				return; // nothing was presented (not reached since review H4)
 			}
 
 			auto& s = s_stats;

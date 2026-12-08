@@ -11,7 +11,6 @@
 #include "Emu/Cell/timers.hpp" // vanillad1: X527 C1 (get_system_time)
 #include "Emu/RSX/vd1_rsx_split.h" // vanillad1: X527.18 SPLIT (SP41)
 #include "Emu/vd1_live.h"      // vanillad1: X527 C1 (CSUB)
-#include "Emu/System.h"        // vanillad1: X548.3 (c) the flip hold (Emu.IsStopped)
 
 #include <cstdlib>
 #include <deque>
@@ -136,19 +135,14 @@ namespace vk
 			s_target.store(0);
 		}
 
-		// The worker, at or after the target: the slot may have been emptied by the RSX thread meanwhile. A stopping emulator
-		// drops the present (the swapchain may be on its way out)
+		// The worker, at or after the target: the slot may have been emptied by the RSX thread meanwhile. Also at a stop: the
+		// picture is presented, not dropped, so its image is not left acquired (review H4); the swapchain is alive here, as every
+		// swapchain change and the renderer's destructor empty the slot (under s_mtx) before they touch it
 		static void present_due()
 		{
 			std::lock_guard lk(s_mtx);
 			if (!s_target)
 			{
-				return;
-			}
-
-			if (Emu.IsStopped())
-			{
-				s_target.store(0);
 				return;
 			}
 
@@ -299,11 +293,7 @@ namespace vk
 
 		// Leaving: nothing may stay queued (the renderer drains before it tears down; this is the last guard)
 		vd1_cs::s_running = false;
-		{
-			// vanillad1: X548.3 (c): a present still held is dropped, not made (the swapchain may be on its way out)
-			std::lock_guard lk(vd1_hold::s_mtx);
-			vd1_hold::s_target.store(0);
-		}
+		vd1_hold::present_due(); // vanillad1: X548.3 (c): a present still held is made now, not dropped (review H4)
 		std::lock_guard tk(vd1_cs::s_token);
 		vd1_cs::st_worker += vd1_cs::run_locked();
 	}
@@ -368,7 +358,7 @@ namespace vk
 			out.by_worker = vd1_hold::s_by_worker;
 		}
 
-		// Else the worker dropped it on its way out: nothing was presented
+		// Else nothing was presented (not reached since review H4: a held present is always made)
 		vd1_hold::s_fn = nullptr;
 		vd1_hold::s_sc = nullptr;
 		vd1_hold::s_sem = VK_NULL_HANDLE;
