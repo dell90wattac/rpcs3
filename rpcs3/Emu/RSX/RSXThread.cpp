@@ -1573,6 +1573,20 @@ namespace rsx
 			Emu.WaitReady();
 		}
 
+		// vanillad1: X548.3 (the lead): the split's boot line, once when the RSX thread starts, whatever SP80 is: which split
+		// source this exe carries, SP80 at the start, the compile-time switches (VD1_NOINSTR: "not defined" in a source without
+		// the V1 guards), and whether the threaded modes may run (refused under accurate reservation access)
+		{
+#ifdef VD1_NOINSTR
+			const std::string vd1_noinstr = std::to_string(VD1_NOINSTR);
+#else
+			const std::string vd1_noinstr = "not defined";
+#endif
+			rsx_log.notice("vanillad1: X548.3 split: T2 review fixes; SP80 %u at the start; VD1_NOSPLIT %d, VD1_NOINSTR %s as compiled; "
+				"accurate RSX reservation access %s (modes 3-4 %s)", vd1::live(vd1::lf::SP80), VD1_NOSPLIT, vd1_noinstr,
+				g_cfg.core.rsx_accurate_res_access ? "on" : "off", g_cfg.core.rsx_accurate_res_access ? "refused" : "allowed");
+		}
+
 		do
 		{
 			on_task();
