@@ -274,7 +274,7 @@ namespace rsx
 		// hooks, booked after them (a write outside counts as a miss unless the check above counted this word already)
 		static void vd1_icut_arm(const vd1_ev::inline_308a_t& p)
 		{
-			auto& c = thread::tl_vd1_hook_cut;
+			auto& c = thread::tl_vd1_hook_cut();
 			c = {};
 			c.on = true;
 			if (p.flags & vd1_ev::inline_hook_range)
@@ -291,7 +291,7 @@ namespace rsx
 
 		static void vd1_icut_book(const vd1_ev::inline_308a_t& p, bool counted)
 		{
-			auto& c = thread::tl_vd1_hook_cut;
+			auto& c = thread::tl_vd1_hook_cut();
 			c.on = false;
 			vd1_stream::g_ctr.icut_writes += c.writes;
 			if (c.outside && !counted)
