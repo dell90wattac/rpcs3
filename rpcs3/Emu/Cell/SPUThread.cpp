@@ -1488,6 +1488,15 @@ void spu_thread::cpu_task()
 	// vanillad1 (X529): VANILLAD1_SPU_PRIO, once a host thread
 	thread_ctrl::vd1_apply_spu_prio();
 
+	// vanillad1: the X549 join's boot proof (once a process, at the first SPU thread's start): its switches' boot values
+	static atomic_t<u32> s_vd1_x549_proof{0};
+
+	if (!s_vd1_x549_proof && !s_vd1_x549_proof.exchange(1))
+	{
+		spu_log.notice("vanillad1: X549 join: SPUOUT 10s (SP70=%u), JQOUT 10s (SP74=%u), gpu sdsm also below a 100 %% scale, the census's idle cut at its window",
+			vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP74));
+	}
+
 	// Get next PC and SPU Interrupt status
 	pc = status_npc.load().npc;
 
@@ -4465,6 +4474,33 @@ namespace vd1_jq
 	constexpr u32 out_lines = 8;   // per thread: the GETLLAR lines of the busy wait
 	constexpr u32 out_glines = 32; // shared (the last slot collects what does not fit)
 
+	// SP74 = JQOUT (X549 join): what the job queue kernel's run outside jobs is for. SPUOUT books it as "jq kernel run"
+	// (0.6-1.7 SPUs on the Deck) and the kept-out SPUs' run in the system service (0.5-0.85 SPU) without saying how much
+	// of it is needed. On SPUOUT's own marks (so SP74 counts only with SP70=1), per 10 s, over the same threads:
+	//   every run stretch of the job queue kernel (the guest code from one mark to the next, the place read at its start
+	//   being the kernel's) by how it ends: a job taken (the census's take with SP49=1, else the next mark is in a job),
+	//   the SP55 idle sleep, a GETLLAR wait (busy or OS), an event wait (busy, OS, or the other waits), the SPURS kernel
+	//   (pc below 0xA00, the same workload id), a workload change (another workload id, or another module), other;
+	//   per job taken (SP49=1 only): the kernel's run from this SPU's previous job's end to this take (the dispatch);
+	//   the top 8 pcs at which the kernel's stretches end, by time (slots as SPUOUT's busy lines);
+	//   the kept-out SPUs (workload id 0x20, the system service, not in a job): their OS event waits by what ended them
+	//   (told: the waiter variable was notified during it; changed: the line changed with no notification; timeout;
+	//   other), and the run that followed each up to the next mark: work taken (the next mark is in a job, in the job
+	//   queue kernel, or under another workload id) or fruitless (back to a wait under 0x20).
+	// Counting only. Line "vanillad1: JQOUT 10s", printed right after SPUOUT's, from the same window.
+	constexpr u32 je_job = 0, je_sleep = 1, je_getllar = 2, je_event = 3, je_spurs = 4, je_wkl = 5, je_other = 6, je_count = 7;
+	constexpr const char* je_names[je_count]{"job", "sp55 sleep", "getllar", "event", "spurs kernel", "workload change", "other"};
+	constexpr u32 jk_told = 0, jk_changed = 1, jk_timeout = 2, jk_other = 3, jk_count = 4;
+	constexpr const char* jk_names[jk_count]{"told", "changed unnotified", "timeout", "other"};
+	constexpr u32 jd_bins = 6; // the dispatch's histogram: under 25 us, 25-50, 50-100, 100-200, 200-400, 400 and more
+	// The counters (per thread out_state::j, shared s_jq) by index range
+	constexpr u32 jc_end_n = 0, jc_end_t = jc_end_n + je_count, jc_dsp_n = jc_end_t + je_count, jc_dsp_t = jc_dsp_n + 1;
+	constexpr u32 jc_dsp_h = jc_dsp_t + 1, jc_k_n = jc_dsp_h + jd_bins, jc_k_t = jc_k_n + jk_count, jc_k_run = jc_k_t + jk_count;
+	constexpr u32 jc_took_n = jc_k_run + jk_count, jc_took_t = jc_took_n + 1, jc_fruit_n = jc_took_t + 1, jc_fruit_t = jc_fruit_n + 1;
+	constexpr u32 jc_count = jc_fruit_t + 1;
+	constexpr u32 jq_pcs = 8;   // per thread: the pcs at which the kernel's stretches end (the last slot is the rest)
+	constexpr u32 jq_gpcs = 32; // shared (the last slot collects what does not fit)
+
 	struct out_state
 	{
 		u8 eligible;     // 0 not known yet, 1 a SPURS thread, 2 not
@@ -4478,6 +4514,13 @@ namespace vd1_jq
 		u64 w[ow_count];
 		u32 l_addr[out_lines], l_pc[out_lines], l_place[out_lines];
 		u64 l_t[out_lines];
+		// SP74 = JQOUT
+		u64 j[jc_count];
+		u64 j_dsp;        // the kernel's run since this SPU's last job ended
+		bool j_dsp_on;    // j_dsp is counting (a job ended, no take or gap since)
+		u32 j_follow;     // a kept-out wake's kind + 1, the run after it not booked yet (0 = none)
+		u32 j_pc[jq_pcs]; // pc | 1 (0 = a free slot, 0xffffffff = the rest)
+		u64 j_pn[jq_pcs], j_pt[jq_pcs];
 	};
 
 	static thread_local out_state t_o{};
@@ -4492,6 +4535,9 @@ namespace vd1_jq
 	static atomic_t<u32> s_out_lgen{1};
 	static atomic_t<u64> s_out_last_us{0}, s_out_active_us{0};
 	static atomic_t<u32> s_out_window{1}, s_out_threads{0};
+	// SP74 = JQOUT: its counters, and its end pcs keyed like the busy lines (generation << 32 | pc, the same generation)
+	static atomic_t<u64> s_jq[jc_count]{};
+	static atomic_t<u64> s_jq_pkey[jq_gpcs]{}, s_jq_pn[jq_gpcs]{}, s_jq_pt[jq_gpcs]{};
 
 	// Ticks: the TSC when its rate is known, else microseconds
 	static u64 out_freq()
@@ -4565,6 +4611,96 @@ namespace vd1_jq
 
 	static void out_flush(u64 now);
 
+	// SP74 = JQOUT: a mark (a wait starts: host; a census mark: oh_count) ends the run stretch since the last mark, the one
+	// SPUOUT books as run; place, wid, pc: read at this mark. Called before SPUOUT books it, while t_o holds its start.
+	static void jq_mark(u64 now, u32 host, u32 place, u32 wid, u32 pc)
+	{
+		// The first mark, or a gap (neither booked as run by SPUOUT): nothing, and what was pending is dropped
+		if (!t_o.on || now - t_o.last > out_freq() / 2)
+		{
+			t_o.j_dsp_on = false;
+			t_o.j_follow = 0;
+			return;
+		}
+
+		const u64 d = now - t_o.last;
+
+		// The run after a kept-out SPU's OS wake: did it take work
+		if (t_o.j_follow)
+		{
+			const u32 k = t_o.j_follow - 1;
+			const bool took = place == op_job || place == op_jq || wid != 16u;
+			t_o.j[jc_k_run + k] += d;
+			t_o.j[took ? jc_took_n : jc_fruit_n]++;
+			t_o.j[took ? jc_took_t : jc_fruit_t] += d;
+			t_o.j_follow = 0;
+		}
+
+		if (t_o.place != op_jq)
+		{
+			return;
+		}
+
+		u32 end = je_other;
+
+		if (place == op_job)
+		{
+			end = je_job;
+		}
+		else if (wid != t_o.wid || place == op_other)
+		{
+			end = je_wkl;
+		}
+		else if (place == op_spurs)
+		{
+			end = je_spurs;
+		}
+		else if (host == oh_sleep)
+		{
+			end = je_sleep;
+		}
+		else if (host == oh_gbusy || host == oh_gwait)
+		{
+			end = je_getllar;
+		}
+		else if (host == oh_ebusy || host == oh_ewait || host == oh_owait)
+		{
+			end = je_event;
+		}
+
+		t_o.j[jc_end_n + end]++;
+		t_o.j[jc_end_t + end] += d;
+
+		// The pc it ended at
+		const u32 key = pc | 1u;
+		u32 i = 0;
+
+		while (i < jq_pcs - 1 && t_o.j_pc[i] != key && t_o.j_pc[i])
+		{
+			i++;
+		}
+
+		t_o.j_pc[i] = i == jq_pcs - 1 ? 0xffffffffu : key;
+		t_o.j_pn[i]++;
+		t_o.j_pt[i] += d;
+
+		// The dispatch: the kernel's run from the last job's end on this SPU up to this take
+		if (t_o.j_dsp_on)
+		{
+			t_o.j_dsp += d;
+
+			if (end == je_job)
+			{
+				const u64 us = t_o.j_dsp / std::max<u64>(out_freq() / 1'000'000, 1);
+				const u32 bin = us < 25u ? 0u : us < 50u ? 1u : us < 100u ? 2u : us < 200u ? 3u : us < 400u ? 4u : 5u;
+				t_o.j[jc_dsp_n]++;
+				t_o.j[jc_dsp_t] += t_o.j_dsp;
+				t_o.j[jc_dsp_h + bin]++;
+				t_o.j_dsp_on = false;
+			}
+		}
+	}
+
 	// The guest code since the last mark is booked to the place read then; a stretch over 2 s is dropped (SP70 was off)
 	static void out_book_run(u64 now)
 	{
@@ -4584,9 +4720,17 @@ namespace vd1_jq
 		}
 
 		const u64 now = out_now();
+		const u32 place = out_classify(spu);
+		const u32 wid = out_wid(spu);
+
+		if (vd1::live(vd1::lf::SP74)) [[unlikely]]
+		{
+			jq_mark(now, host, place, wid, spu.pc); // X549 join: JQOUT (SP74), before the stretch is booked
+		}
+
 		out_book_run(now);
-		t_o.place = out_classify(spu);
-		t_o.wid = out_wid(spu);
+		t_o.place = place;
+		t_o.wid = wid;
 		t_o.t0 = now;
 		t_o.open = host;
 	}
@@ -4630,6 +4774,35 @@ namespace vd1_jq
 			}
 		}
 
+		// X549 join: JQOUT (SP74): a kept-out SPU's OS event wait (workload id 0x20, no job) by what ended it; the run after
+		// it is booked at the next mark (jq_mark)
+		if (t_o.open == oh_ewait && t_o.wid == 16u && t_o.place != op_job && vd1::live(vd1::lf::SP74)) [[unlikely]]
+		{
+			u32 k = jk_other;
+
+			if (waiter < 1024u && utils::get_tsc_freq())
+			{
+				const u64 told = vm::g_vd1_notify_tsc[waiter];
+
+				if (told >= t_o.t0 && told <= now)
+				{
+					k = jk_told;
+				}
+				else if (changed)
+				{
+					k = jk_changed;
+				}
+				else if (timeout_us && d >= timeout_us * (out_freq() / 1'000'000) * 9 / 10)
+				{
+					k = jk_timeout;
+				}
+			}
+
+			t_o.j[jc_k_n + k]++;
+			t_o.j[jc_k_t + k] += d;
+			t_o.j_follow = k + 1;
+		}
+
 		t_o.last = now;
 		t_o.open = oh_run;
 		out_flush(now);
@@ -4637,7 +4810,8 @@ namespace vd1_jq
 	}
 
 	// The census moved this SPU into or out of a job (SP49): the guest code so far is the old place's
-	static void out_place(u32 place)
+	// (pc: where, for JQOUT)
+	static void out_place(u32 place, u32 pc)
 	{
 		if (!vd1::live(vd1::lf::SP70) || t_o.eligible != 1 || t_o.open != oh_run)
 		{
@@ -4645,9 +4819,23 @@ namespace vd1_jq
 		}
 
 		const u64 now = out_now();
+		const bool jq = vd1::live(vd1::lf::SP74) != 0;
+
+		if (jq) [[unlikely]]
+		{
+			jq_mark(now, oh_count, place, t_o.wid, pc); // X549 join: JQOUT (SP74)
+		}
+
 		out_book_run(now);
 		t_o.place = place;
 		t_o.last = now;
+
+		// X549 join: JQOUT (SP74): a job ended, the dispatch to the next take counts from here
+		if (jq && place == op_jq) [[unlikely]]
+		{
+			t_o.j_dsp_on = true;
+			t_o.j_dsp = 0;
+		}
 	}
 
 	// The GETLLAR busy wait's line (after out_end)
@@ -4769,6 +4957,35 @@ namespace vd1_jq
 			t_o.l_addr[i] = 0;
 		}
 
+		// X549 join: JQOUT (SP74): its counters and end pcs (all zero unless SP74 was on)
+		for (u32 i = 0; i < jc_count; i++)
+		{
+			if (t_o.j[i]) s_jq[i] += std::exchange(t_o.j[i], 0);
+		}
+
+		for (u32 i = 0; i < jq_pcs; i++)
+		{
+			if (!t_o.j_pn[i]) continue;
+
+			const u64 gen = s_out_lgen.load();
+			const u64 key = gen << 32 | t_o.j_pc[i];
+			u32 k = 0;
+
+			for (; k < jq_gpcs - 1; k++)
+			{
+				const u64 have = s_jq_pkey[k].load();
+
+				if (have == key || ((have >> 32) != gen && (s_jq_pkey[k].compare_and_swap_test(have, key) || s_jq_pkey[k].load() == key)))
+				{
+					break;
+				}
+			}
+
+			s_jq_pn[k] += std::exchange(t_o.j_pn[i], 0);
+			s_jq_pt[k] += std::exchange(t_o.j_pt[i], 0);
+			t_o.j_pc[i] = 0;
+		}
+
 		const u64 now_us = get_system_time();
 
 		// Nobody flushed for 2 s (SP70 was off, or everything stopped): a new window, nothing old in it
@@ -4780,6 +4997,9 @@ namespace vd1_jq
 			for (auto& v : s_out_gap) v.release(0);
 			for (auto& v : s_out_w) v.release(0);
 			for (auto& v : s_out_lt) v.release(0);
+			for (auto& v : s_jq) v.release(0);
+			for (auto& v : s_jq_pn) v.release(0);
+			for (auto& v : s_jq_pt) v.release(0);
 			s_out_lgen++;
 			s_out_threads.release(0);
 			s_out_window++;
@@ -4912,6 +5132,87 @@ namespace vd1_jq
 			place_t[op_job] * ms_per / 1000. / secs, (all_t - place_t[op_job]) * ms_per / 1000. / secs, hosts, cells, gap_n, gap_t * ms_per,
 			w[ow_told], w[ow_told] ? w[ow_told_t] * us_per / w[ow_told] : 0., w[ow_told_max] * us_per, w[ow_timeout], w[ow_missed], w[ow_missed_t] * ms_per, w[ow_other],
 			wids, lines, secs);
+
+		// X549 join: JQOUT (SP74), the same window; its counters are emptied whether it prints or not
+		u64 j[jc_count];
+
+		for (u32 i = 0; i < jc_count; i++)
+		{
+			j[i] = s_jq[i].exchange(0);
+		}
+
+		struct pc_row
+		{
+			u32 slot, pc;
+			u64 n, t;
+		};
+
+		pc_row prow[jq_gpcs]{};
+
+		for (u32 k = 0; k < jq_gpcs; k++)
+		{
+			const u64 key = s_jq_pkey[k].load();
+			const u64 pn = s_jq_pn[k].exchange(0);
+			const u64 pt = s_jq_pt[k].exchange(0);
+			const bool mine = k == jq_gpcs - 1 || (key >> 32) == lgen;
+			prow[k] = {k, static_cast<u32>(key), mine ? pn : u64{0}, mine ? pt : u64{0}};
+		}
+
+		if (!vd1::live(vd1::lf::SP74))
+		{
+			return;
+		}
+
+		std::sort(prow, prow + jq_gpcs, [](const pc_row& a, const pc_row& b) { return a.t > b.t; });
+		std::string pcs;
+
+		for (u32 k = 0, shown = 0; k < jq_gpcs && shown < jq_pcs; k++)
+		{
+			if (!prow[k].n)
+			{
+				continue;
+			}
+
+			shown++;
+
+			if (prow[k].slot == jq_gpcs - 1 || prow[k].pc == 0xffffffffu)
+			{
+				fmt::append(pcs, " the rest:%llu:%.1f", prow[k].n, prow[k].t * ms_per);
+				continue;
+			}
+
+			fmt::append(pcs, " 0x%05x:%llu:%.1f", prow[k].pc & ~1u, prow[k].n, prow[k].t * ms_per);
+		}
+
+		std::string ends;
+		u64 jq_t = 0;
+
+		for (u32 e = 0; e < je_count; e++)
+		{
+			jq_t += j[jc_end_t + e];
+			fmt::append(ends, "%s%s %llu:%.1f", e ? ", " : "", je_names[e], j[jc_end_n + e], j[jc_end_t + e] * ms_per);
+		}
+
+		std::string hist;
+
+		for (u32 b = 0; b < jd_bins; b++)
+		{
+			fmt::append(hist, "%s%llu", b ? "/" : "", j[jc_dsp_h + b]);
+		}
+
+		std::string kept;
+
+		for (u32 k = 0; k < jk_count; k++)
+		{
+			fmt::append(kept, "%s%s %llu:%.1f:%.1f", k ? ", " : "", jk_names[k], j[jc_k_n + k], j[jc_k_t + k] * ms_per, j[jc_k_run + k] * ms_per);
+		}
+
+		spu_log.warning("vanillad1: JQOUT 10s: SP74=%u SP70=%u SP49=%u: threads %u; jq kernel run %.2f SPUs (%.1f ms), by how it ends, count:ms: %s; "
+			"dispatch (SP49=1) jobs %llu, %.1f ms (%.1f us a job), us <25/25-50/50-100/100-200/200-400/400+: %s; top end pcs pc:count:ms:%s; "
+			"kept out (wid 0x20) OS event waits by end, count:wait ms:run after ms: %s; the runs after: work taken %llu %.1f ms, fruitless %llu %.1f ms (%.1f s)",
+			vd1::live(vd1::lf::SP74), vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP49), threads, jq_t * ms_per / 1000. / secs, jq_t * ms_per, ends,
+			j[jc_dsp_n], j[jc_dsp_t] * ms_per, j[jc_dsp_n] ? j[jc_dsp_t] * us_per / j[jc_dsp_n] : 0., hist, pcs,
+			kept, j[jc_took_n], j[jc_took_t] * ms_per, j[jc_fruit_n], j[jc_fruit_t] * ms_per, secs);
 	}
 
 	// SP50 (X529 build 2): a wait in place of a no-op re-queue. Build 1's census: three job kinds are 77 % of all job takes
@@ -5206,7 +5507,7 @@ namespace vd1_jq
 	}
 
 	// A job taken (data_take): the time since the last job's end is the kernel's, or idle from the moment it was seen idle
-	static void census_take()
+	static void census_take(u32 pc)
 	{
 		const u64 now = get_system_time();
 
@@ -5228,7 +5529,7 @@ namespace vd1_jq
 			}
 		}
 
-		out_place(op_job); // X549.2 SPUOUT (SP70): from here this SPU is in a job
+		out_place(op_job, pc); // X549.2 SPUOUT (SP70): from here this SPU is in a job
 
 		t_c.t_take = now;
 		t_c.t_idle = 0;
@@ -5265,7 +5566,7 @@ namespace vd1_jq
 		t_c.c[0]++;
 		t_c.c[1] += us;
 		t_c.c[10] += !raw;
-		out_place(op_jq); // X549.2 SPUOUT (SP70): the job is over, the job queue kernel's time from here
+		out_place(op_jq, spu.pc); // X549.2 SPUOUT (SP70): the job is over, the job queue kernel's time from here
 
 		t_c.t_take = 0;
 		t_c.t_close = now;
@@ -6564,7 +6865,7 @@ namespace vd1_jq
 		// The census and the classifier see a job from here (there is no count decrement for it)
 		if (vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50))
 		{
-			census_take();
+			census_take(spu.pc);
 		}
 
 		// find returns 1 (in all four words, as its `il r4, 1` / `ori r3, r4, 0`) to its caller
@@ -7235,7 +7536,7 @@ namespace vd1_jq
 
 		if (vd1::live(vd1::lf::SP49) | vd1::live(vd1::lf::SP50))
 		{
-			census_take();
+			census_take(spu.pc);
 		}
 
 		// SPUPARK: a job taken ends the idle cycle (the set starts again); after a park that ended at the bound it is late
