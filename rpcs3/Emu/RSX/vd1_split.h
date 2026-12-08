@@ -225,7 +225,17 @@ namespace rsx::vd1_s2
 	// first, its carry and payload copied out, so a ticket built while this one runs cannot land on it)
 	inline void take_t1(const u32* t, bool from_ring)
 	{
+		// vanillad1: X548.3 T2 step 0: applying alone (one take in 16 timed, scaled in the STREAM line)
+		auto& sc = vd1_stream::g_ctr;
+		sc.takes++;
+		const bool timed = (sc.take_sample++ & 15) == 0;
+		const u64 ta = timed ? utils::get_tsc() : 0;
 		const vd1_ticket::parts_t pt = vd1_ticket::apply_ex(t, vd1_halves::g_b_regs);
+		if (timed)
+		{
+			sc.take_timed++;
+			sc.tsc_apply_regs += utils::get_tsc() - ta;
+		}
 		const event kind = static_cast<event>(t[1] & 0xffff);
 		const u32 size = t[0];
 
@@ -374,6 +384,10 @@ namespace rsx::vd1_s2
 		const vd1_ticket::extra_t* x = nullptr;
 		if (m2) [[unlikely]]
 		{
+			// vanillad1: X548.3 T2 step 0: one mode-2 sync in 16 stamped; booked only if it turns out a carry-only sync
+			const bool cw_timed = (sc.cw_sample++ & 15) == 0;
+			const u64 tw = cw_timed ? utils::get_tsc() : 0;
+
 			// vanillad1: X548.3 T2 cut: a folded record first (B's own work after this sync, and this ticket, come after it)
 			drain_waiting();
 
@@ -382,7 +396,16 @@ namespace rsx::vd1_s2
 			{
 				// No register state: no ticket. A's carry (if due) rides A's next post.
 				sc.empty_syncs++;
-				sc.carry_waits += vd1_ev::carry_due();
+				if (vd1_ev::carry_due()) [[unlikely]]
+				{
+					sc.carry_waits++;
+					sc.cw_by_kind[static_cast<u32>(kind) & 31]++; // vanillad1: X548.3 T2 step 0 (booked before the tails: a flip's
+					if (cw_timed)                                 // 10-s line may reset the counters there)
+					{
+						sc.cw_timed++;
+						sc.tsc_carry_wait += utils::get_tsc() - tw;
+					}
+				}
 				run_a_tail();
 				run_flip_tail();
 				return;
@@ -778,12 +801,27 @@ namespace rsx::vd1_s2
 				}
 			}
 
+			// vanillad1: X548.3 T2 step 0: B split into applying (apply_ex, sampled and scaled) and taking (the rest of B's time:
+			// records, carries, the drain); the carry-only syncs' own ms a second (sampled, scaled) and their kinds
+			const f64 applying = sc.take_timed ? ms(sc.tsc_apply_regs) * static_cast<f64>(sc.takes) / static_cast<f64>(sc.take_timed) : 0.;
+			const f64 taking = std::max(0., ms(sc.tsc_apply) - applying);
+			const f64 cw_ms = sc.cw_timed ? ms(sc.tsc_carry_wait) * static_cast<f64>(sc.carry_waits) / static_cast<f64>(sc.cw_timed) : 0.;
+			std::string cwkinds;
+			for (u32 k = 0; k < static_cast<u32>(event::count); ++k)
+			{
+				if (sc.cw_by_kind[k])
+				{
+					fmt::append(cwkinds, " %s %llu", vd1_ticket::event_names[k], sc.cw_by_kind[k]);
+				}
+			}
+
 			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; the cut: tickets %.0f a second, event records %.0f a second (%.1f words each; folded %.0f a "
-				"second), B's own syncs with only a carry waiting %.0f a second; ms a second: A building %.2f (of it the records %.2f), B %.2f (applying and "
-				"taking), the executor %.2f; records by kind:%s",
+				"second), B's own syncs with only a carry waiting %.0f a second (%.2f ms a second; by kind:%s); ms a second: A building %.2f (of it the records "
+				"%.2f), B %.2f = applying %.2f (%llu tickets, %llu timed) + taking %.2f, the executor %.2f; records by kind:%s",
 				vd1_halves::g_mode, static_cast<f64>(sc.tickets) / secs, static_cast<f64>(sc.records) / secs,
 				sc.records ? static_cast<f64>(sc.rec_words) / static_cast<f64>(sc.records) : 0., static_cast<f64>(sc.folded) / secs,
-				static_cast<f64>(sc.carry_waits) / secs, ms(sc.tsc_build), ms(sc.tsc_rec_build), ms(sc.tsc_apply), ms(sc.tsc_exec), rkinds);
+				static_cast<f64>(sc.carry_waits) / secs, cw_ms, cwkinds.empty() ? " none" : cwkinds.c_str(), ms(sc.tsc_build), ms(sc.tsc_rec_build),
+				ms(sc.tsc_apply), applying, sc.takes, sc.take_timed, taking, ms(sc.tsc_exec), rkinds);
 
 			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; the executor: events posted %.0f a second (payload %.1f KB a second, %.1f words an event), "
 				"carries %.0f a second; events run %llu (from a payload %llu, B's own %llu, no back half %llu); the executor %.2f ms a second (the back "
