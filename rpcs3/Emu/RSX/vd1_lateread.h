@@ -891,12 +891,44 @@ namespace rsx::vd1_lr
 	// the event's stream position (over-covered where the exact extent takes the back half's own decode: a blit's rows, a
 	// swizzled destination). Labels, reports and notifies: 16 bytes at their address; NV308A: its words; the transfers: their
 	// destination.
+	// vanillad1: X548.3 T2 review E1: also what the lazy fences register for the acquire to wait on (vd1_athread.h 'C' / 'H'):
+	// the RSX context area (driver info, the flip label, reports) for the FIFO's flips, the driver queue and a user command;
+	// GET and REF for the reference; and the held NV0039 copy (nv0039.cpp vd1_release_held) at every event whose back half
+	// may release it (a flip, the next NV0039, an NV308A word: the lighting word's hook), logged while B still holds it. B's
+	// own struct on B's thread: no race. Not logged: the hooks' other writes (sdsm's SPU-job retire), the async flip's.
 	template <typename T>
 	inline void note_b_write(T* thr, event kind, const u32* payload, u32 words, u64 pos)
 	{
+		const auto log = [&](u64 at, u64 n)
+		{
+			if (at && n && at < 0x1'0000'0000ull)
+			{
+				g_wlog[g_wlog_n++ % wlog_size] = { pos, static_cast<u32>(at), static_cast<u32>(std::min<u64>(n, u32{umax})), static_cast<u32>(kind) };
+			}
+		};
+
+		if (kind == event::flip_in_list || kind == event::flip_command || kind == event::transfer_0039 || kind == event::inline_308a)
+		{
+			if (const auto& h = thr->m_vd1_nv0039_held; h.state == vd1_nv0039_args::held && h.out_pitch > 0 && h.line_count)
+			{
+				log(h.dst, u64(h.out_pitch) * (h.line_count - 1) + u64{h.line_length} * h.out_format);
+			}
+		}
+
 		u64 ea = 0, len = 0;
 		switch (kind)
 		{
+		case event::flip_in_list:
+		case event::flip_command:
+		case event::queue_event:
+		case event::user_command:
+			ea = thr->dma_address; // vanillad1: X548.3 T2 review E1: as vd1_at::lz_add_context
+			len = 0x300000;
+			break;
+		case event::reference:
+			ea = u64{thr->dma_address} + ::offset32(&RsxDmaControl::get); // vanillad1: X548.3 T2 review E1: GET and REF
+			len = 8;
+			break;
 		case event::label_406e:
 		case event::label_backend:
 		case event::label_texread:
@@ -945,10 +977,6 @@ namespace rsx::vd1_lr
 			return;
 		}
 
-		if (!ea || !len || ea >= 0x1'0000'0000ull)
-		{
-			return;
-		}
-		g_wlog[g_wlog_n++ % wlog_size] = { pos, static_cast<u32>(ea), static_cast<u32>(std::min<u64>(len, u32{umax})), static_cast<u32>(kind) };
+		log(ea, len);
 	}
 }

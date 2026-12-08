@@ -7,6 +7,7 @@
 #include "Emu/system_config.h"
 #include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
 #include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
+#include "Emu/RSX/vd1_earlyread.h" // vanillad1: X548.3 T2 review E2: the mid-draw constants copy recorded (SP80=4)
 // vanillad1: X548.3 T2: the stock handlers that run on A in mode 3 write and test the graphics-state flags through VD1_GS(ctx)
 // (vd1_events.h): A's own there, carried to B in stream order; the thread's member otherwise (one test of the mode)
 
@@ -107,7 +108,19 @@ namespace rsx
 				// translate_address(get_pos()), rcount words): the same bytes, and the back half never reads command memory.
 				// (SP40's copy came from get_current_arg_ptr, which zero-pads a short span; this one matches stock exactly.)
 				{
-					const auto vd1_src = static_cast<const u32*>(vm::base(RSX(ctx)->fifo_ctrl->translate_address(RSX(ctx)->fifo_ctrl->get_pos())));
+					const u32 vd1_ea = RSX(ctx)->fifo_ctrl->translate_address(RSX(ctx)->fifo_ctrl->get_pos());
+					// vanillad1: X548.3 T2 review E2 (modes 3-4): A reads these rcount words from command memory itself and skips them (never
+					// dispatched, never handed out by get_current_arg_ptr): the lazy fences' net over them, and in mode 4 the early-read
+					// check's copy (a span, at this read's stream position)
+					if (vd1_ev::t2()) [[unlikely]]
+					{
+						vd1_at::lz_net(vd1_ea, rcount * 4, 'a');
+						if (vd1_er::on())
+						{
+							vd1_er::a_span(vd1_ea, rcount * 4, vd1_er::s_span);
+						}
+					}
+					const auto vd1_src = static_cast<const u32*>(vm::base(vd1_ea));
 					REGS(ctx)->current_draw_clause.vd1_insert_constants_copy(
 						std::span<const u32>(vd1_src, rcount), rcount, reg - NV4097_SET_TRANSFORM_CONSTANT);
 				}

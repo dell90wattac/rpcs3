@@ -1944,15 +1944,10 @@ namespace rsx
 		for (u32 s = 0; s < vd1_er::s_count; ++s)
 		{
 			const u64 d = bc.early[s] + bc.clean[s] + bc.behind[s];
-			if (vd1_er::is_pointer(s))
-			{
-				gate += bc.early[s];
-				pointers += bc.clean[s] + bc.behind[s];
-			}
-			else
-			{
-				gate += d;
-			}
+			// vanillad1: X548.3 T2 review E1: by vd1_er::gated (the acquire's "behind" gates; only its "clean" is the game's own)
+			const u64 g = (vd1_er::gated(s, 0) ? bc.early[s] : 0) + (vd1_er::gated(s, 1) ? bc.clean[s] : 0) + (vd1_er::gated(s, 2) ? bc.behind[s] : 0);
+			gate += g;
+			pointers += d - g;
 			if (a.recs[s] || bc.compared[s])
 			{
 				fmt::append(sites, "; %s%s: A recorded %llu (%llu words), B compared %llu: different %llu (early %llu, clean %llu, behind %llu)",
@@ -1972,7 +1967,7 @@ namespace rsx
 		}
 
 		rsx_log.notice("vanillad1: EARLYREAD 10s: SP80 mode %u; the gate (every difference of the words, spans, cache, look-ahead and RET look; the "
-			"pointers' early ones) %llu; the pointers' other differences (the game's own) %llu; self-test %s%s; dropped %llu, not mapped at A %llu; late "
+			"self-jump header's early ones; the acquire's early and behind ones) %llu; the pointers' other differences (the game's own) %llu; self-test %s%s; dropped %llu, not mapped at A %llu; late "
 			"%llu, not mapped at B %llu; B's write log too short %llu; B %.2f ms a second; the first differences since mode 4:%s",
 			vd1_halves::g_mode, gate, pointers, test, sites.empty() ? std::string("; nothing recorded") : sites, a.dropped, a.unmapped, bc.late, bc.unmapped,
 			bc.wlog_short, static_cast<f64>(bc.tsc) * 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs, first.empty() ? std::string(" none") : first);

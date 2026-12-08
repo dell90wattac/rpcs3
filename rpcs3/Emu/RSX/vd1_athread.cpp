@@ -50,6 +50,10 @@ namespace rsx::vd1_at
 	// vanillad1: X548.3 T2 review L3: the run's generation: B steps it in start() for a fresh run (before the word's release), A
 	// reads it after the CAS that takes the run (acquire) and resets its pending list only when it moved
 	static u64 s_run_gen = 0;
+	// vanillad1: X548.3 T2 review E5: the held NV0039 copy's range as B had it at the fresh start (B writes it in start(), on B's
+	// own thread, before the word's release; A reads it in lz_reset after its take), so A never reads B's struct, which B's
+	// local work (an async flip's release) may change while A runs
+	static u64 s_held_lo = 0, s_held_hi = 0;
 
 	// vanillad1: X548.3 T2 review R6: a frame end whose 'F' A skipped (settled) and whose job has not run yet: A set it at the
 	// skip, run_a_jobs clears it once it has run a non-forced job (the frame end's own; forced ones come from GCM_FLIP_HEAD's
@@ -283,6 +287,15 @@ namespace rsx::vd1_at
 		if (fresh || !s_thread)
 		{
 			s_run_gen++;
+
+			// vanillad1: X548.3 T2 review E5: B's held copy, read here on B (nv0039.cpp: held only with a positive pitch, its address
+			// kept). Released after this (an async flip): the entry it makes is an over-cover only; a new one needs A's NV0039
+			s_held_lo = s_held_hi = 0;
+			if (const auto& h = rsx->m_vd1_nv0039_held; h.state == vd1_nv0039_args::held && h.out_pitch > 0 && h.line_count)
+			{
+				s_held_lo = h.dst;
+				s_held_hi = u64{h.dst} + u64(h.out_pitch) * (h.line_count - 1) + u64{h.line_length} * h.out_format;
+			}
 		}
 
 		if (!s_thread)
@@ -710,7 +723,7 @@ namespace rsx::vd1_at
 		}
 	}
 
-	void lz_reset(thread* rsx)
+	void lz_reset(thread* /*rsx*/) // vanillad1: X548.3 T2 review E5: B's struct no longer read here (the snapshot)
 	{
 		// vanillad1: X548.3 T2 review (s2t_brief.md (d) 5): lazy only with VD1_LAZY set non-zero (unset / 0: every fence as before);
 		// the net on by default with lazy
@@ -750,13 +763,13 @@ namespace rsx::vd1_at
 			lz_push('A', 0, lz_space, 0, true);
 		}
 
-		// The G-buffer copy B holds from the mode before (nv0039.cpp: held only with a positive pitch, its address kept):
-		// written at the next NV0039 or the lighting word, so the next NV0039's entry covers it (B is idle here: A posted
-		// nothing yet, and only an NV0039 or NV308A event of A's touches it)
-		if (const auto& h = rsx->m_vd1_nv0039_held; h.state == vd1_nv0039_args::held && h.out_pitch > 0 && h.line_count)
+		// The G-buffer copy B holds from the mode before: written at the next NV0039, the lighting word or a flip, so the next
+		// NV0039's entry and the flips' 'H' cover it. vanillad1: X548.3 T2 review E5: from B's snapshot at the fresh start
+		// (start(); B's struct itself can change under an async flip on B while A runs)
+		if (s_held_lo < s_held_hi)
 		{
-			s_prev_n_lo = h.dst;
-			s_prev_n_hi = u64{h.dst} + u64(h.out_pitch) * (h.line_count - 1) + u64{h.line_length} * h.out_format;
+			s_prev_n_lo = s_held_lo;
+			s_prev_n_hi = s_held_hi;
 		}
 	}
 
