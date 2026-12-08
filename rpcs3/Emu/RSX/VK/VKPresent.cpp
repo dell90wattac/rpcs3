@@ -148,6 +148,21 @@ namespace
 
 		posted_t s_posted;
 
+		// A 0.1-ms histogram (the last bin: 51.1 ms and on)
+		struct hist_t
+		{
+			u32 n = 0;
+			u32 bins[512]{};
+			u64 max = 0;
+
+			void add(u64 us)
+			{
+				bins[std::min<u64>(us / 100, 511)]++;
+				max = std::max(max, us);
+				n++;
+			}
+		};
+
 		struct stats_t
 		{
 			u32 flips = 0;          // emu flips with SP81 on
@@ -158,6 +173,9 @@ namespace
 			u32 unpaired = 0;       // no own start: sampler not ready, an id off the ring, a map that disagreed, not a WSI swapchain
 			u64 wait_sum = 0;       // held: how far the present moved past the moment it was ready (us)
 			u64 wait_max = 0;
+			hist_t own_flip;        // review H1: own start -> the RSX thread at this picture's flip (VKGSRender::flip's top)
+			u32 own_after_flip = 0; //   own starts mapped after the flip (should be 0)
+			hist_t newest_flip;     // review H1: the newest start -> the same moment: no pairing in it (P4's start -> flip)
 			u32 call_n = 0;         // the worker's vkQueuePresentKHR calls, timed (a blocking driver shows here)
 			u64 call_sum = 0;
 			u64 call_max = 0;
@@ -226,10 +244,13 @@ namespace
 			}
 
 			rsx_log.notice("vanillad1: PRESENT 10s: SP81=%u: held %u (mean %llu / max %llu wait us), late %u (past L), start->present p50 %.1f / p90 %.1f / max %.1f ms; "
+				"own start->RSX flip p50 %.1f / p90 %.1f / max %.1f ms (own start after the flip %u), newest start->RSX flip p50 %.1f / p90 %.1f / max %.1f ms; "
 				"present intervals %u: within 1 / 2.1 ms of %.3f ms %.1f / %.1f %%, p99 %.1f ms; "
 				"worker present call mean %llu / max %llu us (%u); held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
 				L, s.held, s.held ? s.wait_sum / s.held : 0ull, s.wait_max, s.late,
 				percentile_ms(s.hist, s.n, 0.5), percentile_ms(s.hist, s.n, 0.9), s.sp_max / 1000.,
+				percentile_ms(s.own_flip.bins, s.own_flip.n, 0.5), percentile_ms(s.own_flip.bins, s.own_flip.n, 0.9), s.own_flip.max / 1000., s.own_after_flip,
+				percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.5), percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.9), s.newest_flip.max / 1000.,
 				s.iv_n, s_pair.period / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
 				percentile_ms(s.iv_hist, s.iv_n, 0.99),
 				s.call_n ? s.call_sum / s.call_n : 0ull, s.call_max, s.call_n, s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
@@ -383,6 +404,17 @@ namespace
 			const double host_per_sc = static_cast<double>(scale) * 100. / static_cast<double>(clocks);
 			const double since_own = std::max(0., (sc_now - static_cast<double>(own_start)) * host_per_sc);
 			const double ahead = (static_cast<double>(own_start) + L - sc_now) * host_per_sc;
+
+			// Review H1: start->present reads L whatever start was paired; these two do not come from the target. Own start -> this
+			// flip is newest start -> this flip (P4: 3-4 ms light, 8.5-14 slow) plus a whole number of periods, that number being
+			// the pairing's claim (the line's "own start = the newest / 1 / ... older")
+			const double own_to_flip = (sc_now - static_cast<double>(own_start)) * host_per_sc;
+			if (own_to_flip < 0.)
+			{
+				s.own_after_flip++;
+			}
+			s.own_flip.add(static_cast<u64>(std::max(0., own_to_flip)));
+			s.newest_flip.add(static_cast<u64>(std::max(0., (sc_now - static_cast<double>(p.last_start)) * host_per_sc)));
 
 			out.paired = true;
 			out.own_start_us = h0 - std::min<u64>(h0, static_cast<u64>(since_own));
