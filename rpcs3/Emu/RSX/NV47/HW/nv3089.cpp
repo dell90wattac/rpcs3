@@ -781,6 +781,37 @@ namespace rsx
 			vd1_image_in_back(ctx, d); // vanillad1: X548.3 T1: decode's back and the blit (mode 2: vd1_ev::exec_transfer_3089)
 		}
 
+		// vanillad1: X548.3 T2 lazy (vd1_athread.h lz_add; re/notes/X548.3/t2lazy_builder.md): what the back half above can write,
+		// a superset, from the decoded registers: from the destination's base, the largest of the linear rows (out_offset on, the
+		// pitch or the widest row, the taller of out_h and the clip's bottom, plus a row), the swizzled square (powers of two from
+		// out_offset), the zcull report copy (data_length at the base); the whole tile region when the destination is tiled (the
+		// tiled write, as vd1_image_in_back finds it); widened to 4 KB pages
+		static void vd1_lz_post_3089(context* ctx, const vd1_ev::transfer_3089_t& d)
+		{
+			const auto p2 = [](u32 v) { u32 p = 1; while (p < v) p <<= 1; return p; };
+			const u64 base = d.dst_address;
+			const u64 row = std::max<u64>(d.out_pitch, u64{d.out_bpp} * (u64{d.out_w} + d.clip_x + d.clip_w));
+			const u64 rows = std::max<u64>(d.out_h, u64{d.clip_y} + d.clip_h) + 1;
+			u64 ext = u64{d.out_offset} + row * rows;
+			if (d.swizzled)
+			{
+				ext = std::max<u64>(ext, u64{d.out_offset} + u64{p2(d.out_w)} * p2(d.out_h) * d.out_bpp);
+			}
+			ext = std::max<u64>(ext, d.data_length);
+
+			u64 lo = base, hi = base + ext;
+			if (hi > lo && hi <= (u64{1} << 32))
+			{
+				if (const auto tiled = RSX(ctx)->get_tiled_memory_region(utils::address_range32::start_length(static_cast<u32>(lo), static_cast<u32>(hi - lo))))
+				{
+					lo = std::min<u64>(lo, tiled.base_address);
+					hi = std::max<u64>(hi, u64{tiled.base_address} + tiled.tile->size);
+				}
+			}
+
+			vd1_at::lz_add('T', lo & ~u64{0xfff}, (hi + 0xfff) & ~u64{0xfff});
+		}
+
 		// vanillad1: X548.3 T1 (SP80=2, vd1_events.h): mode 2's handler, bound by vd1_ev::bind_t1 in place of image_in: A decodes
 		// and validates (recovery is A's), B runs the back half (vd1_ev::exec_transfer_3089)
 		namespace vd1_t1
@@ -797,9 +828,18 @@ namespace rsx
 
 				// vanillad1: X548.3 T2 (mode 3): B writes guest memory A could read next (command memory, a semaphore word): A's stop
 				// at each, the conservative form (s2_plan.md decision 5); given up only when the emulator stops
+				// vanillad1: X548.3 T2 lazy: with VD1_LAZY on (the default), the destination's range goes on A's pending list and A
+				// waits only when it is about to read inside it (vd1_athread.h); VD1_LAZY=0: the stop at each, as above
 				if (vd1_ev::t2()) [[unlikely]]
 				{
-					vd1_at::fence('T', false);
+					if (vd1_at::g_lz_on)
+					{
+						vd1_lz_post_3089(ctx, d);
+					}
+					else
+					{
+						vd1_at::fence('T', false);
+					}
 				}
 			}
 		}

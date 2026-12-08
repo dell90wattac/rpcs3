@@ -966,6 +966,10 @@ namespace rsx
 				}
 
 				vd1_s2::post(vd1_ticket::event::report_get, vd1_ev::report_get_t{ type, address_ptr }); // B: the stats into the report
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add('R', address_ptr, u64{address_ptr} + 16); // vanillad1: X548.3 T2 lazy (vd1_athread.h): the report B writes
+				}
 			}
 
 			void clear_report_value(context* /*ctx*/, u32 /*reg*/, u32 arg)
@@ -1030,6 +1034,10 @@ namespace rsx
 				ensure(addr != umax);
 
 				vd1_s2::post(vd1_ticket::event::notify, vd1_ev::notify_t{ addr }); // B: sync, then the notify (strongly ordered)
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add('R', addr, u64{addr} + 16); // vanillad1: X548.3 T2 lazy (vd1_athread.h): the notify B writes
+				}
 			}
 
 			void texture_read_semaphore_release(context* ctx, u32 reg, u32 arg)
@@ -1053,6 +1061,10 @@ namespace rsx
 				// B: write_gcm_label<true, strict> (stock's choice by strict_rendering_mode, taken here)
 				const u32 flags = vd1_ev::label_write | (g_cfg.video.strict_rendering_mode ? vd1_ev::label_strict : 0u);
 				vd1_s2::post(vd1_ticket::event::label_texread, vd1_ev::label_t{ reg, addr, arg, flags });
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_label(addr); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush
+				}
 				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
 			}
 
@@ -1076,6 +1088,10 @@ namespace rsx
 
 				const u32 val = (arg & 0xff00ff00) | ((arg & 0xff) << 16) | ((arg >> 16) & 0xff);
 				vd1_s2::post(vd1_ticket::event::label_backend, vd1_ev::label_t{ reg, addr, val, vd1_ev::label_write }); // B: write_gcm_label<true, true>
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::lz_add_label(addr); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush
+				}
 				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
 			}
 

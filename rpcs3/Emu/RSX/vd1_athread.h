@@ -170,4 +170,99 @@ namespace rsx::vd1_at
 	// A's cpu_flag::again (mode 3: A is not the cpu thread): set by a handler that gave up at a stop; run_FIFO takes it
 	inline bool g_again = false;
 	inline bool take_again() { const bool a = g_again; g_again = false; return a; }
+
+	// ---- vanillad1: X548.3 T2 lazy (s2t_brief.md "T2's next pieces" (b); re/notes/X548.3/t2lazy_builder.md): A's fences
+	// made lazy (q2's form). A waits after a B write only when A is about to read guest memory that write can change. ----
+	// The pending list (A only): each event whose back half writes guest memory at a range A knows is an entry, made when A
+	// posts it and retired once B has run it (vd1_s2::g_thr.retired reaches the ring head after the post). A label stays
+	// pending until the label-flush marker after it has run too (B's batch). Before every read of guest memory (the FIFO's
+	// words, the look-ahead, the watched self-jump, the RET look, the acquire's word) A tests the read range against the live
+	// entries and fences only on overlap. A post whose range overlaps the FIFO packet A is still reading (fast mode reads its
+	// words from memory later) fences at once. NV308A's hooked words (B decides their writes) fence at once as before.
+	// VD1_LAZY=0: every fence as before (T, I, N after each post, Q at each acquire), no entries. The early-read net
+	// (VD1_LAZYNET=0 off; on by default with lazy): A's every word read in a packet, and every decision once taken, checked
+	// against the live entries; a read inside one without a fence is counted (0 by construction).
+	// The test's fast path: g_lz_live, one bit per 16-MB region of the address space that a live entry touches (none with
+	// lazy off: every test is then two loads).
+	inline u64 g_lz_live[4]{}; // A only
+	inline bool g_lz_on = false;  // A only: lazy in this run of A (set at A's run take, modes 3-4)
+	inline bool g_lz_net = false; // A only: the early-read net in this run
+
+	inline bool lz_hit(u32 lo, u32 len)
+	{
+		const u32 r0 = lo >> 24;
+		const u64 last = u64{lo} + (len ? len : 1) - 1;
+		const u32 r1 = last >= (u64{1} << 32) ? 255u : static_cast<u32>(last >> 24);
+		for (u32 r = r0; r <= r1; r++)
+		{
+			if ((g_lz_live[r >> 6] >> (r & 63)) & 1)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// The decision before A reads [lo, lo + len): a fence when a live entry overlaps (false = given up: the emulator stops).
+	// site: 'F' the FIFO's words, 'P' the look-ahead, 'W' the watched self-jump, 'X' the RET look, 'Q' the acquire
+	bool lz_read_slow(u32 lo, u32 len, char site);
+	inline bool lz_check(u32 lo, u32 len, char site)
+	{
+		return !lz_hit(lo, len) || lz_read_slow(lo, len, site);
+	}
+
+	// The net at a word A reads with no decision of its own (inside a packet the decision covered)
+	void lz_net_slow(u32 lo, u32 len, char site);
+	inline void lz_net(u32 lo, u32 len, char site)
+	{
+		if (g_lz_net && lz_hit(lo, len)) [[unlikely]]
+		{
+			lz_net_slow(lo, len, site);
+		}
+	}
+
+	// Fast mode: the packet whose argument words A reads next, [lo, lo + len) (read() / FCHAIN, once the decision is taken);
+	// a post overlapping it fences at once. Accurate mode reads A's cache (a snapshot the decision covered): none.
+	void lz_packet(u32 lo, u32 len);
+
+	// A, right after posting an event whose back half writes [lo, hi) (hi up to 2^32; lo >= hi: the whole address space).
+	// cause: 'T' NV3089, 'N' NV0039 (made the hull with the previous NV0039's range: the G-buffer copy B may hold until the
+	// next one), 'I' NV308A (not hooked), 'R' a report or notify, 'C' the RSX context area (flips, the queue, a user command,
+	// the reference). Lazy off: nothing (the handlers keep their old fence). false = given up
+	bool lz_add(char cause, u64 lo, u64 hi);
+	// A label (4 bytes at addr), open until A posts the next label-flush marker (lz_flush_posted)
+	bool lz_add_label(u32 addr);
+	// A posted a label-flush marker (a position or fence with position_label): the open labels retire with it
+	void lz_flush_posted();
+	// The acquire's stop: lazy, a fence only when a live entry overlaps [addr, addr + 4); off, the old fence 'Q'
+	bool lz_acquire(u32 addr);
+	// A stop the handler takes at once whatever the mode (NV308A's hooked words): fence(cause), counted "at the site"
+	bool lz_fence_now(char cause);
+	// The RSX context area's range [dma_address, dma_address + 0x300000) for 'C' (vd1_athread.cpp: thread is incomplete here)
+	bool lz_add_context();
+	// A only, read only: the cause of a live entry overlapping [lo, lo + len), 0 if none (for the late-read check, mode 4: an
+	// A hash taken inside a pending B write is expected to differ from B's; nothing here fences)
+	char lz_pending(u32 lo, u32 len);
+
+	struct lazy_t
+	{
+		u64 sites[32]{};       // by cause letter (& 31): entries made (T N I R C L), acquires tested (Q)
+		u64 at_site[32]{};     // fenced at the post: a hooked NV308A word, a post over the open packet; Q: the acquire fenced
+		u64 later[32]{};       // fenced at a later read, by the overlapping entry's cause (A: a batch from the mode before)
+		u64 q_by[32]{};        // the acquire's fences by the overlapping entry's cause
+		u64 by_site[32]{};     // later fences by the read's site (F P W X Q)
+		u64 slow = 0;          // decisions that scanned the list (a live entry in the read's 16-MB region)
+		u64 overflow = 0;      // fences because the list was full ('O')
+		u64 high_water = 0;    // live entries, most at once
+		u64 net_checks = 0;    // net scans
+		u64 net_early = 0;     // reads inside a live entry without a fence: must be 0
+		u32 early_addr[3]{};   // the first three of them (this window)
+		u32 early_len[3]{};
+		char early_site[3]{};
+		char early_cause[3]{};
+	};
+	inline lazy_t g_lazy{}; // A only
+
+	// A, at the run's take (vd1_athread.cpp a_main): the list emptied, VD1_LAZY / VD1_LAZYNET read
+	void lz_reset(thread* rsx);
 }

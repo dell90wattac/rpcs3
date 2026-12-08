@@ -12,6 +12,8 @@
 #include "util/asm.hpp"
 #include "util/tsc.hpp"
 
+#include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -61,6 +63,7 @@ namespace rsx::vd1_at
 			if (label)
 			{
 				vd1_ev::g_a.label_maybe = false;
+				lz_flush_posted(); // vanillad1: X548.3 T2 lazy: a label-flush marker
 			}
 		}
 	}
@@ -174,6 +177,7 @@ namespace rsx::vd1_at
 		if (lab)
 		{
 			vd1_ev::g_a.label_maybe = false;
+			lz_flush_posted(); // vanillad1: X548.3 T2 lazy: a label-flush marker
 		}
 
 		const u64 t0 = utils::get_tsc();
@@ -231,6 +235,7 @@ namespace rsx::vd1_at
 				}
 
 				running = true;
+				lz_reset(rsx); // vanillad1: X548.3 T2 lazy: a new run (B drained and switched): an empty list, the switches read
 			}
 
 			vd1_a_access::run(rsx);
@@ -383,5 +388,531 @@ namespace rsx::vd1_at
 				s_frame_owed = false; // vanillad1: X548.3 T2 review R6: the skipped frame end's job has run
 			}
 		}
+	}
+
+	// ---- vanillad1: X548.3 T2 lazy (vd1_athread.h; re/notes/X548.3/t2lazy_builder.md): the pending list, A only ----
+	namespace
+	{
+		struct lz_entry
+		{
+			u64 lo = 0, hi = 0; // [lo, hi), hi <= 2^32
+			u64 retire = 0;     // live while B's retired < retire (the ring head after the event's post, or a later flush's)
+			u8 r0 = 0, r1 = 0;  // the 16-MB regions it is counted in (g_lz_live)
+			char cause = 0;
+			bool open = false;  // a label whose flush marker A has not posted yet: its retire moves to that marker's (lz_flush_posted)
+			bool dead = false;  // retired and uncounted (popped once it reaches the front)
+		};
+
+		constexpr u32 lz_cap = 4096;
+		lz_entry s_lz[lz_cap];
+		u32 s_lz_first = 0;               // the oldest entry's slot
+		u32 s_lz_n = 0;                   // entries in the ring (dead ones until popped)
+		u32 s_lz_open = 0;                // open entries
+		u16 s_lz_cnt[256]{};              // entries counted in each 16-MB region
+		u64 s_pkt_lo = 0, s_pkt_hi = 0;   // fast mode: the open packet's argument words (lz_packet)
+		u64 s_prev_n_lo = 0, s_prev_n_hi = 0; // the previous NV0039's range (the copy B may hold until the next one)
+
+		// The clear windows: the gap between live entries a scan found around a read (the decision's, the net's own). The live
+		// set only shrinks between two scans (B retires) unless A adds an entry or a flush moves open labels' retire: both
+		// empty the windows (lz_win_reset). A read inside its window needs no scan.
+		u64 s_win_lo = 1, s_win_hi = 0;
+		u64 s_nwin_lo = 1, s_nwin_hi = 0;
+
+		void lz_win_reset()
+		{
+			s_win_lo = s_nwin_lo = 1;
+			s_win_hi = s_nwin_hi = 0;
+		}
+
+		constexpr u64 lz_space = u64{1} << 32;
+
+		u64 lz_head()
+		{
+			return vd1_stream::g_ring.head.load(std::memory_order_relaxed); // A is the ring's only writer
+		}
+
+		u64 lz_retired()
+		{
+			return vd1_s2::g_thr.retired.load(std::memory_order_acquire); // B stores it (release) after running an entry
+		}
+
+		lz_entry& lz_at(u32 i)
+		{
+			return s_lz[(s_lz_first + i) % lz_cap];
+		}
+
+		void lz_count(const lz_entry& e, bool add)
+		{
+			for (u32 r = e.r0; r <= e.r1; r++)
+			{
+				const u64 bit = u64{1} << (r & 63);
+				if (add)
+				{
+					if (s_lz_cnt[r]++ == 0)
+					{
+						g_lz_live[r >> 6] |= bit;
+					}
+				}
+				else if (--s_lz_cnt[r] == 0)
+				{
+					g_lz_live[r >> 6] &= ~bit;
+				}
+			}
+		}
+
+		void lz_kill(lz_entry& e)
+		{
+			lz_count(e, false);
+			e.dead = true;
+		}
+
+		void lz_pop()
+		{
+			while (s_lz_n && lz_at(0).dead)
+			{
+				s_lz_first = (s_lz_first + 1) % lz_cap;
+				s_lz_n--;
+			}
+		}
+
+		// The decision's scan: retired entries leave the count (an open one stays: its flush may still move its retire);
+		// returns the cause of the oldest live entry overlapping [lo, hi), 0 if none, and the gap of no live entry around it
+		char lz_scan(u64 lo, u64 hi, u64& gap_lo, u64& gap_hi)
+		{
+			const u64 ret = lz_retired();
+			char cause = 0;
+			gap_lo = 0;
+			gap_hi = lz_space;
+			for (u32 i = 0; i < s_lz_n; i++)
+			{
+				lz_entry& e = lz_at(i);
+				if (e.dead)
+				{
+					continue;
+				}
+
+				if (e.retire <= ret)
+				{
+					if (!e.open)
+					{
+						lz_kill(e);
+					}
+					continue;
+				}
+
+				if (e.lo < hi && lo < e.hi)
+				{
+					if (!cause)
+					{
+						cause = e.cause;
+					}
+				}
+				else if (e.hi <= lo)
+				{
+					gap_lo = std::max(gap_lo, e.hi);
+				}
+				else
+				{
+					gap_hi = std::min(gap_hi, e.lo);
+				}
+			}
+			lz_pop();
+			return cause;
+		}
+
+		char lz_scan(u64 lo, u64 hi)
+		{
+			u64 a, b;
+			return lz_scan(lo, hi, a, b);
+		}
+
+		// The net's scan: read only (no entry changes), the first live overlap's cause; else the gap around [lo, hi)
+		char lz_net_scan(u64 lo, u64 hi, u64& gap_lo, u64& gap_hi)
+		{
+			const u64 ret = lz_retired();
+			gap_lo = 0;
+			gap_hi = lz_space;
+			for (u32 i = 0; i < s_lz_n; i++)
+			{
+				const lz_entry& e = lz_at(i);
+				if (e.dead || e.retire <= ret)
+				{
+					continue;
+				}
+
+				if (e.lo < hi && lo < e.hi)
+				{
+					return e.cause;
+				}
+
+				if (e.hi <= lo)
+				{
+					gap_lo = std::max(gap_lo, e.hi);
+				}
+				else
+				{
+					gap_hi = std::min(gap_hi, e.lo);
+				}
+			}
+			return 0;
+		}
+
+		char lz_net_scan(u64 lo, u64 hi)
+		{
+			u64 a, b;
+			return lz_net_scan(lo, hi, a, b);
+		}
+
+		void lz_note_early(u64 lo, u64 hi, char site, char cause)
+		{
+			auto& z = g_lazy;
+			if (z.net_early < 3)
+			{
+				z.early_addr[z.net_early] = static_cast<u32>(lo);
+				z.early_len[z.net_early] = static_cast<u32>(hi - lo);
+				z.early_site[z.net_early] = site;
+				z.early_cause[z.net_early] = cause;
+			}
+			z.net_early++;
+		}
+
+		// After a fence (B has run everything A posted before it): the dead go; open labels stay (not live until their flush)
+		bool lz_fenced(bool ok, u64 lo, u64 hi, char site)
+		{
+			lz_scan(0, 0);
+			if (ok && g_lz_net)
+			{
+				g_lazy.net_checks++;
+				if (const char c = lz_net_scan(lo, hi))
+				{
+					lz_note_early(lo, hi, site, c);
+				}
+			}
+			return ok;
+		}
+
+		// Room for one entry: the retired go, then a fence (everything A posted runs), then the open labels as one hull
+		bool lz_room()
+		{
+			if (s_lz_n < lz_cap) [[likely]]
+			{
+				return true;
+			}
+
+			// The ring kept in order without its dead entries
+			auto compact = []()
+			{
+				lz_scan(0, 0);
+				u32 w = 0;
+				for (u32 i = 0; i < s_lz_n; i++)
+				{
+					const lz_entry e = lz_at(i);
+					if (!e.dead)
+					{
+						lz_at(w++) = e;
+					}
+				}
+				s_lz_n = w;
+			};
+
+			compact();
+			if (s_lz_n < lz_cap)
+			{
+				return true;
+			}
+
+			g_lazy.overflow++;
+			const bool ok = fence('O', false);
+			compact();
+			if (s_lz_n < lz_cap)
+			{
+				return ok;
+			}
+
+			// Only open labels are left (no flush marker for 4096 of them): one hull entry, open, live while any of them was
+			lz_entry h{};
+			h.lo = lz_space;
+			h.cause = 'L';
+			h.open = true;
+			for (u32 i = 0; i < s_lz_n; i++)
+			{
+				lz_entry& e = lz_at(i);
+				h.lo = std::min(h.lo, e.lo);
+				h.hi = std::max(h.hi, e.hi);
+				h.retire = std::max(h.retire, e.retire);
+				lz_kill(e);
+			}
+			s_lz_n = 0;
+			s_lz_first = 0;
+			h.r0 = static_cast<u8>(h.lo >> 24);
+			h.r1 = static_cast<u8>((h.hi - 1) >> 24);
+			lz_count(h, true);
+			s_lz[0] = h;
+			s_lz_n = 1;
+			s_lz_open = 1;
+			return ok;
+		}
+
+		bool lz_push(char cause, u64 lo, u64 hi, u64 retire, bool open)
+		{
+			hi = std::min(hi, lz_space);
+			if (lo >= hi)
+			{
+				lo = 0;
+				hi = lz_space;
+			}
+
+			const bool ok = lz_room();
+			lz_win_reset(); // a new live entry: the windows no longer hold
+			lz_entry& e = lz_at(s_lz_n);
+			e = {};
+			e.lo = lo;
+			e.hi = hi;
+			e.retire = retire;
+			e.r0 = static_cast<u8>(lo >> 24);
+			e.r1 = static_cast<u8>((hi - 1) >> 24);
+			e.cause = cause;
+			e.open = open;
+			lz_count(e, true);
+			s_lz_n++;
+			s_lz_open += open;
+			g_lazy.high_water = std::max<u64>(g_lazy.high_water, s_lz_n);
+			return ok;
+		}
+
+		// A post over the packet A is still reading (fast mode reads its words from memory later): fence at once
+		bool lz_in_flight(char cause, u64 lo, u64 hi, bool& ok)
+		{
+			if (s_pkt_lo < s_pkt_hi && lo < s_pkt_hi && s_pkt_lo < hi) [[unlikely]]
+			{
+				g_lazy.at_site[cause & 31]++;
+				ok = lz_fenced(fence(cause, false), s_pkt_lo, s_pkt_hi, 'F');
+				return true;
+			}
+			return false;
+		}
+	}
+
+	void lz_reset(thread* rsx)
+	{
+		const auto env = [](const char* name) { const char* e = std::getenv(name); return !e || !*e || std::atoi(e) != 0; };
+		const bool on = env("VD1_LAZY");
+		const bool net = on && env("VD1_LAZYNET");
+
+		for (u32 i = 0; i < s_lz_n; i++)
+		{
+			lz_at(i).dead = true;
+		}
+		s_lz_first = s_lz_n = s_lz_open = 0;
+		std::fill(std::begin(s_lz_cnt), std::end(s_lz_cnt), u16{0});
+		std::fill(std::begin(g_lz_live), std::end(g_lz_live), u64{0});
+		s_pkt_lo = s_pkt_hi = 0;
+		s_prev_n_lo = s_prev_n_hi = 0;
+		lz_win_reset();
+
+		if (on != g_lz_on || net != g_lz_net)
+		{
+			rsx_log.notice("vanillad1: X548.3 T2 lazy: A's fences %s (VD1_LAZY), the early-read net %s (VD1_LAZYNET)", on ? "lazy" : "at every transfer and acquire (as before)", net ? "on" : "off");
+		}
+		g_lz_on = on;
+		g_lz_net = net;
+
+		if (!on)
+		{
+			return;
+		}
+
+		// A label batch B may hold from the mode before (vd1_ev::enter_t1): its labels are not in the list. Reads before A's
+		// next flush marker see what mode 0 would (not flushed there either); after it, until B has run it, nothing is known:
+		// an open entry over the whole space, retired already (its retire moves to the marker's at lz_flush_posted)
+		if (vd1_ev::g_a.label_maybe)
+		{
+			g_lazy.sites['A' & 31]++;
+			lz_push('A', 0, lz_space, 0, true);
+		}
+
+		// The G-buffer copy B holds from the mode before (nv0039.cpp: held only with a positive pitch, its address kept):
+		// written at the next NV0039 or the lighting word, so the next NV0039's entry covers it (B is idle here: A posted
+		// nothing yet, and only an NV0039 or NV308A event of A's touches it)
+		if (const auto& h = rsx->m_vd1_nv0039_held; h.state == vd1_nv0039_args::held && h.out_pitch > 0 && h.line_count)
+		{
+			s_prev_n_lo = h.dst;
+			s_prev_n_hi = u64{h.dst} + u64(h.out_pitch) * (h.line_count - 1) + u64{h.line_length} * h.out_format;
+		}
+	}
+
+	bool lz_read_slow(u32 lo, u32 len, char site)
+	{
+		const u64 rlo = lo, rhi = u64{lo} + (len ? len : 1);
+		if (rlo >= s_win_lo && rhi <= s_win_hi) [[likely]]
+		{
+			return true; // inside the gap the last scan found (no entry added since)
+		}
+
+		g_lazy.slow++;
+		u64 gap_lo, gap_hi;
+		const char cause = lz_scan(rlo, rhi, gap_lo, gap_hi);
+		if (!cause)
+		{
+			s_win_lo = gap_lo;
+			s_win_hi = gap_hi;
+			return true;
+		}
+
+		g_lazy.later[cause & 31]++;
+		g_lazy.by_site[site & 31]++;
+		return lz_fenced(fence(cause, false), rlo, rhi, site);
+	}
+
+	void lz_net_slow(u32 lo, u32 len, char site)
+	{
+		const u64 rlo = lo, rhi = u64{lo} + (len ? len : 1);
+		if (rlo >= s_nwin_lo && rhi <= s_nwin_hi) [[likely]]
+		{
+			return;
+		}
+
+		g_lazy.net_checks++;
+		u64 gap_lo, gap_hi;
+		if (const char c = lz_net_scan(rlo, rhi, gap_lo, gap_hi)) [[unlikely]]
+		{
+			lz_note_early(rlo, rhi, site, c);
+			return;
+		}
+		s_nwin_lo = gap_lo;
+		s_nwin_hi = gap_hi;
+	}
+
+	void lz_packet(u32 lo, u32 len)
+	{
+		s_pkt_lo = lo;
+		s_pkt_hi = u64{lo} + len;
+	}
+
+	bool lz_add(char cause, u64 lo, u64 hi)
+	{
+		if (!g_lz_on)
+		{
+			return true;
+		}
+
+		if (lo >= hi || lo >= lz_space)
+		{
+			lo = 0;
+			hi = lz_space; // unknown: the whole space
+		}
+		hi = std::min(hi, lz_space);
+
+		if (cause == 'N')
+		{
+			// The copy the previous NV0039 may have left held lands in this one's back half (nv0039.cpp vd1_release_held)
+			const u64 own_lo = lo, own_hi = hi;
+			if (s_prev_n_lo < s_prev_n_hi)
+			{
+				lo = std::min(lo, s_prev_n_lo);
+				hi = std::max(hi, s_prev_n_hi);
+			}
+			s_prev_n_lo = own_lo;
+			s_prev_n_hi = own_hi;
+		}
+
+		g_lazy.sites[cause & 31]++;
+		bool ok = true;
+		if (lz_in_flight(cause, lo, hi, ok))
+		{
+			return ok; // B has run it
+		}
+
+		return lz_push(cause, lo, hi, lz_head(), false);
+	}
+
+	bool lz_add_label(u32 addr)
+	{
+		if (!g_lz_on)
+		{
+			return true;
+		}
+
+		g_lazy.sites['L' & 31]++;
+		bool ok = true;
+		if (lz_in_flight('L', addr, u64{addr} + 4, ok))
+		{
+			return ok;
+		}
+
+		return lz_push('L', addr, u64{addr} + 4, lz_head(), true);
+	}
+
+	char lz_pending(u32 lo, u32 len)
+	{
+		return lz_hit(lo, len) ? lz_net_scan(lo, u64{lo} + (len ? len : 1)) : 0;
+	}
+
+	bool lz_add_context()
+	{
+		const u64 base = s_rsx ? s_rsx->dma_address : 0;
+		return base ? lz_add('C', base, base + 0x300000) : lz_add('C', 0, 0);
+	}
+
+	void lz_flush_posted()
+	{
+		if (!s_lz_open)
+		{
+			return;
+		}
+
+		// The marker is the last thing posted: each open label is now live until B has run it (an open entry is never dead:
+		// lz_scan keeps it counted)
+		const u64 h = lz_head();
+		for (u32 i = 0; i < s_lz_n; i++)
+		{
+			lz_entry& e = lz_at(i);
+			if (e.open && !e.dead)
+			{
+				e.open = false;
+				e.retire = std::max(e.retire, h);
+			}
+		}
+		s_lz_open = 0;
+		lz_win_reset(); // labels B had run may be live again
+	}
+
+	bool lz_acquire(u32 addr)
+	{
+		if (!g_lz_on)
+		{
+			return fence('Q', false); // as before: every acquire waits for B
+		}
+
+		auto& z = g_lazy;
+		z.sites['Q' & 31]++;
+		if (!lz_hit(addr, 4))
+		{
+			return true;
+		}
+
+		z.slow++;
+		const u64 lo = addr, hi = u64{addr} + 4;
+		const char cause = lz_scan(lo, hi);
+		if (!cause)
+		{
+			return true;
+		}
+
+		z.at_site['Q' & 31]++;
+		z.q_by[cause & 31]++;
+		return lz_fenced(fence('Q', false), lo, hi, 'Q');
+	}
+
+	bool lz_fence_now(char cause)
+	{
+		if (!g_lz_on)
+		{
+			return fence(cause, false);
+		}
+
+		g_lazy.sites[cause & 31]++;
+		g_lazy.at_site[cause & 31]++;
+		return lz_fenced(fence(cause, false), 0, 0, 'S');
 	}
 }
