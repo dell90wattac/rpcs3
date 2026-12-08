@@ -124,6 +124,7 @@ namespace
 			u64 bucket_us = 0;      // 250-ms buckets: o0 = the least of two
 			s64 o0_last = s64_max;
 			s64 period = 16683;     // the pacer's period as last read (config +0x28)
+			double host_per_sc = 1.; // host us a scaled guest us, from the last clock map (review H6)
 		};
 
 		pairing_t s_pair;
@@ -206,7 +207,7 @@ namespace
 			if (s.last_present && t > s.last_present)
 			{
 				const u64 iv = t - s.last_present;
-				const s64 dev = std::abs(static_cast<s64>(iv) - s_pair.period);
+				const s64 dev = std::abs(static_cast<s64>(iv) - static_cast<s64>(s_pair.period * s_pair.host_per_sc)); // review H6: host us
 				s.iv_hist[std::min<u64>(iv / 100, 511)]++;
 				s.iv_1ms += dev <= 1000;
 				s.iv_2ms += dev <= 2100;
@@ -251,7 +252,7 @@ namespace
 				percentile_ms(s.hist, s.n, 0.5), percentile_ms(s.hist, s.n, 0.9), s.sp_max / 1000.,
 				percentile_ms(s.own_flip.bins, s.own_flip.n, 0.5), percentile_ms(s.own_flip.bins, s.own_flip.n, 0.9), s.own_flip.max / 1000., s.own_after_flip,
 				percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.5), percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.9), s.newest_flip.max / 1000.,
-				s.iv_n, s_pair.period / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
+				s.iv_n, s_pair.period * s_pair.host_per_sc / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
 				percentile_ms(s.iv_hist, s.iv_n, 0.99),
 				s.call_n ? s.call_sum / s.call_n : 0ull, s.call_max, s.call_n, s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
 
@@ -402,6 +403,7 @@ namespace
 			}
 
 			const double host_per_sc = static_cast<double>(scale) * 100. / static_cast<double>(clocks);
+			p.host_per_sc = host_per_sc;
 			const double since_own = std::max(0., (sc_now - static_cast<double>(own_start)) * host_per_sc);
 			const double ahead = (static_cast<double>(own_start) + L - sc_now) * host_per_sc;
 
@@ -1025,6 +1027,10 @@ void VKGSRender::flip(const rsx::display_flip_info_t& info)
 			}
 			vd1_fh::maybe_log(vd1_L, get_system_time());
 		}
+	}
+	else
+	{
+		vd1_fh::s_next.paired = false; // review H5: a plan left by a flip that returned before its present is not used (a store, no load)
 	}
 
 	// vanillad1: X542: the game's flip is asynchronous (cellGcmSetFlipImmediate from its vblank handler) and is serviced
