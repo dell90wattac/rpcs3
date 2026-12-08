@@ -4,19 +4,37 @@
 // (mode 4 = mode 3, the two threads, plus this). With two threads B reads guest memory later than stock did: stock read it
 // at the method (A's moment, in mode 3 the post), B reads it when it runs the event. A write by another thread in between
 // (an SPU job, a PPU) would give B other bytes than stock saw. The check: at the post A hashes the guest memory the event's
-// back half will read (windows of it, below); B hashes the same at its moment, just before the back half, and compares.
+// back half will read (below); B hashes the same at its moment, just before the back half, and compares.
 // 0 different over hours, loads and fights is S2's mark (split.md).
 //
-// What is hashed (windows of `win` bytes, read through the unprotected mapping vm::get_super_ptr, so the check never faults
-// and never moves the texture cache; a range not mapped is skipped by both sides alike):
-//   end (a draw): the fragment program (its first two windows), the index array's first window (indexed draws), each enabled
-//     vertex array's first window at its base, each enabled fragment and vertex texture's first window and the window 4 KB on
-//     (texture data the SPUs write is written whole). Read from the register file at the moment (A: the global, B: B's file:
-//     equal by construction at the end event, the ticket carries the marks and the clause).
-//   transfer_3089: the source (first and last window of src_address + data_length).
-//   transfer_0039: the source (first and last window of the input lines).
-// Not covered (named in t2tb_builder.md): vertex data beyond the first window, index data beyond it, the hooks' own guest
-// reads (VKGSRender.cpp lighting / sdsm), the report and label words B reads.
+// vanillad1: X548.3 T2 late-read (s2t_brief.md "T2's next pieces" (a); re/notes/X548.3/t2lr_builder.md): widened to the whole
+// ranges B reads, as a budget allows, and made a gate (per-kind counts, the first three clean differences, a self-test).
+//
+// What is hashed, slot by slot (a slot = one thing the back half reads: its own hash, its first address and span, so a
+// difference names what and where). Read through the unprotected mapping vm::get_super_ptr, so the check never faults and
+// never moves the texture cache; a range not wholly mapped is hashed as "not mapped" by both sides alike. Each side derives
+// the ranges itself (A from the global at its post, B from its own file at its run: equal by construction at the end event,
+// the ticket carries the marks and the clause), so a difference in the ranges themselves shows too ("ranges differ").
+//   end (a draw):
+//     program: the fragment program over the length the analyser reads (the start scan up to its cap of 1024 slots, then up
+//       to the END bit, constants' slots included), at most cap_program.
+//     index (indexed draws, not immediate): each of the clause's ranges (first, count) of the index array, the address
+//       aligned down to the index size as stock reads it; and the min / max index over those indices (restart skipped).
+//     vertex array N (each enabled array, not for inlined arrays): non-indexed: each of the clause's ranges, element first
+//       to first + count - 1; indexed: min..max from the index scan plus the base index; a frequency divider (modulo /
+//       divide) as stock's vertex range treats it; stride 0: one 16-byte element.
+//     texture N / vertex texture N (each enabled unit): the level-0 surface (pitch x height when linear with a pitch, else
+//       width x height x texel bytes or the DXT blocks; cube faces and depth counted), at most cap_texture.
+//   transfer_3089: the source, from src_address over in_offset + data_length (stock's read barrier covers [src, +data_length),
+//     its pixels start at src + in_offset, data_length counting from the row start: the union).
+//   transfer_0039: the source lines, line_length x in_format bytes each at in_pitch (one span when contiguous).
+// Whole or windows: A decides per entry (the budget, VD1_LRFULL: MB a second of whole ranges, default 2048; "all" = every
+// entry; 0 = windows only) and B follows A's choice. Windows: each span's first and last `win` bytes, only the clause's first
+// range, the vertex arrays of an indexed draw at their base (no index scan), textures at their start and 4 KB on.
+// Not covered: the hooks' own guest reads (VKGSRender.cpp lighting / sdsm: their addresses come out of the hooks' decode
+// at B's draw); the report and label words B reads (B's own: the zcull reports it wrote, conditional rendering's own
+// queries); a clause's base-modifier barriers within the draw (the end's registers are used for every range); push-buffer
+// vertex and index data (host memory: an immediate draw's arrays are hashed as a non-indexed draw's, an over-cover).
 //
 // The queue: A pushes one entry per hashed event (SPSC, A producer, B consumer), keyed by the event's stream position: the
 // ring's head before A's post, which is B's `retired` (vd1_split.h g_thr: the ring position after the last entry B ran) when
@@ -24,39 +42,90 @@
 // wrap). An entry A could not push (queue full: dropped) shows as missing at B, never as a misaligned compare; an entry whose
 // event never reached B (A's post thrown away while the RSX thread stops) has a key below B's and is skipped ("stale").
 // An entry also says whether B had run everything A posted before it at A's moment, sampled BEFORE A hashes ("behind": B's
-// own guest writes still to come, a transfer or a label, may then explain a difference; "clean": B ran nothing between A's
-// look and the post, so only another thread, or B's own work outside the stream, can).
+// own guest writes still to come, a transfer or a label, may then explain a difference; "clean": B had run everything
+// before, so only another thread, or B's own work outside the stream (a flush request it served, a deferred report), can).
+//
+// The self-test (VD1_LRTEST=N, off by default): A spoils its hash of every Nth hashed event (its number counted over all
+// three kinds) on purpose; B must then see exactly those as different ("forced: seen"), none missed.
 
 #include "Emu/RSX/RSXThread.h" // the thread's io map and local memory size (only RSXThread.cpp includes this file)
 #include "Emu/RSX/vd1_events.h"
 #include "Emu/RSX/rsx_methods.h"
+#include "Emu/RSX/Program/ProgramStateCache.h" // the fragment program's length as the analyser reads it
 #include "Emu/Memory/vm.h"
 #include "util/types.hpp"
+#include "util/sysinfo.hpp" // utils::get_tsc_freq (the budget)
+#include "util/v128.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <type_traits>
+#include <vector>
 
 namespace rsx::vd1_lr
 {
 	using vd1_ticket::event;
 
-	inline constexpr u32 win = 128;           // bytes a window
-	inline constexpr u32 queue_size = 1u << 16; // entries (a power of two)
+	inline constexpr u32 win = 128;             // bytes a window
+	inline constexpr u32 queue_size = 1u << 14; // entries (a power of two; ~11 MB, made at the first switch into mode 4)
+	inline constexpr u32 max_slots = 38;        // program, index, 16 vertex arrays, 16 textures, 4 vertex textures
+
+	// Whole ranges: the most bytes read a slot (the rest of its ranges hashed by address and length only)
+	inline constexpr u32 cap_program = 64 * 1024;
+	inline constexpr u32 cap_index = 256 * 1024;
+	inline constexpr u32 cap_vertex = 1024 * 1024;
+	inline constexpr u32 cap_texture = 256 * 1024;
+	inline constexpr u32 cap_source = 1024 * 1024;
+	inline constexpr u64 default_rate = 2048ull << 20; // VD1_LRFULL unset: 2048 MB a second
+
+	// The kinds hashed, as the counters index them
+	enum : u32 { k_end, k_3089, k_0039, k_count };
+	inline constexpr const char* kind_names[k_count] = { "end", "3089", "0039" };
+
+	inline u32 kind_index(event k)
+	{
+		return k == event::end ? k_end : k == event::transfer_3089 ? k_3089 : k == event::transfer_0039 ? k_0039 : k_count;
+	}
 
 	inline bool hashed(event k)
 	{
-		return k == event::end || k == event::transfer_3089 || k == event::transfer_0039;
+		return kind_index(k) != k_count;
 	}
+
+	// A slot's id: what (high four bits) and the unit (low four)
+	enum : u8 { s_program, s_index, s_vertex, s_ftex, s_vtex, s_source, s_count };
+	inline constexpr const char* slot_names[s_count] = { "program", "index", "vertex array", "texture", "vertex texture", "source" };
+
+	inline constexpr u8 slot_id(u8 what, u32 unit)
+	{
+		return static_cast<u8>((what << 4) | (unit & 15));
+	}
+
+	struct slot_t
+	{
+		u64 h;   // the hash of the slot's ranges (addresses, lengths, bytes)
+		u32 ea;  // the lowest address of its ranges (0: none mapped / not translated)
+		u32 len; // from ea to the end of its highest range
+	};
 
 	struct entry_t
 	{
 		u64 key;     // the event's stream position: the ring's head before A's post (= B's retired when B runs it)
-		u64 hash;
-		u32 bytes;   // bytes hashed (0: nothing mapped)
-		u32 behind;  // 1: B had not run everything A posted before this event at A's moment
+		u64 a_seq;   // A's number for the hashed event (1, 2, ...; the self-test's spacing)
+		u64 b_at_a;  // B's retired at A's moment (the report's "where B was")
+		u32 kind;    // k_end / k_3089 / k_0039
+		u32 bytes;   // bytes A read
+		u16 n;       // slots
+		u8 behind;   // 1: B had not run everything A posted before this event at A's moment
+		u8 whole;    // 1: whole ranges (B hashes the same way), 0: windows
+		u8 forced;   // 1: the self-test spoiled A's hash
+		u8 pad[3];
+		u8 ids[max_slots];
+		slot_t s[max_slots];
 	};
 
 	struct queue_t
@@ -64,6 +133,41 @@ namespace rsx::vd1_lr
 		std::unique_ptr<entry_t[]> data;
 		alignas(64) std::atomic<u64> w{ 0 }; // A
 		alignas(64) std::atomic<u64> r{ 0 }; // B
+
+		// A's (set by init on the RSX thread while A is parked or not yet started)
+		alignas(64) u64 a_seq = 0;
+		u64 rate = 0;       // bytes a second of whole ranges (0: windows only; umax: every entry)
+		f64 tokens = 0.;    // the budget's bytes in hand
+		u64 last_tsc = 0;
+		u32 test_n = 0;     // VD1_LRTEST: every Nth hashed event spoiled on purpose (0: off)
+
+		// A, per entry: whole ranges or windows (a token bucket: rate a second, at most a quarter second's worth saved)
+		bool take_whole(u64 now)
+		{
+			if (rate == umax)
+			{
+				return true;
+			}
+			if (!rate)
+			{
+				return false;
+			}
+			if (last_tsc)
+			{
+				const f64 per_s = static_cast<f64>(rate);
+				tokens = std::min(tokens + static_cast<f64>(now - last_tsc) * per_s / static_cast<f64>(utils::get_tsc_freq()), per_s / 4.);
+			}
+			last_tsc = now;
+			return tokens > 0.;
+		}
+
+		void spend(u64 bytes)
+		{
+			if (rate != umax)
+			{
+				tokens -= static_cast<f64>(bytes);
+			}
+		}
 
 		void init()
 		{
@@ -73,62 +177,257 @@ namespace rsx::vd1_lr
 			}
 			w.store(0);
 			r.store(0);
+			a_seq = 0;
+			tokens = 0.;
+			last_tsc = 0;
+
+			const char* f = std::getenv("VD1_LRFULL");
+			rate = !f || !*f ? default_rate : !std::strcmp(f, "all") ? u64{umax} : std::strtoull(f, nullptr, 10) << 20;
+			const char* t = std::getenv("VD1_LRTEST");
+			test_n = t && *t ? static_cast<u32>(std::strtoul(t, nullptr, 10)) : 0u;
 		}
 	};
 
 	inline queue_t g_q;
 
-	struct hasher_t
+	// A's counters (A's thread; never reset while in mode 4: B diffs them against its copy at the last line)
+	struct alignas(64) a_ctr_t
 	{
-		u64 h = 0xcbf29ce484222325ull;
-		u32 bytes = 0;
+		u64 noted[k_count]{};   // entries pushed
+		u64 whole[k_count]{};   // of them with whole ranges
+		u64 bytes[k_count]{};   // bytes read
+		u64 dropped[k_count]{}; // the queue had no room: not hashed, B finds no entry ("missing")
+		u64 forced[k_count]{};  // the self-test's spoiled entries
+		u64 capped[k_count]{};  // slots whose whole ranges passed their cap
+		u64 tsc = 0;
+	};
+	static_assert(sizeof(a_ctr_t) % 8 == 0 && std::is_trivially_copyable_v<a_ctr_t>);
 
-		void word(u64 v)
+	// B's counters (B's thread; reset at each line)
+	struct b_ctr_t
+	{
+		u64 compared[k_count]{};
+		u64 bytes[k_count]{};
+		u64 clean[k_count]{};      // different, B had run everything before at A's moment
+		u64 behind[k_count]{};     // different, B behind at A's moment
+		u64 behind_own[k_count]{}; // of those: every differing slot holds a write of B's own from an event it ran in between
+		u64 ranges[k_count]{};     // of the differences: B's own ranges were not A's (B's file, or the index data, other)
+		u64 missing[k_count]{};    // no entry from A (A dropped it)
+		u64 stale = 0;             // entries skipped: their event never reached B
+		u64 wlog_short = 0;        // B's write log no longer reached back to A's moment (a "behind" one then counted as not B's)
+		u64 forced_seen = 0;       // self-test: spoiled entries B found different
+		u64 forced_missed = 0;     // self-test: spoiled entries B found equal (the check is blind)
+		u64 off_spacing = 0;       // self-test on: differences on entries A did not spoil (real ones)
+		u64 tsc = 0;
+	};
+
+	inline a_ctr_t g_ca;      // A's
+	inline a_ctr_t g_ca_last; // B's copy at the last line
+	inline b_ctr_t g_cb;      // B's
+
+	// The first three unexplained differences since the switch into mode 4 (B's), named in every line: clean ones, and behind
+	// ones with a slot no write of B's own covers
+	struct first_t
+	{
+		u64 key;     // the stream position A posted at and B ran it at
+		u64 b_at_a;  // B's position at A's moment (= key: B caught up)
+		u64 a_head;  // A's head when B ran it
+		u64 a_seq;
+		u32 kind;
+		u32 a_ea, a_len, b_ea, b_len;
+		u8 id;
+		u8 a_has, b_has; // A / B had the slot (the slot lists can differ in length)
+		u8 forced;
+		u8 ranges;
+	};
+	inline first_t g_first[3]{};
+	inline u32 g_first_n = 0;
+
+	// B's own guest writes from the events it runs in mode 4 (lr_check_b sees every payload event), by the event's stream
+	// position: a difference B was behind for is B's own when a write of an event B ran between A's moment and its own
+	// ([b_at_a, key)) covers the slot. Writes outside the stream (a flush request served, a deferred zcull report, the
+	// flip's own words) are not here.
+	struct b_write_t
+	{
+		u64 pos;
+		u32 ea;
+		u32 len;
+	};
+	inline constexpr u32 wlog_size = 8192;
+	inline b_write_t g_wlog[wlog_size]{};
+	inline u64 g_wlog_n = 0;
+
+	inline void reset_counters()
+	{
+		g_ca = {};
+		g_ca_last = {};
+		g_cb = {};
+		g_first_n = 0;
+		g_wlog_n = 0;
+	}
+
+	// Did an event B ran at a stream position in [from, to) write into [ea, ea + len)? Newest first; `known` is false when the
+	// log (the last wlog_size writes) no longer reaches back to `from`
+	inline bool b_wrote(u64 from, u64 to, u32 ea, u32 len, bool& known)
+	{
+		known = true;
+		const u64 lo = ea, hi = u64{ea} + std::max<u32>(len, 1);
+		const u64 n = g_wlog_n, oldest = n > wlog_size ? n - wlog_size : 0;
+		for (u64 i = n; i > oldest; --i)
 		{
-			h = (h ^ v) * 0x100000001b3ull;
-			h ^= h >> 29;
+			const b_write_t& w = g_wlog[(i - 1) % wlog_size];
+			if (w.pos < from)
+			{
+				return false; // B runs in stream order: everything older is before A's moment
+			}
+			if (w.pos < to && w.ea < hi && lo < u64{w.ea} + w.len)
+			{
+				return true;
+			}
+		}
+		known = oldest == 0;
+		return false;
+	}
+
+	// ---- the hash ----
+
+	inline constexpr u64 k_mul = 0x9E3779B97F4A7C15ull;
+
+	inline u64 mix(u64 h, u64 v)
+	{
+		h = (h ^ v) * k_mul;
+		return h ^ (h >> 29);
+	}
+
+	// n bytes at p: four lanes of 8 bytes (no chain through every word), then the tail
+	inline u64 bulk(const u8* p, u32 n, u64 seed)
+	{
+		u64 a = seed, b = seed ^ 0x6a09e667f3bcc908ull, c = seed ^ 0xbb67ae8584caa73bull, d = seed ^ 0x3c6ef372fe94f82bull;
+		u32 i = 0;
+		for (; i + 32 <= n; i += 32)
+		{
+			u64 v[4];
+			std::memcpy(v, p + i, 32);
+			a = std::rotl((a ^ v[0]) * k_mul, 31);
+			b = std::rotl((b ^ v[1]) * k_mul, 31);
+			c = std::rotl((c ^ v[2]) * k_mul, 31);
+			d = std::rotl((d ^ v[3]) * k_mul, 31);
+		}
+		u64 h = mix(mix(mix(a, b), c), d);
+		for (; i + 8 <= n; i += 8)
+		{
+			u64 v;
+			std::memcpy(&v, p + i, 8);
+			h = mix(h, v);
+		}
+		if (i < n)
+		{
+			u64 v = 0;
+			std::memcpy(&v, p + i, n - i);
+			h = mix(h, v);
+		}
+		return mix(h, n);
+	}
+
+	// One entry's slots, built in place (A: in the queue's entry; B: in its own)
+	struct builder_t
+	{
+		entry_t& e;
+		const bool whole;
+		u64 bytes = 0;   // bytes read (whole and windows)
+		u32 capped = 0;  // slots whose whole ranges passed their cap
+
+		// the open slot
+		u8 id = 0;
+		u32 left = 0;    // whole: bytes the slot may still read
+		u64 h = 0, lo = 0, hi = 0;
+		bool any = false, over = false;
+
+		builder_t(entry_t& out, bool w) : e(out), whole(w)
+		{
+			e.n = 0;
 		}
 
-		// One window of guest memory at ea (n bytes, n <= win), if every byte of it is mapped; the address is hashed too, so
-		// two sides that translated differently never agree by chance
+		void open(u8 slot, u32 cap)
+		{
+			id = slot;
+			left = cap;
+			h = mix(0xcbf29ce484222325ull, slot);
+			lo = hi = 0;
+			any = over = false;
+		}
+
 		void window(u32 ea, u32 n)
 		{
-			word(ea);
-			if (!ea || !n || !vm::check_addr(ea, 0, n))
+			if (vm::check_addr(ea, 0, n))
 			{
-				word(0xdead);
-				return;
+				h = bulk(vm::get_super_ptr<u8>(ea), n, h);
+				bytes += n;
 			}
-
-			const u8* p = vm::get_super_ptr<u8>(ea);
-			u32 i = 0;
-			for (; i + 8 <= n; i += 8)
+			else
 			{
-				u64 v;
-				std::memcpy(&v, p + i, 8);
-				word(v);
+				h = mix(h, 0xdead);
 			}
-			for (; i < n; ++i)
-			{
-				word(p[i]);
-			}
-			bytes += n;
 		}
 
-		// The first window of [ea, ea + len) and, when the range is longer than a window, its last
-		void range(u32 ea, u32 len)
+		// A range of the open slot: [at, at + len). Whole: its bytes up to what the slot may still read (returns that many, 0
+		// if not mapped or the cap is spent); windows: its first and last window (returns 0)
+		u32 span(u64 at, u64 len)
 		{
-			if (!len)
+			h = mix(h, at);
+			h = mix(h, len);
+			if (!at || !len || at + len > 0x1'0000'0000ull)
 			{
-				return;
+				h = mix(h, 0xdead);
+				return 0;
 			}
-			window(ea, std::min(len, win));
+
+			const u32 ea = static_cast<u32>(at);
+			lo = any ? std::min(lo, at) : at;
+			hi = any ? std::max(hi, at + len) : at + len;
+			any = true;
+
+			if (whole)
+			{
+				const u32 n = static_cast<u32>(std::min<u64>(len, left));
+				over |= n < len;
+				if (!n)
+				{
+					return 0;
+				}
+				if (!vm::check_addr(ea, 0, n))
+				{
+					h = mix(h, 0xdead);
+					return 0;
+				}
+				h = bulk(vm::get_super_ptr<u8>(ea), n, h);
+				left -= n;
+				bytes += n;
+				return n;
+			}
+
+			window(ea, static_cast<u32>(std::min<u64>(len, win)));
 			if (len > win)
 			{
-				window(ea + len - win, win);
+				window(static_cast<u32>(at + len - win), win);
 			}
+			return 0;
+		}
+
+		void close()
+		{
+			if (e.n >= max_slots) [[unlikely]]
+			{
+				return; // never: max_slots counts every slot an entry can have
+			}
+			e.ids[e.n] = id;
+			e.s[e.n] = { h, static_cast<u32>(lo), static_cast<u32>(std::min<u64>(hi - lo, u32{umax})) };
+			e.n++;
+			capped += over;
 		}
 	};
+
+	// ---- what the back half reads ----
 
 	// A quiet translation (rsx::get_address logs an error on a bad offset; this side must never log): local memory and the
 	// main memory's io map only, else 0 (not hashed, by both sides alike)
@@ -151,75 +450,394 @@ namespace rsx::vd1_lr
 		}
 	}
 
-	// What a draw reads (the end event), from a register file
-	template <typename T>
-	inline void hash_draw(hasher_t& hs, T* thr, const rsx_state& r)
+	// The fragment program's bytes from ea as analyse_fragment_program reads them (ProgramStateCache.cpp): the start scan
+	// (slots with no opcode; a NOP with END is the whole program; vd1_fp_scan_cap slots without a start end the scan, as the
+	// capped scan stops), then the instructions up to the one with END, a constant's slot after an instruction that reads one.
+	// Bounded by cap_program and by the mapping (each 16-byte slot checked): where it stops, both sides stop alike.
+	inline u32 fp_length(u32 ea)
 	{
+		using fpu = program_hash_util::fragment_program_utils;
+		if (!ea)
 		{
-			const auto [off, loc] = r.shader_program_address();
-			hs.window(quiet_address(thr, off, loc), win);
-			hs.window(quiet_address(thr, off + win, loc), win);
+			return 0;
 		}
 
-		if (r.current_draw_clause.command == rsx::draw_command::indexed)
+		const auto load = [ea](u32 slot, v128& out)
 		{
-			// aligned down to the index size, as stock's get_raw_index_array reads it
-			const u32 ts = r.index_type() == rsx::index_array_type::u32 ? 4u : 2u;
-			hs.window(quiet_address(thr, r.index_array_address(), r.index_array_location()) & (0u - ts), win);
+			const u64 a = u64{ea} + u64{slot} * 16;
+			if (!vm::check_addr(a, 0, 16))
+			{
+				return false;
+			}
+			std::memcpy(&out, vm::get_super_ptr<u8>(static_cast<u32>(a)), 16);
+			return true;
+		};
+
+		constexpr u32 max_slots_fp = cap_program / 16;
+		constexpr u32 start_cap = static_cast<u32>(fpu::vd1_fp_scan_cap);
+		v128 inst;
+		u32 i = 0;
+		for (;; ++i)
+		{
+			if (i == start_cap || !load(i, inst))
+			{
+				return i * 16;
+			}
+			if ((inst._u32[0] >> 16) & 0x3f)
+			{
+				break; // the program starts here
+			}
+			if ((inst._u32[0] >> 8) & 0x1)
+			{
+				return (i + 1) * 16; // the NOP program
+			}
 		}
 
-		const u32 inputs = r.vertex_attrib_input_mask();
-		for (u32 i = 0; i < 16; ++i)
+		while (i < max_slots_fp)
 		{
-			const auto& info = r.vertex_arrays_info[i];
-			if (!(inputs & (1u << i)) || !info.size())
+			if (!load(i, inst))
+			{
+				return i * 16;
+			}
+			const bool end = (inst._u32[0] >> 8) & 0x1;
+			i += fpu::is_any_src_constant(inst) ? 2 : 1;
+			if (end)
+			{
+				break;
+			}
+		}
+		return std::min(i, max_slots_fp) * 16;
+	}
+
+	// The clause's ranges with a count (through its ticket form, draw_clause::vd1_pack: ten header words, [0] the number of
+	// ranges, then the ranges as draw_range_t {command_data_offset, first, count}); the side's own thread-local list
+	struct range_t
+	{
+		u32 first, count;
+	};
+
+	inline const std::vector<range_t>& clause_ranges(const rsx::draw_clause& c)
+	{
+		static_assert(sizeof(rsx::draw_range_t) == 12);
+		thread_local std::vector<u32> words;
+		thread_local std::vector<range_t> out;
+		words.resize(c.vd1_pack_words());
+		c.vd1_pack(words.data());
+		out.clear();
+		const u32 n = words[0];
+		for (u32 i = 0; i < n; ++i)
+		{
+			const u32* r = &words[10 + i * 3];
+			if (r[2])
+			{
+				out.push_back({ r[1], r[2] });
+			}
+		}
+		return out;
+	}
+
+	// The min and max index of `bytes` big-endian indices of ts bytes at p (the restart index skipped when enabled)
+	inline void index_minmax(const u8* p, u32 bytes, u32 ts, bool restart, u32 restart_index, u32& mn, u32& mx)
+	{
+		for (u32 i = 0; i + ts <= bytes; i += ts)
+		{
+			const u32 v = ts == 4 ? (u32{p[i]} << 24 | u32{p[i + 1]} << 16 | u32{p[i + 2]} << 8 | u32{p[i + 3]}) : (u32{p[i]} << 8 | u32{p[i + 1]});
+			if (restart && v == restart_index)
 			{
 				continue;
 			}
-			const u32 base = rsx::get_vertex_offset_from_base(r.vertex_data_base_offset(), info.offset() & 0x7fffffff);
-			hs.window(quiet_address(thr, base, info.offset() >> 31), win);
+			mn = std::min(mn, v);
+			mx = std::max(mx, v);
+		}
+	}
+
+	// A texture's level-0 bytes (every cube face and depth slice), worked out quietly: rsx::get_texture_size logs a bad pitch,
+	// throws on an unknown format and ensure()s a mip count, and an enabled unit the program never samples may hold anything
+	template <typename Tex>
+	inline u64 level0_bytes(const Tex& t)
+	{
+		const u32 fmt = t.format();
+		const u32 base = fmt & ~(CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_UN);
+		const u64 w = std::max<u32>(t.width(), 1), h = std::max<u32>(t.height(), 1);
+		const u64 layers = u64{t.cubemap() ? 6u : 1u} * std::max<u32>(t.depth(), 1);
+		const bool dxt = base == CELL_GCM_TEXTURE_COMPRESSED_DXT1 || base == CELL_GCM_TEXTURE_COMPRESSED_DXT23 ||
+			base == CELL_GCM_TEXTURE_COMPRESSED_DXT45;
+
+		if ((fmt & CELL_GCM_TEXTURE_LN) && t.pitch())
+		{
+			return u64{t.pitch()} * (dxt ? (h + 3) / 4 : h) * layers;
+		}
+		if (dxt)
+		{
+			return ((w + 3) / 4) * ((h + 3) / 4) * (base == CELL_GCM_TEXTURE_COMPRESSED_DXT1 ? 8 : 16) * layers;
 		}
 
-		for (const auto& tex : r.fragment_textures)
+		u64 texel = 4;
+		switch (base)
 		{
-			if (tex.enabled())
+		case CELL_GCM_TEXTURE_B8:
+			texel = 1;
+			break;
+		case CELL_GCM_TEXTURE_A1R5G5B5:
+		case CELL_GCM_TEXTURE_A4R4G4B4:
+		case CELL_GCM_TEXTURE_R5G6B5:
+		case CELL_GCM_TEXTURE_G8B8:
+		case CELL_GCM_TEXTURE_COMPRESSED_B8R8_G8R8:
+		case CELL_GCM_TEXTURE_COMPRESSED_R8B8_R8G8:
+		case CELL_GCM_TEXTURE_R6G5B5:
+		case CELL_GCM_TEXTURE_DEPTH16:
+		case CELL_GCM_TEXTURE_DEPTH16_FLOAT:
+		case CELL_GCM_TEXTURE_X16:
+		case CELL_GCM_TEXTURE_R5G5B5A1:
+		case CELL_GCM_TEXTURE_COMPRESSED_HILO8:
+		case CELL_GCM_TEXTURE_COMPRESSED_HILO_S8:
+		case CELL_GCM_TEXTURE_D1R5G5B5:
+			texel = 2;
+			break;
+		case CELL_GCM_TEXTURE_W16_Z16_Y16_X16_FLOAT:
+			texel = 8;
+			break;
+		case CELL_GCM_TEXTURE_W32_Z32_Y32_X32_FLOAT:
+			texel = 16;
+			break;
+		default:
+			break; // 4 bytes: A8R8G8B8, the 24-bit depths, Y16_X16 (and float), X32_FLOAT, D8R8G8B8, anything unknown
+		}
+		return w * h * texel * layers;
+	}
+
+	// What a draw reads (the end event), from a register file
+	template <typename T>
+	inline void hash_draw(builder_t& b, T* thr, const rsx_state& r)
+	{
+		{
+			const auto [off, loc] = r.shader_program_address();
+			const u32 ea = quiet_address(thr, off, loc);
+			b.open(slot_id(s_program, 0), cap_program);
+			b.span(ea, b.whole ? fp_length(ea) : 2 * win);
+			b.close();
+		}
+
+		const auto& cl = r.current_draw_clause;
+		const auto& rg = clause_ranges(cl);
+		const usz nr = b.whole ? rg.size() : std::min<usz>(rg.size(), 1);
+		const bool indexed = cl.command == rsx::draw_command::indexed && !cl.is_immediate_draw;
+
+		// Indexed: the index ranges, and (whole) the min / max index over them
+		u32 vmin = umax, vmax = 0;
+		if (indexed)
+		{
+			const u32 ts = r.index_type() == rsx::index_array_type::u32 ? 4u : 2u;
+			const u32 base = quiet_address(thr, r.index_array_address(), r.index_array_location()) & (0u - ts);
+			const bool restart = r.restart_index_enabled();
+			const u32 restart_index = r.restart_index();
+			b.open(slot_id(s_index, 0), cap_index);
+			for (usz i = 0; i < nr; ++i)
 			{
-				const u32 ea = quiet_address(thr, tex.offset(), tex.location());
-				hs.window(ea, win);
-				hs.window(ea ? ea + 4096 : 0, win);
+				const u64 at = base ? u64{base} + u64{rg[i].first} * ts : 0;
+				if (const u32 got = b.span(at, u64{rg[i].count} * ts))
+				{
+					index_minmax(vm::get_super_ptr<u8>(static_cast<u32>(at)), got, ts, restart, restart_index, vmin, vmax);
+				}
+			}
+			b.close();
+		}
+
+		if (cl.command != rsx::draw_command::inlined_array)
+		{
+			const u32 inputs = r.vertex_attrib_input_mask();
+			const u32 modulo_mask = r.frequency_divider_operation_mask();
+			const u32 base_index = r.vertex_data_base_index();
+			for (u32 i = 0; i < 16; ++i)
+			{
+				const auto& info = r.vertex_arrays_info[i];
+				if (!(inputs & (1u << i)) || !info.size())
+				{
+					continue;
+				}
+
+				const u32 ea = quiet_address(thr, rsx::get_vertex_offset_from_base(r.vertex_data_base_offset(), info.offset() & 0x7fffffff), info.offset() >> 31);
+				const u32 stride = info.stride();
+				const u32 freq = info.frequency();
+				const bool modulo = (modulo_mask >> i) & 1;
+
+				// Elements lo..hi (inclusive) of this array, the frequency divider applied as stock's vertex range does
+				const auto elements = [&](u64 lo, u64 hi)
+				{
+					if (freq > 1)
+					{
+						if (modulo)
+						{
+							if (hi >= freq)
+							{
+								lo = 0;
+								hi = freq - 1;
+							}
+						}
+						else
+						{
+							lo /= freq;
+							hi = (hi + freq - 1) / freq;
+						}
+					}
+					b.span(ea ? u64{ea} + lo * stride : 0, stride ? (hi - lo + 1) * stride : 16);
+				};
+
+				b.open(slot_id(s_vertex, i), cap_vertex);
+				if (!indexed)
+				{
+					for (usz k = 0; k < nr; ++k)
+					{
+						elements(rg[k].first, u64{rg[k].first} + rg[k].count - 1);
+					}
+				}
+				else if (vmin <= vmax && rsx::get_index_from_base(vmin, base_index) <= rsx::get_index_from_base(vmax, base_index))
+				{
+					elements(rsx::get_index_from_base(vmin, base_index), rsx::get_index_from_base(vmax, base_index));
+				}
+				else
+				{
+					b.span(ea, win); // windows (no index scan), or no index read: the array's first window at its base
+				}
+				b.close();
 			}
 		}
-		for (const auto& tex : r.vertex_textures)
+
+		for (u32 i = 0; i < 16; ++i)
 		{
-			if (tex.enabled())
+			const auto& tex = r.fragment_textures[i];
+			if (!tex.enabled())
 			{
-				hs.window(quiet_address(thr, tex.offset(), tex.location()), win);
+				continue;
 			}
+			const u32 ea = quiet_address(thr, tex.offset(), tex.location());
+			b.open(slot_id(s_ftex, i), cap_texture);
+			if (b.whole)
+			{
+				b.span(ea, level0_bytes(tex));
+			}
+			else
+			{
+				b.span(ea, win); // texture data the SPUs write is written whole: its start and 4 KB on
+				b.span(ea ? u64{ea} + 4096 : 0, win);
+			}
+			b.close();
+		}
+
+		for (u32 i = 0; i < 4; ++i)
+		{
+			const auto& tex = r.vertex_textures[i];
+			if (!tex.enabled())
+			{
+				continue;
+			}
+			const u32 ea = quiet_address(thr, tex.offset(), tex.location());
+			b.open(slot_id(s_vtex, i), cap_texture);
+			b.span(ea, b.whole ? level0_bytes(tex) : u64{win});
+			b.close();
 		}
 	}
 
 	// What a transfer reads (from its payload: A's translations, the same words on both sides)
 	template <typename T>
-	inline void hash_payload(hasher_t& hs, T* thr, event kind, const u32* payload, u32 words)
+	inline void hash_payload(builder_t& b, T* thr, event kind, const u32* payload, u32 words)
 	{
+		b.open(slot_id(s_source, 0), cap_source);
 		if (kind == event::transfer_3089)
 		{
 			const auto p = vd1_ev::read_payload<vd1_ev::transfer_3089_t>(payload, words);
-			hs.range(p.src_address, p.data_length);
+			b.span(p.src_address, u64{p.in_offset} + p.data_length);
 		}
 		else if (kind == event::transfer_0039)
 		{
 			const auto p = vd1_ev::read_payload<vd1_ev::transfer_0039_t>(payload, words);
 			const u32 ea = quiet_address(thr, p.src_offset, p.src_dma);
-			const u64 span = p.line_count ? u64{p.line_count - 1} * static_cast<u32>(std::abs(p.in_pitch)) + p.line_length : 0;
-			if (p.in_pitch >= 0 && span <= 0x10000000)
+			const u64 line = u64{p.line_length} * std::max<u32>(p.in_format, 1); // nv0039.cpp: in_width_in_bytes
+			if (!p.line_count || !line)
 			{
-				hs.range(ea, static_cast<u32>(span));
+				b.span(0, 0);
+			}
+			else if (p.line_count == 1 || static_cast<s64>(p.in_pitch) == static_cast<s64>(line))
+			{
+				b.span(ea, u64{p.line_count} * line);
 			}
 			else
 			{
-				hs.window(ea, std::min<u32>(p.line_length, win));
+				// line by line (B's read is the span of the lines; their gaps are not read); windows: the first and the last
+				const u32 count = b.whole ? p.line_count : 2u;
+				for (u32 k = 0; k < count; ++k)
+				{
+					const u32 l = b.whole || k == 0 ? k : p.line_count - 1;
+					const s64 at = static_cast<s64>(ea) + static_cast<s64>(l) * p.in_pitch;
+					b.span(ea && at > 0 ? static_cast<u64>(at) : 0, line);
+				}
 			}
 		}
+		b.close();
+	}
+
+	// B, every payload event it runs in mode 4: the guest range the event's back half writes, if it writes one, logged under
+	// the event's stream position (over-covered where the exact extent takes the back half's own decode: a blit's rows, a
+	// swizzled destination). Labels, reports and notifies: 16 bytes at their address; NV308A: its words; the transfers: their
+	// destination.
+	template <typename T>
+	inline void note_b_write(T* thr, event kind, const u32* payload, u32 words, u64 pos)
+	{
+		u64 ea = 0, len = 0;
+		switch (kind)
+		{
+		case event::label_406e:
+		case event::label_backend:
+		case event::label_texread:
+		{
+			const auto p = vd1_ev::read_payload<vd1_ev::label_t>(payload, words);
+			if (p.flags & vd1_ev::label_write)
+			{
+				ea = p.addr;
+				len = 16;
+			}
+			break;
+		}
+		case event::report_get:
+			ea = vd1_ev::read_payload<vd1_ev::report_get_t>(payload, words).address;
+			len = 16;
+			break;
+		case event::notify:
+			ea = vd1_ev::read_payload<vd1_ev::notify_t>(payload, words).addr;
+			len = 16;
+			break;
+		case event::inline_308a:
+		{
+			const auto p = vd1_ev::read_payload<vd1_ev::inline_308a_t>(payload, words);
+			ea = p.dst_address;
+			len = u64{p.count} * 4;
+			break;
+		}
+		case event::transfer_3089:
+		{
+			const auto p = vd1_ev::read_payload<vd1_ev::transfer_3089_t>(payload, words);
+			ea = p.dst_address;
+			len = u64{p.out_offset} + u64{p.out_pitch} * std::max(p.out_h, p.clip_y + p.clip_h) + u64{p.out_w} * p.out_bpp;
+			break;
+		}
+		case event::transfer_0039:
+		{
+			const auto p = vd1_ev::read_payload<vd1_ev::transfer_0039_t>(payload, words);
+			const u64 line = u64{p.line_length} * std::max<u32>(p.out_format, 1);
+			const u64 rows = p.line_count ? p.line_count - 1 : 0;
+			const s64 start = static_cast<s64>(quiet_address(thr, p.dst_offset, p.dst_dma)) + (p.out_pitch < 0 ? static_cast<s64>(rows) * p.out_pitch : 0);
+			ea = start > 0 ? static_cast<u64>(start) : 0;
+			len = rows * static_cast<u64>(p.out_pitch < 0 ? -static_cast<s64>(p.out_pitch) : p.out_pitch) + line;
+			break;
+		}
+		default:
+			return;
+		}
+
+		if (!ea || !len || ea >= 0x1'0000'0000ull)
+		{
+			return;
+		}
+		g_wlog[g_wlog_n++ % wlog_size] = { pos, static_cast<u32>(ea), static_cast<u32>(std::min<u64>(len, u32{umax})) };
 	}
 }

@@ -1455,121 +1455,330 @@ namespace rsx
 	}
 
 	// ---- vanillad1: X548.3 T2 (mode 4): the late-read check's two sides (vd1_lateread.h) ----
+	// vanillad1: X548.3 T2 late-read (s2t_brief.md "T2's next pieces" (a); t2lr_builder.md): slots with their ranges, whole
+	// ranges within a budget, the counts by kind, B's own writes (to tell a difference B was behind for), the first three
+	// unexplained differences, the self-test
 
+	// What the budget does, for the lines
+	static std::string vd1_lr_budget()
+	{
+		const u64 rate = vd1_lr::g_q.rate;
+		return rate == umax ? std::string("on every entry (VD1_LRFULL=all)") : !rate ? std::string("off (VD1_LRFULL=0: windows only)") :
+			fmt::format("within %llu MB a second (VD1_LRFULL)", rate >> 20);
+	}
+
+	// A slot's name: what, and the unit where there are several
+	static std::string vd1_lr_slot(u8 id)
+	{
+		const u32 what = id >> 4;
+		if (what >= vd1_lr::s_count)
+		{
+			return "?";
+		}
+		if (what == vd1_lr::s_vertex || what == vd1_lr::s_ftex || what == vd1_lr::s_vtex)
+		{
+			return fmt::format("%s %u", vd1_lr::slot_names[what], id & 15u);
+		}
+		return vd1_lr::slot_names[what];
+	}
+
+	// The switch into mode 4 (thr_enter, on the RSX thread, before A starts): the queue new, the knobs read, the counters zero
 	void vd1_s2::lr_init()
 	{
 		vd1_lr::g_q.init();
+		vd1_lr::reset_counters();
+		rsx_log.notice("vanillad1: LATEREAD: mode 4 on: whole ranges %s; self-test %s", vd1_lr_budget(),
+			vd1_lr::g_q.test_n ? fmt::format("on: every %u hashed events spoiled on purpose (VD1_LRTEST)", vd1_lr::g_q.test_n) : std::string("off"));
 	}
 
-	// A, at the post (the stock moment of the back half): the event's guest reads hashed, queued for B
+	// A, at the post (the stock moment of the back half): the event's guest reads hashed into the queue's next entry for B
 	void vd1_s2::lr_note_a(vd1_ticket::event kind, const void* payload, u32 words)
 	{
-		if (!vd1_lr::hashed(kind))
+		const u32 ki = vd1_lr::kind_index(kind);
+		if (ki == vd1_lr::k_count)
 		{
 			return;
 		}
 
 		auto& q = vd1_lr::g_q;
-		auto& sc = vd1_stream::g_ctr_a;
+		auto& c = vd1_lr::g_ca;
 		const u64 t0 = utils::get_tsc();
-		thread* const thr = get_current_renderer();
+		const u64 seq = ++q.a_seq; // every hashed event counts, a dropped one too (the self-test's spacing)
 
 		// The event's stream position (A's own head: nothing else is posted between here and the post) and B's at A's moment,
 		// read BEFORE the hash: B behind = something A posted before this has not been run (B's own guest writes may still
 		// come); read after, B could have run (and written) while A was hashing and the entry would pass as caught up
 		const u64 key = vd1_stream::g_ring.head.load(std::memory_order_relaxed);
-		const bool behind = g_thr.retired.load(std::memory_order_acquire) != key;
-
-		vd1_lr::hasher_t hs;
-		if (kind == vd1_ticket::event::end)
-		{
-			vd1_lr::hash_draw(hs, thr, rsx::method_registers);
-		}
-		else
-		{
-			vd1_lr::hash_payload(hs, thr, kind, static_cast<const u32*>(payload), words);
-		}
+		const u64 b_at = g_thr.retired.load(std::memory_order_acquire);
 
 		const u64 w = q.w.load(std::memory_order_relaxed);
-		if (w - q.r.load(std::memory_order_acquire) < vd1_lr::queue_size)
+		if (w - q.r.load(std::memory_order_acquire) >= vd1_lr::queue_size)
 		{
-			q.data[w % vd1_lr::queue_size] = { key, hs.h, hs.bytes, behind ? 1u : 0u };
-			q.w.store(w + 1, std::memory_order_release);
-			sc.lr_noted++;
+			c.dropped[ki]++; // not hashed: B finds no entry for it ("missing")
+			c.tsc += utils::get_tsc() - t0;
+			return;
+		}
+
+		// Built in place: B reads the entry only once w has moved past it
+		vd1_lr::entry_t& e = q.data[w % vd1_lr::queue_size];
+		const bool whole = q.take_whole(t0);
+		vd1_lr::builder_t b(e, whole);
+		thread* const thr = get_current_renderer();
+		if (kind == vd1_ticket::event::end)
+		{
+			vd1_lr::hash_draw(b, thr, rsx::method_registers);
 		}
 		else
 		{
-			sc.lr_dropped++;
+			vd1_lr::hash_payload(b, thr, kind, static_cast<const u32*>(payload), words);
 		}
-		sc.tsc_lr_a += utils::get_tsc() - t0;
+		if (whole)
+		{
+			q.spend(b.bytes);
+		}
+
+		e.key = key;
+		e.a_seq = seq;
+		e.b_at_a = b_at;
+		e.kind = ki;
+		e.bytes = static_cast<u32>(std::min<u64>(b.bytes, u32{umax}));
+		e.behind = b_at != key;
+		e.whole = whole;
+
+		// The self-test (VD1_LRTEST=N): every Nth hashed event's first slot spoiled (every entry has one: the program, the source)
+		e.forced = q.test_n && seq % q.test_n == 0 && e.n;
+		if (e.forced)
+		{
+			e.s[0].h ^= 0x5e1f7e575e1f7e57ull;
+		}
+
+		q.w.store(w + 1, std::memory_order_release);
+
+		c.noted[ki]++;
+		c.whole[ki] += whole;
+		c.bytes[ki] += b.bytes;
+		c.forced[ki] += e.forced;
+		c.capped[ki] += b.capped;
+		c.tsc += utils::get_tsc() - t0;
 	}
 
-	// B, at its moment (execute, before the back half): the same reads hashed from B's file, compared with A's
+	// B, at its moment (execute, before the back half; called for every payload event in mode 4): the event's own guest write
+	// logged; for a hashed kind the same reads from B's file, slot by slot against A's entry
 	void vd1_s2::lr_check_b(vd1_ticket::event kind, const u32* payload, u32 words)
 	{
-		if (!vd1_lr::hashed(kind))
+		// This event's stream position: B's retired (B's own: stored after each entry b_take_some ran, so it is the end of the
+		// entry before this one, i.e. A's head before this event's post: vd1_lateread.h "The queue")
+		const u64 key = g_thr.retired.load(std::memory_order_relaxed);
+		thread* const thr = get_current_renderer();
+		vd1_lr::note_b_write(thr, kind, payload, words, key);
+
+		const u32 ki = vd1_lr::kind_index(kind);
+		if (ki == vd1_lr::k_count)
 		{
 			return;
 		}
 
 		auto& q = vd1_lr::g_q;
-		auto& sc = vd1_stream::g_ctr;
+		auto& c = vd1_lr::g_cb;
 		const u64 t0 = utils::get_tsc();
-
-		// This event's stream position: B's retired (B's own: stored after each entry b_take_some ran, so it is the end of the
-		// entry before this one, i.e. A's head before this event's post: vd1_lateread.h "The queue")
-		const u64 key = g_thr.retired.load(std::memory_order_relaxed);
 
 		// A's entry for this event (A pushed it before the post; a dropped one leaves a gap: the next key is higher)
 		u64 r = q.r.load(std::memory_order_relaxed);
 		const vd1_lr::entry_t* e = nullptr;
 		while (r != q.w.load(std::memory_order_acquire))
 		{
-			const vd1_lr::entry_t& c = q.data[r % vd1_lr::queue_size];
-			if (c.key < key)
+			const vd1_lr::entry_t& x = q.data[r % vd1_lr::queue_size];
+			if (x.key < key)
 			{
 				q.r.store(++r, std::memory_order_release); // stale: A hashed it, the post never reached B (the RSX thread stopping)
+				c.stale++;
 				continue;
 			}
-			if (c.key == key)
+			if (x.key == key)
 			{
-				e = &c;
+				e = &x;
 			}
 			break;
 		}
 
 		if (!e)
 		{
-			sc.lr_missing++;
+			c.missing[ki]++;
+			c.tsc += utils::get_tsc() - t0;
+			return;
+		}
+
+		// B's own slots, the way A chose (whole or windows)
+		thread_local vd1_lr::entry_t mine;
+		vd1_lr::builder_t b(mine, e->whole != 0);
+		if (kind == vd1_ticket::event::end)
+		{
+			vd1_lr::hash_draw(b, thr, vd1_halves::g_b_regs);
 		}
 		else
 		{
-			thread* const thr = get_current_renderer();
-			vd1_lr::hasher_t hs;
-			if (kind == vd1_ticket::event::end)
+			vd1_lr::hash_payload(b, thr, kind, payload, words);
+		}
+
+		// The slots that differ: in their ranges (what, where, how long) or else in their bytes. A difference B was behind for
+		// is B's own when every differing slot (A's range and B's) holds a write of an event B ran between A's moment and this
+		// one ([b_at_a, key)); else it is unexplained, as a clean one is
+		const bool behind = e->behind != 0;
+		u32 first = umax; // the first differing slot
+		u32 shown = umax; // the first differing slot no write of B's own covers
+		bool ranges = false;
+		bool log_known = true;
+		for (u32 i = 0, n = std::max<u32>(mine.n, e->n); i < n; ++i)
+		{
+			const bool a_has = i < e->n, b_has = i < mine.n;
+			if (a_has && b_has && mine.ids[i] == e->ids[i] && mine.s[i].ea == e->s[i].ea && mine.s[i].len == e->s[i].len)
 			{
-				vd1_lr::hash_draw(hs, thr, vd1_halves::g_b_regs);
+				if (mine.s[i].h == e->s[i].h)
+				{
+					continue;
+				}
 			}
 			else
 			{
-				vd1_lr::hash_payload(hs, thr, kind, payload, words);
+				ranges = true;
 			}
 
-			sc.lr_compared++;
-			if (hs.h != e->hash)
+			if (first == umax)
 			{
-				(e->behind ? sc.lr_diff_behind : sc.lr_diff_clean)++;
-				static u32 s_logged = 0;
-				if (s_logged++ < 16)
-				{
-					rsx_log.warning("vanillad1: X548.3 T2: late read differs (%s at stream position %llu, %u bytes at A's moment, B %s then)",
-						vd1_ticket::event_names[static_cast<u32>(kind)], key, e->bytes, e->behind ? "behind" : "caught up");
-				}
+				first = i;
 			}
-			q.r.store(r + 1, std::memory_order_release);
+
+			bool own = false;
+			if (behind && shown == umax)
+			{
+				bool known_a = true, known_b = true;
+				own = (a_has && vd1_lr::b_wrote(e->b_at_a, key, e->s[i].ea, e->s[i].len, known_a)) ||
+					(b_has && vd1_lr::b_wrote(e->b_at_a, key, mine.s[i].ea, mine.s[i].len, known_b));
+				log_known &= known_a && known_b;
+			}
+			if (!own && shown == umax)
+			{
+				shown = i;
+			}
 		}
 
-		sc.tsc_lr_b += utils::get_tsc() - t0;
+		c.compared[ki]++;
+		c.bytes[ki] += b.bytes;
+		const bool forced = e->forced != 0;
+		if (first != umax)
+		{
+			const bool own = shown == umax;
+			(behind ? c.behind : c.clean)[ki]++;
+			c.behind_own[ki] += own;
+			c.ranges[ki] += ranges;
+			c.wlog_short += behind && !own && !log_known;
+			if (forced)
+			{
+				c.forced_seen++;
+			}
+			else if (q.test_n)
+			{
+				c.off_spacing++;
+			}
+
+			// The slot named: the first one B's own writes do not explain (or the first differing one when they all are)
+			const u32 at = own ? first : shown;
+			const u64 a_head = vd1_stream::g_ring.head.load(std::memory_order_acquire);
+			const bool a_has = at < e->n, b_has = at < mine.n;
+			const u8 id = a_has ? e->ids[at] : mine.ids[at];
+			const u32 a_ea = a_has ? e->s[at].ea : 0, a_len = a_has ? e->s[at].len : 0;
+			const u32 b_ea = b_has ? mine.s[at].ea : 0, b_len = b_has ? mine.s[at].len : 0;
+			if (!own && vd1_lr::g_first_n < std::size(vd1_lr::g_first))
+			{
+				vd1_lr::g_first[vd1_lr::g_first_n++] = { key, e->b_at_a, a_head, e->a_seq, ki, a_ea, a_len, b_ea, b_len, id, a_has, b_has, e->forced,
+					static_cast<u8>(ranges) };
+			}
+
+			static u32 s_logged = 0;
+			if (s_logged++ < 16)
+			{
+				rsx_log.warning("vanillad1: X548.3 T2: late read differs: %s, %s (%s): A 0x%x+0x%x, B 0x%x+0x%x; %s; A posted at stream position %llu "
+					"with B at %llu, B ran it with A at %llu; hashed event %llu%s",
+					vd1_lr::kind_names[ki], vd1_lr_slot(id), ranges ? "ranges differ" : "bytes differ", a_ea, a_len, b_ea, b_len,
+					!behind ? "B caught up at A's moment" : own ? "B behind at A's moment, its own writes in between cover it" :
+					"B behind at A's moment, no write of its own in between covers it", key, e->b_at_a, a_head, e->a_seq,
+					forced ? " (the self-test's)" : "");
+			}
+		}
+		else if (forced)
+		{
+			c.forced_missed++;
+		}
+
+		q.r.store(r + 1, std::memory_order_release);
+		c.tsc += utils::get_tsc() - t0;
+	}
+
+	// B's 10-s line (log_10s, on B): A's counters since the last line (A writes them on its thread: at worst a field a step
+	// behind), B's own, by kind; nothing outside mode 4 once both are quiet
+	void vd1_s2::lr_log(f64 secs)
+	{
+		using vd1_lr::a_ctr_t;
+		constexpr usz nw = sizeof(a_ctr_t) / sizeof(u64);
+		u64 cur[nw], last[nw], diff[nw];
+		std::memcpy(cur, &vd1_lr::g_ca, sizeof(cur));
+		std::memcpy(last, &vd1_lr::g_ca_last, sizeof(last));
+		for (usz i = 0; i < nw; ++i)
+		{
+			diff[i] = cur[i] - last[i];
+		}
+		std::memcpy(&vd1_lr::g_ca_last, cur, sizeof(cur));
+		a_ctr_t a;
+		std::memcpy(&a, diff, sizeof(diff));
+		const vd1_lr::b_ctr_t bc = vd1_lr::g_cb;
+		vd1_lr::g_cb = {};
+
+		u64 activity = bc.stale;
+		u64 forced = 0;
+		for (u32 k = 0; k < vd1_lr::k_count; ++k)
+		{
+			activity += a.noted[k] + a.dropped[k] + bc.compared[k] + bc.missing[k];
+			forced += a.forced[k];
+		}
+		if (vd1_halves::g_mode != vd1_halves::mode_lateread && !activity)
+		{
+			return;
+		}
+
+		const f64 mb = 1. / (1024. * 1024.) / secs;
+		const f64 ms = 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs;
+		const u32 test_n = vd1_lr::g_q.test_n;
+
+		std::string kinds;
+		for (u32 k = 0; k < vd1_lr::k_count; ++k)
+		{
+			fmt::append(kinds, "; %s: A hashed %llu (whole %llu, slots capped %llu, %.1f MB a second; dropped %llu), B compared %llu (%.1f MB a second): "
+				"different %llu clean, %llu behind (of those B's own writes in between cover %llu, the rest %llu unexplained; of all ranges differ "
+				"%llu); missing %llu",
+				vd1_lr::kind_names[k], a.noted[k], a.whole[k], a.capped[k], static_cast<f64>(a.bytes[k]) * mb, a.dropped[k], bc.compared[k],
+				static_cast<f64>(bc.bytes[k]) * mb, bc.clean[k], bc.behind[k], bc.behind_own[k], bc.behind[k] - bc.behind_own[k], bc.ranges[k],
+				bc.missing[k]);
+		}
+
+		const std::string test = test_n ? fmt::format("every %u: forced %llu, seen %llu, missed %llu, differences off the spacing %llu", test_n, forced,
+			bc.forced_seen, bc.forced_missed, bc.off_spacing) : std::string("off");
+
+		std::string first;
+		for (u32 i = 0; i < vd1_lr::g_first_n; ++i)
+		{
+			const auto& f = vd1_lr::g_first[i];
+			fmt::append(first, " [%u] %s, %s (%s): A 0x%x+0x%x, B 0x%x+0x%x; A posted at stream position %llu with B at %llu (%llu words behind), B "
+				"ran it with A at %llu (%llu words on); hashed event %llu%s;", i + 1, vd1_lr::kind_names[f.kind], vd1_lr_slot(f.id),
+				f.ranges ? "ranges differ" : "bytes differ", f.a_ea, f.a_len, f.b_ea, f.b_len, f.key, f.b_at_a, f.key - f.b_at_a, f.a_head,
+				f.a_head - f.key, f.a_seq, f.forced ? " (the self-test's)" : "");
+		}
+
+		rsx_log.notice("vanillad1: LATEREAD 10s: SP80 mode %u; whole ranges %s (caps: program %u KB, index %u KB, vertex array %u KB, texture %u KB, "
+			"transfer source %u KB; else %u-byte windows); self-test %s%s; stale entries %llu; B's write log too short %llu; ms a second: A %.2f, "
+			"B %.2f; the first unexplained differences since mode 4 (clean, or behind with no write of B's own there):%s",
+			vd1_halves::g_mode, vd1_lr_budget(), vd1_lr::cap_program >> 10, vd1_lr::cap_index >> 10, vd1_lr::cap_vertex >> 10,
+			vd1_lr::cap_texture >> 10, vd1_lr::cap_source >> 10, vd1_lr::win, test, kinds, bc.stale, bc.wlog_short, static_cast<f64>(a.tsc) * ms,
+			static_cast<f64>(bc.tsc) * ms, first.empty() ? std::string(" none") : first);
 	}
 
 	void thread::cpu_task()

@@ -132,6 +132,7 @@ namespace rsx::vd1_s2
 	void lr_init();
 	void lr_note_a(event kind, const void* payload, u32 words);
 	void lr_check_b(event kind, const u32* payload, u32 words);
+	void lr_log(f64 secs); // vanillad1: X548.3 T2 late-read: the LATEREAD 10s line (B, from log_10s)
 
 	// vanillad1: X548.3 T2 (modes 3-4): B at A's fence (execute, before the fence's back half lets A go on): A waits there and
 	// posts nothing, so the global is still; SP66 on: B's file against it (when A sent its marks: post_raw makes the fence a
@@ -1199,14 +1200,9 @@ namespace rsx::vd1_s2
 				vd1_halves::g_mode, sc.stop_full, ms(sc.tsc_full_wait), sc.a_faults, ms(sc.tsc_a_fault), sc.b_idle, ms(sc.tsc_b_idle), sc.b_locals,
 				ms(sc.tsc_b_local), sc.b_faults, sc.b_indirect, sc.b_bar_compares, sc.b_bar_diffs, sc.flag_checks, sc.flag_diffs);
 
-			if (vd1_halves::g_mode == vd1_halves::mode_lateread || sc.lr_noted || sc.lr_compared)
-			{
-				rsx_log.notice("vanillad1: LATEREAD 10s: SP80 mode %u; A hashed %llu events at the stock moment (%.2f ms a second; no room %llu), B compared "
-					"%llu at its moment (%.2f ms a second): different %llu with B caught up at A's moment (another thread wrote in between), %llu with B "
-					"behind (B's own writes still to come may explain them); not compared (A's hash dropped) %llu",
-					vd1_halves::g_mode, sc.lr_noted, ms(sc.tsc_lr_a), sc.lr_dropped, sc.lr_compared, ms(sc.tsc_lr_b), sc.lr_diff_clean, sc.lr_diff_behind,
-					sc.lr_missing);
-			}
+			// vanillad1: X548.3 T2 late-read: the line by kind, from the check's own counters (vd1_lateread.h; RSXThread.cpp lr_log:
+			// nothing once mode 4 is left and both sides are quiet)
+			lr_log(secs);
 		}
 
 		vd1_stream::g_ctr = {};
