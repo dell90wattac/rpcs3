@@ -40,6 +40,7 @@
 #include "vd1_rsxwait.h" // vanillad1: X548.1 instruments: FRAME 5s, RSXWAIT 10s (SP62)
 #include "Common/vd1_textime.h" // vanillad1: X548.1 instruments: TEXTIME 10s (SP65)
 #include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
+#include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80), its sync points and the stream
 
 namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
 {
@@ -859,6 +860,8 @@ namespace rsx
 		s_ctx.rsxthr = this;
 		m_ctx = &s_ctx;
 		vd1_halves::g_back_ctx = m_ctx; // vanillad1: X548.3 S1: the back half's context (inline = the thread's; S2: B's own)
+		vd1_halves::g_a_ctx = m_ctx;    // vanillad1: X548.3 S2.1: the command side's (mode 1 -> 0 comes back to it)
+		vd1_halves::g_b_ctx.rsxthr = this; // vanillad1: X548.3 S2.1: B's own context (its register_state is B's file)
 
 		m_draw_processor.init(m_ctx);
 
@@ -1073,6 +1076,57 @@ namespace rsx
 		while (regs.current_draw_clause.next());
 	}
 
+	// vanillad1: X548.3 S2.1 (vd1_halves.h): mode 1's safety net. back_regs() / back_ctx() reached while the command side holds
+	// marks no ticket carried = a sync point missed: counted with its site (TICKET 10s; the first 32 also logged one by one) and,
+	// on the RSX thread, repaired by a ticket of kind "missed" (B's copy then reads what a sync point here would have given it).
+	// On another thread it is only counted (the marks are the RSX thread's).
+	// vanillad1: X548.3 s2b: reached only with the net's bool set (mode 1, or SP66 on). In mode 0 the reads are named, not
+	// repaired: an upper bound (B's own in-draw barrier replays mark the global in mode 0, so a read after one inside the same
+	// draw counts too; q1: ~0 in play); mode 1's count is the exact one.
+	void vd1_halves::missed_sync(const std::source_location& where, bool via_ctx)
+	{
+		const auto thr = get_current_renderer();
+		if (!thr || !thr->is_current_thread())
+		{
+			vd1_ticket::g_missed_foreign.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+
+		auto& c = vd1_ticket::g_ctr;
+		const u32 reg = vd1_ticket::first_marked_word();
+		c.missed++;
+		vd1_ticket::g_missed_total++;
+
+		// The file's name without its folders
+		const char* file = where.file_name();
+		for (const char* p = file; *p; ++p)
+		{
+			if (*p == '/' || *p == 0x5c) // a slash or a backslash
+			{
+				file = p + 1;
+			}
+		}
+
+		if (c.missed_n < 4)
+		{
+			c.missed_file[c.missed_n] = file;
+			c.missed_line[c.missed_n] = static_cast<u32>(where.line());
+			c.missed_reg[c.missed_n] = reg;
+			c.missed_n++;
+		}
+
+		if (vd1_ticket::g_missed_total <= 32)
+		{
+			rsx_log.warning("vanillad1: X548.3 S2: missed sync (mode %u%s): %s read with marks pending at %s:%u (%s); first marked register 0x%x%s",
+				vd1_halves::g_mode, vd1_halves::g_mode ? ", repaired" : ", SP66's net: named, not repaired", via_ctx ? "back_ctx()" : "back_regs()",
+				file, static_cast<u32>(where.line()), where.function_name(), reg, vd1_ticket::g_marks.full ? " (a full copy pending)" : "");
+		}
+
+		// vanillad1: X548.3 s2b: mode 0 (the net on by SP66): B is the global, nothing to carry; the flag only, so a run of reads
+		// counts once
+		vd1_s2::sync_net(vd1_ticket::event::missed, false);
+	}
+
 	void thread::cpu_task()
 	{
 		while (Emu.IsReady())
@@ -1093,6 +1147,8 @@ namespace rsx
 
 	void thread::cpu_wait(bs_t<cpu_flag> old)
 	{
+		vd1_s2::sync(vd1_ticket::event::position); // vanillad1: X548.3 S2.1: the local task below is back-half work (mode 1 only)
+
 		if (external_interrupt_lock)
 		{
 			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
@@ -1367,6 +1423,10 @@ namespace rsx
 			{
 				// vanillad1: X548.1 instruments: while an idle wait is open, this block is work taken out of it
 				rsx::vd1_wait::local_scope vd1_local;
+
+				// vanillad1: X548.3 S2.1: the local task (flush requests, async flips, the zcull unit) is back-half work: the
+				// command side's writes since the last sync point go first (mode 1 only; one branch with SP80=0)
+				vd1_s2::sync(vd1_ticket::event::position);
 
 				// Execute backend-local tasks first
 				{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_local); do_local_task(performance_counters.state); } // vanillad1: RSX timers (P3)
@@ -2207,6 +2267,7 @@ namespace rsx
 
 	rsx::flags32_t thread::get_fragment_program_export_config()
 	{
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
 		u32 expected_ctrl = 0;
 
 		// Programmable blending
@@ -2216,13 +2277,13 @@ namespace rsx
 
 			if (m_graphics_state.test(rsx::pipeline_config_dirty))
 			{
-				evaluate_programmable_blending_state(rsx::back_ctx(), expected_ctrl); // vanillad1: X548.3 S1
+				evaluate_programmable_blending_state(vd1_b, expected_ctrl); // vanillad1: X548.3 S1
 			}
 		}
 
 		// Resolve MSAA here if needed
 		if (!!(expected_ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) &&
-			REGS(rsx::back_ctx())->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
 			backend_config.supports_hw_msaa)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
@@ -2234,21 +2295,21 @@ namespace rsx
 			return expected_ctrl;
 		}
 
-		if (REGS(rsx::back_ctx())->current_draw_clause.classify_mode() != primitive_class::polygon)
+		if (REGS(vd1_b)->current_draw_clause.classify_mode() != primitive_class::polygon)
 		{
 			return expected_ctrl;
 		}
 
 		if (m_framebuffer_layout.zeta_address &&
-			REGS(rsx::back_ctx())->depth_test_enabled() &&
-			REGS(rsx::back_ctx())->depth_func() == rsx::comparison_function::equal)
+			REGS(vd1_b)->depth_test_enabled() &&
+			REGS(vd1_b)->depth_func() == rsx::comparison_function::equal)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE;
 		}
 
 		// Resolve MSAA here if needed
 		if ((expected_ctrl & (RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE | RSX_SHADER_CONTROL_ROP_MULTISAMPLED)) == RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE &&
-			REGS(rsx::back_ctx())->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
+			REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample &&
 			backend_config.supports_hw_msaa)
 		{
 			expected_ctrl |= RSX_SHADER_CONTROL_ROP_MULTISAMPLED;
@@ -2267,26 +2328,27 @@ namespace rsx
 	// at a per-frame constant block holding a clock, which RPCS3 compiled as a new program every tick.
 	bool thread::fragment_program_output_is_unused()
 	{
-		const u32 mrt_count = rsx::utility::get_mrt_buffers_count(REGS(rsx::back_ctx())->surface_color_target());
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
+		const u32 mrt_count = rsx::utility::get_mrt_buffers_count(REGS(vd1_b)->surface_color_target());
 		for (u32 i = 0; i < mrt_count; ++i)
 		{
-			if (REGS(rsx::back_ctx())->color_mask_r(i) || REGS(rsx::back_ctx())->color_mask_g(i) || REGS(rsx::back_ctx())->color_mask_b(i) || REGS(rsx::back_ctx())->color_mask_a(i))
+			if (REGS(vd1_b)->color_mask_r(i) || REGS(vd1_b)->color_mask_g(i) || REGS(vd1_b)->color_mask_b(i) || REGS(vd1_b)->color_mask_a(i))
 			{
 				return false;
 			}
 		}
 
-		if ((REGS(rsx::back_ctx())->shader_control() & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL)) ||
-			REGS(rsx::back_ctx())->alpha_test_enabled() ||
-			REGS(rsx::back_ctx())->msaa_alpha_to_coverage_enabled() ||
-			REGS(rsx::back_ctx())->polygon_stipple_enabled())
+		if ((REGS(vd1_b)->shader_control() & (CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL)) ||
+			REGS(vd1_b)->alpha_test_enabled() ||
+			REGS(vd1_b)->msaa_alpha_to_coverage_enabled() ||
+			REGS(vd1_b)->polygon_stipple_enabled())
 		{
 			return false;
 		}
 
 		for (u32 textures_ref = m_fp_original_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 		{
-			if ((textures_ref & 1) && REGS(rsx::back_ctx())->fragment_textures[i].enabled() && REGS(rsx::back_ctx())->fragment_textures[i].alpha_kill_enabled())
+			if ((textures_ref & 1) && REGS(vd1_b)->fragment_textures[i].enabled() && REGS(vd1_b)->fragment_textures[i].alpha_kill_enabled())
 			{
 				return false;
 			}
@@ -3170,46 +3232,47 @@ namespace rsx
 		ensure(!m_graphics_state.test(rsx::pipeline_state::fragment_program_ucode_dirty));
 
 		m_graphics_state.clear(rsx::pipeline_state::fragment_program_dirty);
+		context* const vd1_b = rsx::back_ctx(); // vanillad1: X548.3 S2.1: taken once (its safety-net check once a call)
 
 		current_fragment_program.ctrl &= fs_export_config_mask;
-		current_fragment_program.ctrl |= REGS(rsx::back_ctx())->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
-		current_fragment_program.texcoord_control_mask = REGS(rsx::back_ctx())->texcoord_control_mask();
-		current_fragment_program.two_sided_lighting = REGS(rsx::back_ctx())->two_side_light_en();
-		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(rsx::back_ctx())->surface_color_target());
+		current_fragment_program.ctrl |= REGS(vd1_b)->shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL);
+		current_fragment_program.texcoord_control_mask = REGS(vd1_b)->texcoord_control_mask();
+		current_fragment_program.two_sided_lighting = REGS(vd1_b)->two_side_light_en();
+		current_fragment_program.mrt_buffers_count = rsx::utility::get_mrt_buffers_count(REGS(vd1_b)->surface_color_target());
 
-		if (REGS(rsx::back_ctx())->shade_mode() == rsx::shading_mode::flat &&
+		if (REGS(vd1_b)->shade_mode() == rsx::shading_mode::flat &&
 			backend_config.supports_last_provoking_vertex)
 		{
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_FLAT_SHADING;
 		}
 
-		if (REGS(rsx::back_ctx())->current_draw_clause.classify_mode() == primitive_class::polygon)
+		if (REGS(vd1_b)->current_draw_clause.classify_mode() == primitive_class::polygon)
 		{
 			if (!backend_config.supports_normalized_barycentrics)
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ATTRIBUTE_INTERPOLATION;
 			}
 
-			if (REGS(rsx::back_ctx())->polygon_stipple_enabled())
+			if (REGS(vd1_b)->polygon_stipple_enabled())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_POLYGON_STIPPLE;
 			}
 		}
-		else if (REGS(rsx::back_ctx())->point_sprite_enabled() &&
-			REGS(rsx::back_ctx())->current_draw_clause.primitive == primitive_type::points)
+		else if (REGS(vd1_b)->point_sprite_enabled() &&
+			REGS(vd1_b)->current_draw_clause.primitive == primitive_type::points)
 		{
 			// Set high word of the control mask to store point sprite control
-			current_fragment_program.texcoord_control_mask |= u32(REGS(rsx::back_ctx())->point_sprite_control_mask()) << 16;
+			current_fragment_program.texcoord_control_mask |= u32(REGS(vd1_b)->point_sprite_control_mask()) << 16;
 		}
 
-		if (REGS(rsx::back_ctx())->alpha_test_enabled())
+		if (REGS(vd1_b)->alpha_test_enabled())
 		{
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ALPHA_TEST;
 		}
 
-		if (REGS(rsx::back_ctx())->msaa_alpha_to_coverage_enabled())
+		if (REGS(vd1_b)->msaa_alpha_to_coverage_enabled())
 		{
-			const bool is_multiple_samples = REGS(rsx::back_ctx())->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
+			const bool is_multiple_samples = REGS(vd1_b)->surface_antialias() != rsx::surface_antialiasing::center_1_sample;
 			if (!backend_config.supports_hw_a2c || (!is_multiple_samples && !backend_config.supports_hw_a2c_1spp))
 			{
 				// Emulation required
@@ -3218,7 +3281,7 @@ namespace rsx
 		}
 
 		// Check if framebuffer is actually an XRGB format and not a WZYX format
-		switch (REGS(rsx::back_ctx())->surface_color())
+		switch (REGS(vd1_b)->surface_color())
 		{
 		case rsx::surface_color_format::w16z16y16x16:
 		case rsx::surface_color_format::w32z32y32x32:
@@ -3229,11 +3292,11 @@ namespace rsx
 			// Integer framebuffer formats. These can support sRGB output as well as some special rules for output quantization.
 			current_fragment_program.ctrl |= RSX_SHADER_CONTROL_8BIT_FRAMEBUFFER;
 			if (!(current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS) && // Cannot output sRGB from 32-bit registers
-				REGS(rsx::back_ctx())->framebuffer_srgb_enabled())
+				REGS(vd1_b)->framebuffer_srgb_enabled())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_SRGB_FRAMEBUFFER;
 			}
-			if (REGS(rsx::back_ctx())->surface_is_swizzle_remapped())
+			if (REGS(vd1_b)->surface_is_swizzle_remapped())
 			{
 				current_fragment_program.ctrl |= RSX_SHADER_CONTROL_ROP_OUTPUT_REMAP;
 			}
@@ -3247,7 +3310,7 @@ namespace rsx
 		{
 			if (!(textures_ref & 1)) continue;
 
-			auto &tex = REGS(rsx::back_ctx())->fragment_textures[i];
+			auto &tex = REGS(vd1_b)->fragment_textures[i];
 			current_fp_texture_state.clear(i);
 
 			if (!tex.enabled() || sampler_descriptors[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED)
@@ -3442,7 +3505,7 @@ namespace rsx
 		if (current_fragment_program.ctrl & CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT)
 		{
 			//Check that the depth stage is not disabled
-			if (!REGS(rsx::back_ctx())->depth_test_enabled())
+			if (!REGS(vd1_b)->depth_test_enabled())
 			{
 				rsx_log.trace("FS exports depth component but depth test is disabled (INVALID_OPERATION)");
 			}
@@ -3512,6 +3575,7 @@ namespace rsx
 		const u32 ref = current_fp_metadata.referenced_textures_mask;
 		const u32 marks = m_vd1_prec_unit_marks;
 		m_vd1_prec_unit_marks = static_cast<u16>(marks & ~ref); // the units read here; unread units keep their marks
+		const rsx_state* const vd1_r = REGS(rsx::back_ctx()); // vanillad1: X548.3 s2b: taken once (was once a unit)
 		for (u32 i = 0; i < 16; i++)
 		{
 			if (!(ref & (1u << i)))
@@ -3534,7 +3598,7 @@ namespace rsx
 			// FILTER: min / mag filter). OFFSET, IMAGE_RECT, BORDER_COLOR and CONTROL3 stay 0: nothing the record keys or stores reads
 			// them (what the texture's address and size change reaches the function through the descriptor, below). An identity
 			// per sampling set-up, not per texture.
-			std::memcpy(&in.regs[1], &REGS(rsx::back_ctx())->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
+			std::memcpy(&in.regs[1], &vd1_r->registers[NV4097_SET_TEXTURE_FORMAT + (i * 8)], 5 * sizeof(u32));
 			in.unit = i;
 			if (const auto* d = fs_sampler_state[i].get())
 			{
@@ -3615,10 +3679,11 @@ namespace rsx
 	u16 thread::vd1_prec_fp_written_mask() const
 	{
 		u16 mask = 0;
+		const rsx_state* const vd1_r = REGS(rsx::back_ctx()); // vanillad1: X548.3 s2b: taken once (was once a unit)
 		for (u32 ref = current_fp_metadata.referenced_textures_mask, i = 0; ref; ref >>= 1, ++i)
 		{
 			if (!(ref & 1)) continue;
-			if (!REGS(rsx::back_ctx())->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
+			if (!vd1_r->fragment_textures[i].enabled() || !fs_sampler_state[i] || fs_sampler_state[i]->format_class == RSX_FORMAT_CLASS_UNDEFINED) continue;
 			mask |= static_cast<u16>(1u << i);
 		}
 		return mask;
@@ -3866,6 +3931,8 @@ namespace rsx
 	void thread::flip(const display_flip_info_t& info)
 	{
 		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::flip); // vanillad1: X548.3 S1
+		vd1_s2::on_flip(in_begin_end); // vanillad1: X548.3 S2.1: SP80's switch (a live read a flip) and mode 1's flip work
+		rsx::vd1_wait::refresh_xc(); // vanillad1: X548.3 s2b: the census split's gate (SP62=1 or EXPWB), two live reads a flip
 
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
 
@@ -4173,8 +4240,12 @@ namespace rsx
 
 		if (std::exchange(in_begin_end, false) && !rsx::method_registers.current_draw_clause.empty())
 		{
+			// vanillad1: X548.3 S2.1: the open clause goes to B (abort draw); the command side replays its barriers after
+			const u32 vd1_b = vd1_halves::g_mode;
+			vd1_s2::sync(vd1_ticket::event::abort_draw, true);
 			execute_nop_draw();
 			rsx::thread::end();
+			if (vd1_b) [[unlikely]] vd1_s2::after_draw(m_ctx);
 		}
 
 		recovered_fifo_cmds_history.push({fifo_ctrl->last_cmd(), current_time});

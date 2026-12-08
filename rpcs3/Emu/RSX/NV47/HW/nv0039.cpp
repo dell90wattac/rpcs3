@@ -4,6 +4,7 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
 #include "Emu/RSX/Host/MM.h"
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 
 #include "Utilities/deferred_op.hpp"
 
@@ -263,6 +264,7 @@ namespace rsx
 
 		void buffer_notify(context* ctx, u32, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::transfer_0039); // vanillad1: X548.3 S2.1: a sync point
 			vd1_nv0039_args a{};
 			a.in_pitch = REGS(ctx)->nv0039_input_pitch();
 			a.out_pitch = REGS(ctx)->nv0039_output_pitch();

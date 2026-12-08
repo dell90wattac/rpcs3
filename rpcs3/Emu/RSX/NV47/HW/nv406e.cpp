@@ -4,6 +4,7 @@
 
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the semaphore wait (FRAME / RSXWAIT)
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 #include "Emu/system_config.h"
 
 #include "context_accessors.define.h"
@@ -14,6 +15,7 @@ namespace rsx
 	{
 		void set_reference(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::reference); // vanillad1: X548.3 S2.1: a sync point
 			RSX(ctx)->sync();
 
 			// Write ref+get (get will be written again with the same value at command end)
@@ -24,6 +26,7 @@ namespace rsx
 
 		void semaphore_acquire(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::acquire); // vanillad1: X548.3 S2.1: a sync point (S2.3: A waits here until B ran every ticket before it)
 			RSX(ctx)->sync_point_request.release(true);
 			const u32 addr = get_address(REGS(ctx)->semaphore_offset_406e(), REGS(ctx)->semaphore_context_dma_406e());
 
@@ -104,6 +107,7 @@ namespace rsx
 
 		void semaphore_release(context* ctx, u32 reg, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::label_406e); // vanillad1: X548.3 S2.1: a sync point
 			const u32 offset = REGS(ctx)->semaphore_offset_406e();
 
 			if (offset % 4)

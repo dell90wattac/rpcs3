@@ -2,6 +2,7 @@
 #include "rsx_methods.h"
 #include "RSXThread.h"
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
+#include "vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 
@@ -41,6 +42,7 @@ namespace rsx
 	void flip_command(context* ctx, u32, u32 arg)
 	{
 		ensure(RSX(ctx)->isHLE);
+		vd1_s2::sync(vd1_ticket::event::flip_in_list); // vanillad1: X548.3 S2.1: a sync point (HLE only: cold in play)
 
 		if (RSX(ctx)->vblank_at_flip != umax)
 		{
@@ -61,6 +63,7 @@ namespace rsx
 		}
 
 		RSX(ctx)->reset();
+		vd1_s2::sync(vd1_ticket::event::full_copy); // vanillad1: X548.3 S2.1: reset() marked the whole file: B takes it before the flip
 		RSX(ctx)->on_frame_end(arg);
 		RSX(ctx)->request_emu_flip(arg);
 		vm::_ptr<atomic_t<u128>>(RSX(ctx)->label_addr + 0x10)->store(u128{});
@@ -68,6 +71,7 @@ namespace rsx
 
 	void user_command(context* ctx, u32, u32 arg)
 	{
+		vd1_s2::sync(vd1_ticket::event::user_command); // vanillad1: X548.3 S2.1: a sync point
 		// USER_COMMAND induces a full drain of the backend and frontend.
 		RSX(ctx)->sync();
 
@@ -98,6 +102,7 @@ namespace rsx
 		{
 			static void impl(context*, u32 /*reg*/, u32 arg)
 			{
+				vd1_s2::sync(vd1_ticket::event::flip_in_list); // vanillad1: X548.3 S2.1: a sync point (GCM_FLIP_HEAD)
 				sys_rsx_context_attribute(0x55555555, 0x102, index, arg, 0, 0);
 			}
 		};
@@ -107,6 +112,7 @@ namespace rsx
 		{
 			static void impl(context* ctx, u32 /*reg*/, u32 arg)
 			{
+				vd1_s2::sync(vd1_ticket::event::queue_event); // vanillad1: X548.3 S2.1: a sync point (GCM_DRIVER_QUEUE)
 				if (RSX(ctx)->vblank_at_flip != umax)
 				{
 					RSX(ctx)->flip_notification_count++;

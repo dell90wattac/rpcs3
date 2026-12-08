@@ -22,6 +22,8 @@ namespace rsx
 
 		fragment_texture() = delete;
 
+		const std::array<u32, 0x10000 / 4>* vd1_regs() const { return &registers; } // vanillad1: X548.3 S1 G2: rsx_state::vd1_views_bound_here
+
 		// Offset
 		u32 offset() const;
 
@@ -106,6 +108,8 @@ namespace rsx
 		}
 
 		vertex_texture() = delete;
+
+		const std::array<u32, 0x10000 / 4>* vd1_regs() const { return &registers; } // vanillad1: X548.3 S1 G2: rsx_state::vd1_views_bound_here
 
 		// Offset
 		u32 offset() const;

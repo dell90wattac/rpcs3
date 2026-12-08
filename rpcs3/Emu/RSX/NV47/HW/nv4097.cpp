@@ -6,6 +6,7 @@
 #include "Emu/RSX/Common/BufferUtils.h"
 #include "Emu/system_config.h"
 #include "Emu/RSX/vd1_ticket.h" // vanillad1: X548.3 S1
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
 
 #define RSX(ctx) ctx->rsxthr
 #define REGS(ctx) ctx->register_state // vanillad1: X548.3 S1 step 0: the context's register file (inline = the global)
@@ -48,7 +49,8 @@ namespace rsx
 			const u32 last_constant_id = ((reg + ::size32(args) + 3) - NV4097_SET_TRANSFORM_CONSTANT) / 4; // Aligned div
 			const u32 load_index = load + constant_id;
 			const u32 load_count = last_constant_id - constant_id;
-			if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::mark_slots(load_index, load_count); // vanillad1: X548.3 S1
+			// vanillad1: X548.3 S1; S2.1: the command side's file only (mode 1: B's replay writes B's copy, unmarked)
+			if (vd1_ticket::g_on && REGS(ctx) == &rsx::method_registers) [[unlikely]] vd1_ticket::mark_slots(load_index, load_count);
 
 			if (!notify || !notify(ctx, load_index, load_count))
 			{
@@ -474,6 +476,7 @@ namespace rsx
 				}
 
 				REGS(ctx)->current_draw_clause.reset(primitive_type);
+				vd1_s2::sync(vd1_ticket::event::begin, true); // vanillad1: X548.3 S2.1: the begin ticket carries the fresh clause
 				RSX(ctx)->begin();
 				return;
 			}
@@ -507,10 +510,16 @@ namespace rsx
 			{
 				REGS(ctx)->current_draw_clause.compile();
 
+				// vanillad1: X548.3 S2.1: the end ticket carries the compiled clause; B draws (and walks) its own copy, then the
+				// command side replays the clause's barriers into its own file (mode 1 only; the mode is the draw's own)
+				const u32 vd1_b = vd1_halves::g_mode;
+				vd1_s2::sync(vd1_ticket::event::end, true);
+
 				if (g_cfg.video.disable_video_output)
 				{
 					RSX(ctx)->execute_nop_draw();
 					RSX(ctx)->rsx::thread::end();
+					if (vd1_b) [[unlikely]] vd1_s2::after_draw(ctx);
 					return;
 				}
 
@@ -521,6 +530,7 @@ namespace rsx
 				}
 
 				RSX(ctx)->end();
+				if (vd1_b) [[unlikely]] vd1_s2::after_draw(ctx);
 			}
 			else
 			{
@@ -537,6 +547,7 @@ namespace rsx
 
 		void clear(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::clear); // vanillad1: X548.3 S2.1: a sync point (one branch with SP80=0)
 			RSX(ctx)->clear_surface(arg);
 
 			RSX_CAPTURE_EVENT("clear");
@@ -620,6 +631,7 @@ namespace rsx
 
 		void get_report(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::report_get); // vanillad1: X548.3 S2.1: a sync point
 			u8 type = arg >> 24;
 			u32 offset = arg & 0xffffff;
 
@@ -653,6 +665,7 @@ namespace rsx
 
 		void clear_report_value(context* ctx, u32 /*reg*/, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::report_clear); // vanillad1: X548.3 S2.1: a sync point
 			switch (arg)
 			{
 			case CELL_GCM_ZPASS_PIXEL_CNT:
@@ -668,6 +681,7 @@ namespace rsx
 
 		void set_render_mode(context* ctx, u32, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::render_mode); // vanillad1: X548.3 S2.1: a sync point
 			const u32 mode = arg >> 24;
 			switch (mode)
 			{
@@ -721,16 +735,19 @@ namespace rsx
 
 		void set_zcull_render_enable(context* ctx, u32, u32)
 		{
+			vd1_s2::sync(vd1_ticket::event::zcull_state); // vanillad1: X548.3 S2.1: a sync point
 			RSX(ctx)->notify_zcull_info_changed();
 		}
 
 		void set_zcull_stats_enable(context* ctx, u32, u32)
 		{
+			vd1_s2::sync(vd1_ticket::event::zcull_state); // vanillad1: X548.3 S2.1: a sync point
 			RSX(ctx)->notify_zcull_info_changed();
 		}
 
 		void set_zcull_pixel_count_enable(context* ctx, u32, u32)
 		{
+			vd1_s2::sync(vd1_ticket::event::zcull_state); // vanillad1: X548.3 S2.1: a sync point
 			RSX(ctx)->notify_zcull_info_changed();
 		}
 
@@ -738,6 +755,7 @@ namespace rsx
 
 		void set_notify(context* ctx, u32 /*reg*/, u32 /*arg*/)
 		{
+			vd1_s2::sync(vd1_ticket::event::notify); // vanillad1: X548.3 S2.1: a sync point
 			const u32 location = REGS(ctx)->context_dma_notify();
 			const u32 index = (location & 0x7) ^ 0x7;
 
@@ -763,6 +781,7 @@ namespace rsx
 
 		void texture_read_semaphore_release(context* ctx, u32 reg, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::label_texread); // vanillad1: X548.3 S2.1: a sync point
 			// Pipeline barrier seems to be equivalent to a SHADER_READ stage barrier.
 			// Ideally the GPU only needs to have cached all textures declared up to this point before writing the label.
 
@@ -796,6 +815,7 @@ namespace rsx
 
 		void back_end_write_semaphore_release(context* ctx, u32 reg, u32 arg)
 		{
+			vd1_s2::sync(vd1_ticket::event::label_backend); // vanillad1: X548.3 S2.1: a sync point
 			// Full pipeline barrier. GPU must flush pipeline before writing the label
 
 			const u32 offset = REGS(ctx)->semaphore_offset_4097();
@@ -820,6 +840,7 @@ namespace rsx
 
 		void sync(context* ctx, u32, u32)
 		{
+			vd1_s2::sync(vd1_ticket::event::sync); // vanillad1: X548.3 S2.1: a sync point (NV4097_WAIT_FOR_IDLE)
 			RSX(ctx)->sync();
 		}
 	}

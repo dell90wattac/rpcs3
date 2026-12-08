@@ -115,6 +115,11 @@ namespace rsx
 			return *this;
 		}
 
+		// vanillad1: X548.3 S1 G2: the texture-unit views (and vertex_arrays_info below) are bound at construction to this
+		// object's own registers, and operator= copies the words, never the views: a second rsx_state (S2's back-half copy) has
+		// views of its own words. So a back-half read goes through rsx::back_regs().fragment_textures[i], never a view taken
+		// from another file, and B's copy must be a constructed rsx_state (copy-constructed or assigned), never memcpy'd or
+		// placed in raw storage. vd1_views_bound_here() checks it (S2: ensure() it where g_back_regs is swapped).
 		std::array<fragment_texture, 16> fragment_textures;
 		std::array<vertex_texture, 4> vertex_textures;
 
@@ -172,6 +177,15 @@ namespace rsx
 		}
 
 		~rsx_state() = default;
+
+		// vanillad1: X548.3 S1 G2: every view reads this object's words (see fragment_textures above)
+		bool vd1_views_bound_here() const
+		{
+			for (const auto& t : fragment_textures) if (t.vd1_regs() != &registers) return false;
+			for (const auto& t : vertex_textures) if (t.vd1_regs() != &registers) return false;
+			for (const auto& a : vertex_arrays_info) if (a.vd1_regs() != &registers) return false;
+			return true;
+		}
 
 		void decode(u32 reg, u32 value);
 

@@ -28,6 +28,8 @@ public:
 	{
 	}
 
+	const std::array<u32, 0x10000 / 4>* vd1_regs() const { return &registers; } // vanillad1: X548.3 S1 G2: rsx_state::vd1_views_bound_here
+
 	u32 offset() const
 	{
 		return registers[NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + index];
