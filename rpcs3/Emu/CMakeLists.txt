@@ -582,6 +582,7 @@ target_sources(rpcs3_emu PRIVATE
     RSX/RSXThread.cpp
     RSX/RSXZCULL.cpp
     RSX/rsx_methods.cpp
+    RSX/vd1_athread.cpp
     RSX/rsx_vertex_data.cpp
     RSX/Utils/rsx_utils.cpp
 )

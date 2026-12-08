@@ -104,6 +104,29 @@ namespace rsx
 			static_cast<f64>(at.calls_posting) / secs, at.calls_timed_posting, static_cast<f64>(at.publishes) / secs, payload, carry, own,
 			payload + carry + own);
 
+		// vanillad1: X548.3 T2 (mode 3): A's own stops (vd1_athread.h): the fences by cause with their wait, the wait steps by kind,
+		// the pauses, the push-buffer appends (immediate mode), the handlers given up at a stop
+		if (vd1_ev::t2())
+		{
+			auto& st = vd1_at::g_stops;
+			std::string fences;
+			for (u32 k = 0; k < 32; k++)
+			{
+				if (st.fences[k])
+				{
+					fmt::append(fences, " %c %llu (%.2f ms a second)", static_cast<char>(k | 0x40), st.fences[k], static_cast<f64>(st.tsc_fence[k]) * ms_tick / secs);
+				}
+			}
+
+			rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; A's stops: fences by cause:%s; wait steps: fence %llu, ring full %llu, reservation %llu, "
+				"fetch %llu, argument %llu, semaphore %llu, loop top %llu; pauses %llu; push-buffer appends %llu; handlers given up %llu",
+				vd1_halves::g_mode, fences.empty() ? " none" : fences.c_str(), st.waits[vd1_at::wait_fence], st.waits[vd1_at::wait_ring],
+				st.waits[vd1_at::wait_resv], st.waits[vd1_at::wait_fetch], st.waits[vd1_at::wait_arg], st.waits[vd1_at::wait_sema],
+				st.waits[vd1_at::wait_loop], st.pauses,
+				st.push_appends, st.again);
+			st = {};
+		}
+
 		at = {};
 		at.t_last_us = now;
 	}
@@ -142,6 +165,18 @@ namespace rsx
 		{
 			vd1_label_access::flush(ctx->rsxthr, static_cast<char>(p.why));
 		}
+	}
+
+	// vanillad1: X548.3 T2 (mode 3; vd1_athread.h fence): B reached A's fence: every event before it has run (B runs them one
+	// after another), GET came with the carry; the label batch flushed if A asked; then A may go on
+	void vd1_ev::exec_fence(context* ctx, const fence_t& p)
+	{
+		if (p.flags & position_label)
+		{
+			vd1_label_access::flush(ctx->rsxthr, static_cast<char>(p.why));
+		}
+
+		vd1_at::g_fence_done.store(u64{p.seq_lo} | (u64{p.seq_hi} << 32), std::memory_order_release);
 	}
 }
 
@@ -206,6 +241,16 @@ namespace rsx
 
 				while (read_put() == m_internal_get && !Emu.IsStopped())
 				{
+					if (vd1_ev::t2()) [[unlikely]]
+					{
+						// vanillad1: X548.3 T2 (mode 3): A is not the cpu thread: its own wait (a pause parks A here; B acks it)
+						if (!vd1_at::a_wait_step(vd1_at::wait_arg))
+						{
+							break;
+						}
+						continue;
+					}
+
 					m_thread->cpu_wait({});
 				}
 			}
@@ -328,7 +373,18 @@ namespace rsx
 							return {};
 						}
 
-						m_thread->cpu_wait({});
+						if (vd1_ev::t2()) [[unlikely]]
+						{
+							// vanillad1: X548.3 T2 (mode 3): A's own wait (as the stock thread's cpu_wait here: a pause parks A, the lock held)
+							if (!vd1_at::a_wait_step(vd1_at::wait_fetch))
+							{
+								return {};
+							}
+						}
+						else
+						{
+							m_thread->cpu_wait({});
+						}
 
 						const auto then = std::exchange(now, get_system_time());
 						start_time = now;
@@ -559,6 +615,18 @@ namespace rsx
 								m_vd1_spin_ea = addr; // vanillad1: X548.1 instruments: run_FIFO books the spin to this self-jump
 								data.reg = FIFO_EMPTY;
 								return;
+							}
+
+							// vanillad1: X548.3 T2 (mode 3): the break is A's only after B drained (q2: "A after B drained"): B may still
+							// hold work the game waits for (a label behind the jump's marker); a fence, then the word read again: changed
+							// = the game moved on (no break; the next read follows it), else the break as stock
+							if (vd1_ev::t2()) [[unlikely]]
+							{
+								if (!vd1_at::fence('J', true) || vm::read32(addr) != m_memwatch_cmp)
+								{
+									data.reg = FIFO_EMPTY;
+									return;
+								}
 							}
 
 							rsx_log.error("vanillad1 selfjump: RSX spun %.1fs on a jump-to-self at io 0x%x (ea 0x%x, cmd 0x%x) with put 0x%x; continuing at io 0x%x",
@@ -1928,6 +1996,53 @@ namespace rsx
 
 	void thread::run_FIFO()
 	{
+		// vanillad1: X548.3 T2 (mode 3, on A: vd1_athread.cpp's loop calls run_FIFO; B's on_task no longer does): on_task's loop-top
+		// work that is A's, in on_task's order, before anything is read: the cycle step (FCHAIN / TIGHT break at every 64th), the
+		// pause (A parks; B acks for both once A is parked and the stream drained), the rollback address (A's own position), the
+		// 64th cycle's local work that is A's (the FIFO reset; B's do_local_task leaves it in mode 3), A's frame-end part.
+		if (vd1_ev::t2()) [[unlikely]]
+		{
+			m_cycles_counter++;
+
+			if (external_interrupt_lock || (state & (cpu_flag::dbg_global_pause + cpu_flag::dbg_pause)))
+			{
+				vd1_at::a_wait_step(vd1_at::wait_loop); // parks A until the pause ends (a GET stop record first)
+				return;
+			}
+
+			if (sync_point_request && !in_begin_end)
+			{
+				restore_point = fifo_ctrl->get_pos();
+				saved_fifo_ret = fifo_ret_addr;
+				sync_point_request.release(false);
+			}
+
+			if ((m_eng_interrupt_mask & rsx::dma_control_interrupt) && !is_stopped())
+			{
+				// The FIFO reset (sys_rsx's set_rsx_dmactl, asked under the pause): do_local_task's block, A's (q2: PUT and GET at
+				// a FIFO reset are A's, only after B drained): a fence first; the new GET to B after (a stop record)
+				if (!vd1_at::fence('Z', false))
+				{
+					return;
+				}
+
+				if (const u64 get_put = new_get_put.exchange(u64{umax}); get_put != umax)
+				{
+					vm::_ptr<atomic_be_t<u64>>(dma_address + ::offset32(&RsxDmaControl::put))->release(get_put);
+					fifo_ctrl->set_get(static_cast<u32>(get_put));
+					fifo_ctrl->abort();
+					fifo_ret_addr = RSX_CALL_STACK_EMPTY;
+					last_known_code_start = static_cast<u32>(get_put);
+					sync_point_request.release(true);
+				}
+
+				m_eng_interrupt_mask.clear(rsx::dma_control_interrupt);
+				vd1_t1_idle_marker(false, 'Z');
+			}
+
+			vd1_at::run_a_jobs();
+		}
+
 		// vanillad1: X527.18 SPLIT (live SP41): this call's start; recorded only when it reaches the end of a dispatch (idle returns are not)
 		const u32 vd1_split = vd1::live(vd1::lf::SP41);
 		const u64 vd1_split_t0 = vd1_split ? utils::get_tsc() : 0;
@@ -1938,6 +2053,8 @@ namespace rsx
 		// vanillad1: X548.3 T1: mode 2, read once a run (the mode only changes at the flip, a quiet point outside any FIFO run):
 		// the per-command label-flush test below tests this local first
 		const bool vd1_t1_run = vd1_ev::t1();
+		// vanillad1: X548.3 T2: mode 3, this run is on A (the RSX thread's instruments, X548.1's idle waits, are B's then)
+		const bool vd1_t2_run = vd1_t1_run && vd1_ev::t2();
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -2113,8 +2230,11 @@ namespace rsx
 				}
 
 				// vanillad1: X548.1 instruments: the idle wait is open (sdsm's self-jump, another self-jump, or an empty list) until
-				// the next method is dispatched (the state block below)
-				if (const u32 vd1_ea = fifo_ctrl->vd1_spin_ea())
+				// the next method is dispatched (the state block below). X548.3 T2: not on A (mode 3: the instruments' state is B's)
+				if (vd1_t2_run) [[unlikely]]
+				{
+				}
+				else if (const u32 vd1_ea = fifo_ctrl->vd1_spin_ea())
 				{
 					rsx::vd1_wait::idle(vd1_ea == m_vd1_sdsm_wait_ea ? rsx::vd1_wait::k_sdsm : rsx::vd1_wait::k_selfjump, vd1_ea);
 				}
@@ -2248,7 +2368,7 @@ namespace rsx
 		if (const auto state = performance_counters.state;
 			state != FIFO::state::running)
 		{
-			rsx::vd1_wait::idle_end(); // vanillad1: X548.1 instruments: the idle wait ends before this method's dispatch
+			if (!vd1_t2_run) rsx::vd1_wait::idle_end(); // vanillad1: X548.1 instruments: the idle wait ends before this method's dispatch (X548.3 T2: not on A)
 
 			performance_counters.state = FIFO::state::running;
 
@@ -2689,7 +2809,9 @@ namespace rsx
 					method(m_ctx, reg, value);
 				}
 
-				if (state & cpu_flag::again)
+				// vanillad1: X548.3 T2: mode 3, A's own again (A is not the cpu thread: a handler that gave up at a stop sets it; B's
+				// flags are B's)
+				if (vd1_t2_run ? vd1_at::take_again() : !!(state & cpu_flag::again))
 				{
 					m_ctx->register_state->decode(reg, m_ctx->register_state->latch);
 					// vanillad1: X548.3 S2.1: a sync point inside the handler may have carried the word's first mark already
@@ -2700,7 +2822,7 @@ namespace rsx
 			else if (m_ctx->register_state->latch != value)
 			{
 				// Something changed, set signal flags if any specified
-				m_graphics_state |= state_signals[reg];
+				VD1_GS(m_ctx) |= state_signals[reg]; // vanillad1: X548.3 T2: A's own flags in mode 3 (carried to B), else the thread's
 			}
 		}
 		while (fifo_ctrl->read_unsafe(command) || vd1_fchain_next(command)); // vanillad1: X527.17 FCHAIN (SP18)
