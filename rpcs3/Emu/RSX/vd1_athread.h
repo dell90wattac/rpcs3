@@ -181,7 +181,7 @@ namespace rsx::vd1_at
 	// words, the look-ahead, the watched self-jump, the RET look, the acquire's word) A tests the read range against the live
 	// entries and fences only on overlap. A post whose range overlaps the FIFO packet A is still reading (fast mode reads its
 	// words from memory later) fences at once. NV308A's hooked words (B decides their writes) fence at once as before.
-	// vanillad1: X548.3 T2 review (s2t_brief.md (d) 5): lazy only with VD1_LAZY=1 (non-zero); unset or 0: every fence as before (T,
+	// vanillad1: X548.3 T2: lazy by default in modes 3-4 (the gate passed, the lead 2026-12-08); VD1_LAZY=0: every fence as before (T,
 	// I, N after each post, Q at each acquire), no entries. The early-read net (VD1_LAZYNET=0 off; on by default with lazy): A's
 	// every word read in a packet, and every decision once taken, checked against the live entries; a read inside one without a
 	// fence is counted (0 by construction; the real check is vd1_earlyread.h's, SP80=4).

@@ -725,10 +725,10 @@ namespace rsx::vd1_at
 
 	void lz_reset(thread* /*rsx*/) // vanillad1: X548.3 T2 review E5: B's struct no longer read here (the snapshot)
 	{
-		// vanillad1: X548.3 T2 review (s2t_brief.md (d) 5): lazy only with VD1_LAZY set non-zero (unset / 0: every fence as before);
+		// vanillad1: X548.3 T2: lazy by default in modes 3-4 since the gate passed (the lead, 2026-12-08); VD1_LAZY=0: every fence as before;
 		// the net on by default with lazy
 		const auto env = [](const char* name, bool dflt) { const char* e = std::getenv(name); return !e || !*e ? dflt : std::atoi(e) != 0; };
-		const bool on = env("VD1_LAZY", false);
+		const bool on = env("VD1_LAZY", true);
 		const bool net = on && env("VD1_LAZYNET", true);
 
 		for (u32 i = 0; i < s_lz_n; i++)
