@@ -1076,7 +1076,7 @@ namespace rsx
 				vd1_s2::post(vd1_ticket::event::label_texread, vd1_ev::label_t{ reg, addr, arg, flags });
 				if (vd1_ev::t2()) [[unlikely]]
 				{
-					vd1_at::lz_add_label(addr); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush
+					vd1_at::lz_add_label(addr, arg, true); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush (Q-pass: its value)
 				}
 				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
 			}
@@ -1103,7 +1103,7 @@ namespace rsx
 				vd1_s2::post(vd1_ticket::event::label_backend, vd1_ev::label_t{ reg, addr, val, vd1_ev::label_write }); // B: write_gcm_label<true, true>
 				if (vd1_ev::t2()) [[unlikely]]
 				{
-					vd1_at::lz_add_label(addr); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush
+					vd1_at::lz_add_label(addr, val, true); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush (Q-pass: its value)
 				}
 				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
 			}

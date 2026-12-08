@@ -215,6 +215,53 @@ namespace rsx
 			return true;
 		}
 
+		// vanillad1: X548.3 T2 (e) the I-cut's check (B, mode 3; re/notes/X548.3/icut_builder.md): the hooks are about to run on a
+		// word A posted without its stop. The backend's rule read now (the hooks' own moment and reads) and B's held NV0039 copy
+		// must lie inside the ranges A registered; anything else is counted (STREAM: "B's hooks outside A's ranges", must be 0)
+		// and the first three named: A may have read there early (EARLYREAD's records say whether it did)
+		static void vd1_icut_check(context* ctx, const vd1_ev::inline_308a_t& p, u32 word)
+		{
+			auto& sc = vd1_stream::g_ctr;
+			sc.icut_checked++;
+
+			const auto inside = [](u64 lo, u64 hi, bool has, u32 a_lo, u32 a_last) { return has && lo >= a_lo && hi - 1 <= a_last; };
+			thread::vd1_hook_writes_t w{};
+			bool ok = RSX(ctx)->vd1_hook_writes(p.dst_address, word, w); // false: sdsm's label now, which A took for another word
+			u64 out_lo = 0, out_hi = 0;
+			if (ok && w.lo < w.hi && !inside(w.lo, w.hi, (p.flags & vd1_ev::inline_hook_range) != 0, p.hook_lo, p.hook_last))
+			{
+				ok = false;
+				out_lo = w.lo;
+				out_hi = w.hi;
+			}
+			if (ok && w.held)
+			{
+				// nv0039.cpp holds a copy only with positive pitches (vd1_buffer_notify_back); its rows as vd1_at::start takes them
+				const auto& h = RSX(ctx)->m_vd1_nv0039_held;
+				if (h.state == vd1_nv0039_args::held && h.out_pitch > 0 && h.line_count)
+				{
+					const u64 lo = h.dst, hi = u64{h.dst} + u64(h.out_pitch) * (h.line_count - 1) + u64{h.line_length} * h.out_format;
+					if (hi > lo && !inside(lo, hi, (p.flags & vd1_ev::inline_hook_held) != 0, p.held_lo, p.held_last))
+					{
+						ok = false;
+						out_lo = lo;
+						out_hi = hi;
+					}
+				}
+			}
+
+			if (!ok)
+			{
+				if (sc.icut_miss < 3)
+				{
+					sc.icut_miss_ea[sc.icut_miss] = p.dst_address;
+					sc.icut_miss_lo[sc.icut_miss] = out_lo;
+					sc.icut_miss_hi[sc.icut_miss] = out_hi;
+				}
+				sc.icut_miss++;
+			}
+		}
+
 		static void vd1_color_back(context* ctx, const vd1_ev::inline_308a_t& p, const u32* words)
 		{
 			const bool vd1_t = (p.flags & vd1_ev::inline_timed) != 0; // vanillad1: X548.3 NV308A 10s (SP59 at the handler)
@@ -233,6 +280,11 @@ namespace rsx
 			if (p.format == 0) // a8r8g8b8 / y32
 			{
 				const u32 data_length = count * 4;
+
+				if (p.flags & vd1_ev::inline_hook_cut) [[unlikely]] // vanillad1: X548.3 T2 (e): only A sets it (mode 3, lazy, one word)
+				{
+					vd1_icut_check(ctx, p, words[0]);
+				}
 
 				// vanillad1: GPU lighting (X300.2): Destiny's "G-buffer ready" word (one inline word 0x60606060 into main
 				// memory): the backend may light the frame on the GPU and retire the SPU job before the word lands
@@ -373,28 +425,58 @@ namespace rsx
 				}
 
 				ensure(p.count <= vd1_ev::inline_308a_max_words); // vanillad1: X548.3 T2 cut: the payload's bound (vd1_ev::max_payload_words)
+
+				// vanillad1: X548.3 T2 (e) the I-cut (mode 3, lazy; vd1_athread.h icut_plan; re/notes/X548.3/icut_builder.md step 1):
+				// a hooked word (vd1_color_back's test: one 32-bit word, the lighting word 0x60606060 or any word with sdsm's GPU
+				// path on) whose hooks' writes the backend names now (rsx::thread::vd1_hook_writes: the lighting word's tile counter
+				// and the held NV0039 copy; nothing for a word that is not sdsm's label) goes lazy like any other word: the ranges
+				// ride the event (B checks them at the hooks' moment) and become pending entries 'G' after the post. sdsm's label
+				// (its write-backs are B's to decide) keeps the stop at once. Planned before the post: the event carries the plan.
+				const bool vd1_t2 = vd1_ev::t2();
+				const bool hooked = vd1_t2 && p.format == 0 && p.count == 1 && (fifo_span[0] == 0x60606060u || RSX(ctx)->m_vd1_sdsm_on);
+				vd1_at::icut_t plan{};
+				const bool cut = vd1_t2 && hooked && vd1_at::g_lz_on && vd1_at::icut_plan(RSX(ctx), p.dst_address, fifo_span[0], plan);
+				if (cut) [[unlikely]]
+				{
+					p.flags |= vd1_ev::inline_hook_cut;
+					if (plan.lo < plan.hi)
+					{
+						p.flags |= vd1_ev::inline_hook_range;
+						p.hook_lo = static_cast<u32>(plan.lo);
+						p.hook_last = static_cast<u32>(plan.hi - 1);
+					}
+					if (plan.held_lo < plan.held_hi)
+					{
+						p.flags |= vd1_ev::inline_hook_held;
+						p.held_lo = static_cast<u32>(plan.held_lo);
+						p.held_last = static_cast<u32>(plan.held_hi - 1);
+					}
+				}
+
 				vd1_s2::post(vd1_ticket::event::inline_308a, p, fifo_span.data(), p.count);
 
 				// vanillad1: X548.3 T2 (mode 3): B writes the words into guest memory A could read next (the SPU jobs' start words,
 				// command memory): A's stop at each, the conservative form (s2_plan.md decision 5)
 				// vanillad1: X548.3 T2 lazy (vd1_athread.h): with VD1_LAZY on (the default) the words' range goes on A's pending
-				// list, unless vd1_color_back's hooks may run (one 32-bit word: the lighting word 0x60606060 (the GPU lighting,
-				// the held NV0039 copy), or any word with sdsm's GPU path on (m_vd1_sdsm_on, a constant since the backend's
-				// constructor)): their writes are B's to decide (surface write-backs, the SPU jobs retired), so the stop at once
-				if (vd1_ev::t2()) [[unlikely]]
+				// list, unless vd1_color_back's hooks may run with writes nobody can name before they do (above: sdsm's label, or
+				// VD1_ICUT=0): the stop at once
+				if (vd1_t2) [[unlikely]]
 				{
-					const bool hooked = p.format == 0 && p.count == 1 && (fifo_span[0] == 0x60606060u || RSX(ctx)->m_vd1_sdsm_on);
 					if (!vd1_at::g_lz_on)
 					{
 						vd1_at::fence('I', false);
 					}
-					else if (hooked)
+					else if (hooked && !cut)
 					{
 						vd1_at::lz_fence_now('I');
 					}
 					else
 					{
 						vd1_at::lz_add('I', p.dst_address, u64{p.dst_address} + u64{p.count} * (p.format == 0 ? 4u : 2u));
+						if (cut)
+						{
+							vd1_at::icut_post(plan);
+						}
 					}
 				}
 			}

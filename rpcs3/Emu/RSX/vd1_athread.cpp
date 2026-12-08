@@ -431,6 +431,8 @@ namespace rsx::vd1_at
 			char cause = 0;
 			bool open = false;  // a label whose flush marker A has not posted yet: its retire moves to that marker's (lz_flush_posted)
 			bool dead = false;  // retired and uncounted (popped once it reaches the front)
+			bool has_value = false; // vanillad1: X548.3 T2 Q-pass: a label whose written value A knows (value)
+			u32 value = 0;
 		};
 
 		constexpr u32 lz_cap = 4096;
@@ -749,6 +751,18 @@ namespace rsx::vd1_at
 		g_lz_on = on;
 		g_lz_net = net;
 
+		// vanillad1: X548.3 T2 (e) (icut_builder.md): the I-cut and the Q-pass, on by default with lazy
+		const bool icut = on && env("VD1_ICUT", true);
+		const bool qpass = on && env("VD1_QPASS", true);
+		if (icut != g_icut_on || qpass != g_qpass_on)
+		{
+			rsx_log.notice("vanillad1: X548.3 T2 (e): NV308A's hooked words %s (VD1_ICUT); an acquire on a value A's own pending label writes %s (VD1_QPASS)",
+				icut ? "lazy where the backend names the hooks' writes (sdsm's label keeps its stop)" : "stop at once (as before)",
+				qpass ? "passes, B waiting for the value at the acquire's event" : "stops (as before)");
+		}
+		g_icut_on = icut;
+		g_qpass_on = qpass;
+
 		if (!on)
 		{
 			return;
@@ -858,7 +872,7 @@ namespace rsx::vd1_at
 		return lz_push(cause, lo, hi, lz_head(), false);
 	}
 
-	bool lz_add_label(u32 addr)
+	bool lz_add_label(u32 addr, u32 value, bool known)
 	{
 		if (!g_lz_on)
 		{
@@ -872,7 +886,14 @@ namespace rsx::vd1_at
 			return ok;
 		}
 
-		return lz_push('L', addr, u64{addr} + 4, lz_head(), true);
+		ok = lz_push('L', addr, u64{addr} + 4, lz_head(), true);
+
+		// vanillad1: X548.3 T2 Q-pass: the value the label writes (lz_push put the entry last; the hull of lz_room's overflow
+		// path is made before it, so this is the label's own)
+		lz_entry& e = lz_at(s_lz_n - 1);
+		e.has_value = known;
+		e.value = value;
+		return ok;
 	}
 
 	char lz_pending(u32 lo, u32 len)
@@ -969,5 +990,111 @@ namespace rsx::vd1_at
 		g_lazy.sites[cause & 31]++;
 		g_lazy.at_site[cause & 31]++;
 		return lz_fenced(fence(cause, false), 0, 0, 'S');
+	}
+
+	// ---- vanillad1: X548.3 T2 (e) the I-cut and the Q-pass (vd1_athread.h; re/notes/X548.3/icut_builder.md) ----
+
+	bool icut_plan(thread* rsx, u32 ea, u32 word, icut_t& out)
+	{
+		out = {};
+		auto& c = g_icut;
+		c.hooked++;
+
+		thread::vd1_hook_writes_t w{};
+		if (!g_icut_on || !rsx->vd1_hook_writes(ea, word, w))
+		{
+			c.kept++;
+			return false;
+		}
+
+		if (w.lo < w.hi)
+		{
+			out.lo = w.lo;
+			out.hi = std::min(w.hi, lz_space);
+		}
+
+		// The held copy the hooks release: only the previous NV0039 A posted can have left one (nv0039.cpp holds it at its own
+		// back half); its range as the flips' 'H' and the next NV0039's hull take it (none since the run began: none held)
+		out.held = w.held;
+		if (w.held && s_prev_n_lo < s_prev_n_hi)
+		{
+			out.held_lo = s_prev_n_lo;
+			out.held_hi = s_prev_n_hi;
+		}
+
+		c.cut++;
+		c.cut_light += w.held ? 1 : 0;
+		c.cut_ctr += out.lo < out.hi ? 1 : 0;
+		c.cut_held += out.held_lo < out.held_hi ? 1 : 0;
+		return true;
+	}
+
+	bool icut_post(const icut_t& plan)
+	{
+		bool ok = true;
+		if (plan.lo < plan.hi)
+		{
+			ok = lz_add('G', plan.lo, plan.hi) && ok;
+		}
+		if (plan.held_lo < plan.held_hi)
+		{
+			ok = lz_add('G', plan.held_lo, plan.held_hi) && ok;
+		}
+		return ok;
+	}
+
+	bool lz_acquire_known(u32 addr, u32 arg)
+	{
+		if (!g_lz_on || !g_qpass_on || !lz_hit(addr, 4))
+		{
+			return false;
+		}
+
+		// The newest live write A posted over the word decides (stream order: B runs them in it; a later one overwrites an
+		// earlier). An open label (its flush marker not posted) never passes: B's wait could then outlast a batch nobody
+		// flushes (none is open at an acquire: the dispatch posts the 'A' marker before it whenever a label may be open)
+		const u64 lo = addr, hi = u64{addr} + 4;
+		const u64 ret = lz_retired();
+		auto& c = g_icut;
+		for (u32 i = s_lz_n; i-- > 0;)
+		{
+			const lz_entry& e = lz_at(i);
+			if (e.dead || (!e.open && e.retire <= ret) || e.hi <= lo || hi <= e.lo)
+			{
+				continue;
+			}
+
+			c.q_tested++;
+			if (e.cause == 'L' && e.has_value && !e.open && e.lo == lo && e.hi == hi)
+			{
+				if (e.value == arg)
+				{
+					c.q_pass++;
+					g_lazy.sites['Q' & 31]++; // the lazy line's "acquires" stays every acquire (lz_acquire is not called for this one)
+					return true;
+				}
+
+				c.q_other++;
+				return false;
+			}
+
+			c.q_not_label++;
+			return false;
+		}
+
+		return false;
+	}
+
+	void icut_log(f64 secs)
+	{
+		auto& c = g_icut;
+		const auto per_s = [&](u64 v) { return static_cast<f64>(v) / secs; };
+		rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; A's I-cut %s, Q-pass %s: NV308A's hooked words %llu (%.1f a second): posted without a stop "
+			"%llu (the lighting word %llu; with the hook's counter range %llu, with the held copy's range %llu), stopped at once %llu (sdsm's label: its "
+			"writes are B's to decide; or the cut off); acquires over a write A posted %llu: passed on the value the newest one (a label) writes %llu, a "
+			"label of another value %llu (stopped: the game writes it), another kind of write %llu (stopped)",
+			vd1_halves::g_mode, g_icut_on ? "on" : "off", g_qpass_on ? "on" : "off", c.hooked, per_s(c.hooked), c.cut, c.cut_light, c.cut_ctr, c.cut_held,
+			c.kept, c.q_tested, c.q_pass, c.q_other, c.q_not_label);
+		c = {};
 	}
 }

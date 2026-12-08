@@ -169,7 +169,14 @@ namespace rsx::vd1_ev
 	struct acquire_t     // nv406e.cpp semaphore_acquire: B's two acts before A reads the word (A then waits on its own)
 	{
 		u32 addr;        // A: the semaphore's address (get_address of offset and context DMA); B: sync request + rehash mark
+		// vanillad1: X548.3 T2 Q-pass (mode 3; re/notes/X548.3/icut_builder.md "'Q'"): with acquire_known, A passed without its
+		// stop (the newest write A posted over the word is a label of this very value): B waits for the value here, as stock's
+		// handler waits (GET published first when it must wait). Zero in modes 0-2 (acquire_t{ addr }).
+		u32 arg = 0;     // A: the value waited for
+		u32 get = 0;     // A: its FIFO position at the handler (stock's flush_fifo publishes it before the spin)
+		u32 flags = 0;   // A: acquire_known
 	};
+	inline constexpr u32 acquire_known = 1;
 
 	struct report_get_t  // nv4097.cpp get_report: B reads the zcull stats into the report (or the bad type's timer)
 	{
@@ -253,11 +260,20 @@ namespace rsx::vd1_ev
 		u32 dst_dma;     // A: blit_engine_output_location_nv3062()
 		u32 dst_offset;  // A: blit_engine_output_offset_nv3062() (for invalidate_fragment_program)
 		u32 count;       // A: the words taken from the FIFO (the tail's length)
-		u32 flags;       // A: inline_non_inc, inline_strict_sync, inline_timed
+		u32 flags;       // A: inline_non_inc, inline_strict_sync, inline_timed; X548.3 T2 I-cut: inline_hook_*
+		// vanillad1: X548.3 T2 I-cut (mode 3; re/notes/X548.3/icut_builder.md): a hooked word A posted without its fence: the
+		// ranges A registered for the hooks (inclusive ends), for B's check at the hooks' moment. Zero in modes 0-2.
+		u32 hook_lo;     // A: the range a hook may write (rsx::thread::vd1_hook_writes), with inline_hook_range
+		u32 hook_last;
+		u32 held_lo;     // A: the held NV0039 copy's range (the previous NV0039's), with inline_hook_held
+		u32 held_last;
 	};
 	inline constexpr u32 inline_non_inc = 1;     // fifo_ctrl->last_cmd() has the non-increment bit: only the last word moves
 	inline constexpr u32 inline_strict_sync = 2; // one word in strict mode without relaxed zcull sync: B syncs first
 	inline constexpr u32 inline_timed = 4;       // SP59 was on at the handler (NV308A 10s parts timed by B)
+	inline constexpr u32 inline_hook_cut = 8;    // vanillad1: X548.3 T2 I-cut: a hooked word A did not fence for (B checks)
+	inline constexpr u32 inline_hook_range = 16; // ... hook_lo / hook_last hold a registered range
+	inline constexpr u32 inline_hook_held = 32;  // ... held_lo / held_last hold the registered held-copy range
 	// vanillad1: X548.3 T2 cut: the most words one COLOR call takes (the front's method range: min(0x700 - index, out_x_max -
 	// index) <= 0x700; the handler ensure()s it), so the largest payload is known (max_payload_words below)
 	inline constexpr u32 inline_308a_max_words = 0x700;

@@ -180,7 +180,8 @@ namespace rsx::vd1_at
 	// pending until the label-flush marker after it has run too (B's batch). Before every read of guest memory (the FIFO's
 	// words, the look-ahead, the watched self-jump, the RET look, the acquire's word) A tests the read range against the live
 	// entries and fences only on overlap. A post whose range overlaps the FIFO packet A is still reading (fast mode reads its
-	// words from memory later) fences at once. NV308A's hooked words (B decides their writes) fence at once as before.
+	// words from memory later) fences at once. NV308A's hooked words fence at once when the backend cannot name their writes (sdsm's label; X548.3 T2 (e)
+	// the I-cut below makes the others lazy: entries 'G').
 	// vanillad1: X548.3 T2: lazy by default in modes 3-4 (the gate passed, the lead 2026-12-08); VD1_LAZY=0: every fence as before (T,
 	// I, N after each post, Q at each acquire), no entries. The early-read net (VD1_LAZYNET=0 off; on by default with lazy): A's
 	// every word read in a packet, and every decision once taken, checked against the live entries; a read inside one without a
@@ -230,11 +231,12 @@ namespace rsx::vd1_at
 
 	// A, right after posting an event whose back half writes [lo, hi) (hi up to 2^32; lo >= hi: the whole address space).
 	// cause: 'T' NV3089, 'N' NV0039 (made the hull with the previous NV0039's range: the G-buffer copy B may hold until the
-	// next one), 'I' NV308A (not hooked), 'R' a report or notify, 'C' the RSX context area (flips, the queue, a user command,
-	// the reference). Lazy off: nothing (the handlers keep their old fence). false = given up
+	// next one), 'I' NV308A (its words), 'G' its hooks' writes (the I-cut), 'R' a report or notify, 'C' the RSX context
+	// area (flips, the queue, a user command, the reference). Lazy off: nothing (the handlers keep their old fence). false = given up
 	bool lz_add(char cause, u64 lo, u64 hi);
 	// A label (4 bytes at addr), open until A posts the next label-flush marker (lz_flush_posted)
-	bool lz_add_label(u32 addr);
+	// vanillad1: X548.3 T2 Q-pass: with known, value = what B's label writes there (the acquire's pass compares it)
+	bool lz_add_label(u32 addr, u32 value = 0, bool known = false);
 	// A posted a label-flush marker (a position or fence with position_label): the open labels retire with it
 	void lz_flush_posted();
 	// The acquire's stop: lazy, a fence only when a live entry overlaps [addr, addr + 4); off, the old fence 'Q'
@@ -250,6 +252,46 @@ namespace rsx::vd1_at
 	// A only, read only: the cause of a live entry overlapping [lo, lo + len), 0 if none (for the late-read check, mode 4: an
 	// A hash taken inside a pending B write is expected to differ from B's; nothing here fences)
 	char lz_pending(u32 lo, u32 len);
+
+	// ---- vanillad1: X548.3 T2 (e) the I-cut and the Q-pass (s2t_brief.md "After the first timed read"; re/notes/X548.3/
+	// icut_builder.md). Both on by default with lazy (VD1_ICUT=0 / VD1_QPASS=0: the fence as before), read at lz_reset. ----
+	inline bool g_icut_on = false;  // A only: NV308A's hooked words whose writes the backend can name go lazy
+	inline bool g_qpass_on = false; // A only: an acquire on a value A's own pending label writes passes, B waits at its event
+
+	// The I-cut: A, before posting a hooked NV308A word (one 32-bit word: the lighting word, or any word with sdsm's GPU path
+	// on): what its hooks write (rsx::thread::vd1_hook_writes: the backend's rule next to the hooks) and the held NV0039
+	// copy's range (A's previous NV0039). false = keep the fence (sdsm's label, an unknown backend, the cut off).
+	struct icut_t
+	{
+		u64 lo = 0, hi = 0;           // a hook's own range (lo >= hi: none)
+		u64 held_lo = 0, held_hi = 0; // the held copy's (lo >= hi: none: A knows of no NV0039 since its run began)
+		bool held = false;            // the hooks release the held copy
+	};
+	bool icut_plan(thread* rsx, u32 ea, u32 word, icut_t& out);
+	// ... right after the post: the planned ranges as entries of their own cause 'G' (the word's own copy stays 'I')
+	bool icut_post(const icut_t& plan);
+
+	// The Q-pass: A, at an acquire, before posting it: true = the newest live write A posted over [addr, addr + 4) is a label
+	// of exactly that word with the value arg (a label's value: lz_add_label's), so the word holds arg once B has run it: A
+	// passes without a stop or a read; B waits for the value at the acquire's event (vd1_events.h acquire_known). Counted.
+	bool lz_acquire_known(u32 addr, u32 arg);
+
+	// A's own counters for the I-cut and the Q-pass (A only; the line: icut_log, from RSXFIFO.cpp's A line every 10 s)
+	struct icut_ctr_t
+	{
+		u64 hooked = 0;      // hooked words posted with lazy on
+		u64 cut = 0;         // ... posted without their fence (the ranges registered)
+		u64 cut_light = 0;   // ... of them the lighting word
+		u64 cut_ctr = 0;     // ... with a counter range registered (the lighting swap's tile counter)
+		u64 cut_held = 0;    // ... with a held-copy range registered
+		u64 kept = 0;        // ... fenced at once (vd1_hook_writes said unknown: sdsm's label; or the cut off)
+		u64 q_tested = 0;    // acquires with a live write over the word (VD1_QPASS on)
+		u64 q_pass = 0;      // ... passed: the newest is a label of the value waited for
+		u64 q_other = 0;     // ... a label of another value (the guest must write it: the stop as before)
+		u64 q_not_label = 0; // ... another kind of write (a context-area flip, a report, a transfer): the stop as before
+	};
+	inline icut_ctr_t g_icut{}; // A only
+	void icut_log(f64 secs);    // A's line ("A's I-cut and Q-pass"), then the counters reset
 
 	struct lazy_t
 	{

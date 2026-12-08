@@ -208,6 +208,7 @@ namespace rsx
 				lz.sites['Q' & 31], lz.at_site['Q' & 31], q_by.empty() ? " none" : q_by.c_str(), by_site.empty() ? " none" : by_site.c_str(), lz.slow,
 				lz.high_water, lz.overflow, lz.net_early, lz.net_checks, early.c_str());
 			lz = {};
+			vd1_at::icut_log(secs); // vanillad1: X548.3 T2 (e): A's I-cut and Q-pass line (vd1_athread.cpp)
 		}
 
 		at = {};

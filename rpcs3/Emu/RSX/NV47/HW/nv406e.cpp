@@ -177,17 +177,36 @@ namespace rsx
 			{
 				const u32 addr = get_address(REGS(ctx)->semaphore_offset_406e(), REGS(ctx)->semaphore_context_dma_406e());
 
+				// vanillad1: X548.3 T2 Q-pass (mode 3; vd1_athread.h lz_acquire_known; re/notes/X548.3/icut_builder.md "'Q'"): the
+				// newest write A posted over the word is a label of this very value: A passes on it (no stop, no read) and B waits
+				// for the value at this event, as stock's handler waits here. Decided before the post (the event carries it)
+				const bool vd1_t2 = vd1_ev::t2();
+				const bool vd1_known = vd1_t2 && vd1_at::lz_acquire_known(addr, arg);
+
 				// B: the sync request and the rehash mark, stock's two acts before the word is read (A's stop in T2: B has run
 				// every ticket before this one when A reads the word)
-				vd1_s2::post(vd1_ticket::event::acquire, vd1_ev::acquire_t{ addr });
+				vd1_s2::post(vd1_ticket::event::acquire, vd1_known ?
+					vd1_ev::acquire_t{ addr, arg, RSX(ctx)->fifo_ctrl->get_pos(), vd1_ev::acquire_known } : vd1_ev::acquire_t{ addr });
 
 				// vanillad1: X548.3 T2 (mode 3): the sync request is A's own here (A notes the rollback address at its loop top;
 				// B's exec_acquire leaves it in mode 3), then A's stop: a fence, so B has run every event before this one (the
 				// acquire's own two acts, the label flush before it, GET) when A reads the word (q2 s2)
-				const bool vd1_t2 = vd1_ev::t2();
 				if (vd1_t2) [[unlikely]]
 				{
 					RSX(ctx)->sync_point_request.release(true);
+
+					// vanillad1: X548.3 T2 Q-pass: stock's "sema == arg" path on A (GET to B in a stop, the short wake delay; not for
+					// the flip semaphore), the value's wait being B's at the event just posted. EARLYREAD records nothing: A read nothing
+					if (vd1_known)
+					{
+						if (addr != RSX(ctx)->label_addr + 0x10)
+						{
+							vd1_flush_fifo(ctx);
+							RSX(ctx)->fifo_wake_delay(2);
+						}
+						return;
+					}
+
 					// vanillad1: X548.3 T2 lazy (vd1_athread.h; t2lazy_builder.md step 2): with VD1_LAZY on (the default) the fence only
 					// when a write A posted and B has not run yet (a label: until its flush marker has run) can land on the word;
 					// VD1_LAZY=0: the fence at each, as above
@@ -346,7 +365,7 @@ namespace rsx
 				vd1_s2::post(vd1_ticket::event::label_406e, vd1_ev::label_t{ reg, addr, arg, vd1_ev::label_write | request }); // B: write_gcm_label<false, true>
 				if (vd1_ev::t2()) [[unlikely]]
 				{
-					vd1_at::lz_add_label(addr); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush
+					vd1_at::lz_add_label(addr, arg, true); // vanillad1: X548.3 T2 lazy (vd1_athread.h): pending until B has run it and its flush (Q-pass: its value)
 				}
 				vd1_ev::g_a.label_maybe = true; // B may batch it (RSXFIFO.cpp's label-flush markers)
 			}
@@ -398,7 +417,69 @@ namespace rsx
 		dma.ref.store(p.arg);
 	}
 
-	void vd1_ev::exec_acquire(context* ctx, const acquire_t& /*p*/)
+	// vanillad1: X548.3 T2 Q-pass (B, mode 3; icut_builder.md "'Q'"): A passed this acquire on the value its own pending label
+	// writes; B waits for it here, at the acquire's place in the stream, as stock's handler (vd1_t1::semaphore_acquire's mode-0
+	// twin above): the first read; not yet: GET published (stock's flush_fifo before its spin), then stock's spin with its
+	// local tasks, the pause (cpu_wait: B acks mid-event with A quiet, review finding 3) and the driver timeout. Every event
+	// after the acquire runs after the word holds the value, as in stock. Counted for the STREAM line (B's counters).
+	static void vd1_b_acquire_wait(context* ctx, const vd1_ev::acquire_t& p)
+	{
+		thread* const rthr = RSX(ctx);
+		auto& sc = vd1_stream::g_ctr;
+		sc.b_acq_known++;
+
+		const auto& sema = vm::_ref<RsxSemaphore>(p.addr);
+		const auto& atomic_sema = vm::_ref<atomic_t<RsxSemaphore>>(p.addr);
+		if (sema == p.arg)
+		{
+			sc.b_acq_at_once++;
+			return;
+		}
+
+		const u64 t0 = utils::get_tsc();
+		rthr->ctrl->get.release(p.get);
+
+		u64 start = get_system_time();
+		u64 last_check_val = start;
+		while (sema != p.arg)
+		{
+			if (rthr->test_stopped())
+			{
+				break; // the emulator stops: B throws the stream away (vd1_b_run's vd1_leave)
+			}
+
+			if (const auto tdr = static_cast<u64>(g_cfg.video.driver_recovery_timeout))
+			{
+				const u64 current = get_system_time();
+				if (current - last_check_val > 20'000)
+				{
+					start += current - last_check_val; // an external pause (debugger, OS sleep), as stock
+				}
+				last_check_val = current;
+
+				if ((current - start) > tdr)
+				{
+					rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X (vanillad1: X548.3 T2: B's wait at a passed acquire)", p.addr);
+					sc.b_acq_timeout++;
+					break;
+				}
+			}
+
+			if (rthr->external_interrupt_lock || (rthr->state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause)
+			{
+				rthr->cpu_wait({});
+				continue;
+			}
+
+			rthr->on_semaphore_acquire_wait();
+			utils::spin_on_cacheline_once(atomic_sema, sema, 100);
+		}
+
+		sc.b_acq_waited++;
+		sc.tsc_b_acq += utils::get_tsc() - t0;
+	}
+
+	void vd1_ev::exec_acquire(context* ctx, const acquire_t& p)
 	{
 		if (!t2()) // vanillad1: X548.3 T2: mode 3's request is A's own (the handler)
 		{
@@ -407,5 +488,10 @@ namespace rsx
 
 		// Syncronization point, may be associated with memory changes without actually changing addresses
 		RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_needs_rehash;
+
+		if (p.flags & acquire_known) [[unlikely]] // vanillad1: X548.3 T2 Q-pass: never set in modes 0-2
+		{
+			vd1_b_acquire_wait(ctx, p);
+		}
 	}
 }

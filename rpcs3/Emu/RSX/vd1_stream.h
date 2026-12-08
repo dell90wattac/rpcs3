@@ -189,6 +189,18 @@ namespace rsx::vd1_stream
 		u64 lr_diff_behind = 0; // different, B was behind at A's moment (B's own writes still to come may explain it)
 		u64 lr_missing = 0;     // A's hash dropped (no room): not compared
 		u64 tsc_lr_b = 0;
+
+		// vanillad1: X548.3 T2 (e) (s2t_brief.md "After the first timed read" 4; re/notes/X548.3/icut_builder.md): B's side
+		u64 b_acq_known = 0;       // the Q-pass: acquires A passed on a known value (B waits for it at the event)
+		u64 b_acq_at_once = 0;     // ... the value already there at B's first read
+		u64 b_acq_waited = 0;      // ... B waited (stock's spin)
+		u64 b_acq_timeout = 0;     // ... the driver timeout ended the wait (as stock's)
+		u64 tsc_b_acq = 0;         // ... B's time waiting
+		u64 icut_checked = 0;      // the I-cut: hooked words A posted without a stop, checked by B at the hooks' moment
+		u64 icut_miss = 0;         // ... a hook's write (or the held copy) outside what A registered: must be 0
+		u64 icut_miss_ea[3]{};     // ... the first three: the word's address, the range outside (lo, hi; 0, 0: sdsm's label now)
+		u64 icut_miss_lo[3]{};
+		u64 icut_miss_hi[3]{};
 	};
 	static_assert(sizeof(counters_t) % 8 == 0 && std::is_trivially_copyable_v<counters_t>); // vanillad1: X548.3 T2: diffed as u64 words
 
