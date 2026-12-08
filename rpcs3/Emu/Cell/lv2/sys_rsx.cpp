@@ -10,9 +10,12 @@
 #include "Emu/RSX/Core/RSXEngLock.hpp"
 #include "Emu/RSX/Core/RSXReservationLock.hpp"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 T2: the split's mode (iounmap's pause in modes 3-4)
 #include "util/asm.hpp"
 #include "sys_event.h"
 #include "sys_vm.h"
+
+#include <optional> // vanillad1: X548.3 T2
 
 LOG_CHANNEL(sys_rsx);
 
@@ -569,6 +572,14 @@ error_code sys_rsx_context_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 
 	}
 
 	vm::writer_lock rlock;
+
+	// vanillad1: X548.3 T2 (SP80=3 / 4; q2: "iounmap takes no pause today; with B behind it must"): both halves paused, B drained
+	// (B acks only with A parked and the stream run), as iomap takes it: B translates io addresses late (its draws, the flips)
+	std::optional<rsx::eng_lock> vd1_pause;
+	if (rsx::vd1_halves::threaded()) [[unlikely]]
+	{
+		vd1_pause.emplace(render);
+	}
 
 	std::scoped_lock lock(render->sys_rsx_mtx);
 

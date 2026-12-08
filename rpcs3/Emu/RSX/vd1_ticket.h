@@ -269,7 +269,8 @@ namespace rsx::vd1_ticket
 
 		// vanillad1: X548.3 T1: mode 2's second net: back-half reads on the RSX thread outside B (0 = every back-half call of the
 		// command side goes through the executor)
-		if (const u64 foreign = g_outside_foreign.exchange(0); vd1_halves::g_mode == 2 || c.outside || foreign)
+		// vanillad1: X548.3 T2: modes 3-4 too (with SP66 on: "on other threads" = reads of B's file on A's thread or a game's)
+		if (const u64 foreign = g_outside_foreign.exchange(0); vd1_halves::g_mode >= 2 || c.outside || foreign)
 		{
 			auto f = [&](u32 i) { return c.outside_file[i] ? c.outside_file[i] : "-"; };
 			rsx_log.notice("vanillad1: TICKET 10s: SP80 mode %u; back-half reads outside the executor %llu (since boot %llu; on other threads %llu); first at %s:%u, %s:%u, "
@@ -414,6 +415,13 @@ namespace rsx::vd1_ticket
 
 	// vanillad1: X548.3 T2 cut: the header word 1 marks a record (vd1_split.h drain)
 	inline bool is_record(const u32* t) { return ((t[1] >> 16) & vd1_ev::rec_flag) != 0; }
+
+	// vanillad1: X548.3 T2 (modes 3-4): an oversize ticket (more than half the ring: only a huge inline-array clause) cannot be
+	// applied by A to B's file as on one thread; A builds it on the heap and posts a record with this bit (and rec_flag) whose
+	// payload is the vector's address (two words); B takes the ticket from there and frees it (vd1_split.h)
+	inline constexpr u32 rec_indirect = 128;
+	static_assert((rec_indirect & (vd1_ev::rec_flag | flag_full | flag_clause | flag_fresh | flag_carry | flag_payload | flag_b)) == 0);
+	inline constexpr u32 indirect_words = 4; // [0] 4, [1] kind | (rec_flag | rec_indirect) << 16, [2] [3] the pointer
 
 	// vanillad1: X548.3 T1: what a mode 2 ticket carries besides the marks and the clause (null = nothing: mode 1's ticket)
 	struct extra_t

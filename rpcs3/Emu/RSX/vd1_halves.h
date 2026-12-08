@@ -52,6 +52,26 @@ namespace rsx
 		inline bool g_net = false;
 #endif
 
+		// vanillad1: X548.3 T2 (s2t_brief.md "T2, the threads"; re/notes/X548.3/t2tb_builder.md): SP80=3 = the two threads (A, a
+		// thread of its own, runs the FIFO reader and the handlers and posts; B, the rsx::thread, runs the stream, the executor,
+		// the local tasks and the flips), SP80=4 = the same plus the late-read check (vd1_lateread.h). Modes 2-4 post events
+		// (posting()); modes 3-4 run them on the other thread (threaded()).
+		inline constexpr u32 mode_thr = 3;
+		inline constexpr u32 mode_lateread = 4;
+		inline bool posting() { return g_mode >= 2; }
+		inline bool threaded() { return g_mode >= mode_thr; }
+
+		// vanillad1: X548.3 T2: B's code that stock wrote against the global directly (rsx::method_registers / REGS(m_ctx): the
+		// surface options, the zcull status, the program invalidation, VKGSRender's clear and viewport): B's file in modes 3-4
+		// (the global is A's, moving on its own thread); the global in modes 0-2 as before (no net, no new count: in modes 1-2
+		// B's file equals the global at every event, so these reads were exact there). One load and branch.
+		inline rsx_state& b_file() { return g_mode >= mode_thr ? g_b_regs : method_registers; }
+
+		// vanillad1: X548.3 T2: B's thread in modes 3-4 (the RSX thread sets role_b at on_task's start; read only in modes 3-4).
+		// A's thread is told by vd1_at::is_a() (builder A's vd1_athread.h).
+		inline constexpr u8 role_b = 1;
+		inline thread_local u8 tl_role = 0;
+
 		// vanillad1: X548.3 s2b: the two writers (nothing with VD1_NOSPLIT)
 		inline void set_mode([[maybe_unused]] u32 m)
 		{
@@ -99,8 +119,18 @@ namespace rsx
 		inline context* g_a_ctx = nullptr; // vanillad1: X548.3 S2.1: the thread's m_ctx (the command side's), for the way back to mode 0
 
 		// vanillad1: X548.3 s2b: the reads with the net on (g_net set): the check, then the same pointer
+		// vanillad1: X548.3 T2: modes 3-4 (the net on only with SP66): the marks are A's (no missed sync: B's file is current at
+		// B's own place in the stream by construction); a read on any thread but B is counted (outside_b: "on other threads")
 		inline rsx_state& net_regs(const std::source_location& where)
 		{
+			if (g_mode >= mode_thr) [[unlikely]]
+			{
+				if (tl_role != role_b)
+				{
+					outside_b(where, false);
+				}
+				return *g_back_regs;
+			}
 			if (g_pending.load(std::memory_order_relaxed))
 			{
 				missed_sync(where, false);
@@ -114,6 +144,14 @@ namespace rsx
 
 		inline context* net_ctx(const std::source_location& where)
 		{
+			if (g_mode >= mode_thr) [[unlikely]] // vanillad1: X548.3 T2: as net_regs
+			{
+				if (tl_role != role_b)
+				{
+					outside_b(where, true);
+				}
+				return g_back_ctx;
+			}
 			if (g_pending.load(std::memory_order_relaxed))
 			{
 				missed_sync(where, true);

@@ -41,6 +41,7 @@
 #include "Common/vd1_textime.h" // vanillad1: X548.1 instruments: TEXTIME 10s (SP65)
 #include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 #include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80), its sync points and the stream
+#include "vd1_lateread.h" // vanillad1: X548.3 T2: the late-read check (SP80=4)
 
 namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
 {
@@ -980,7 +981,9 @@ namespace rsx
 			}
 		}
 
-		in_begin_end = true;
+		// vanillad1: X548.3 T2: modes 3-4: in_begin_end is A's (A's handlers set it on A's thread); B's flag is set by the
+		// executor from the event (vd1_s2::execute)
+		if (!vd1_halves::threaded()) [[likely]] in_begin_end = true;
 	}
 
 	void thread::end()
@@ -1049,7 +1052,7 @@ namespace rsx
 			s_vd1_draw_sync_sink = acc;
 		}
 
-		in_begin_end = false;
+		if (!vd1_halves::threaded()) [[likely]] in_begin_end = false; // vanillad1: X548.3 T2: modes 3-4: A's member (as begin)
 		m_frame_stats.draw_calls++;
 
 		regs.current_draw_clause.post_execute_cleanup(rsx::back_ctx()); // vanillad1: X548.3 S1
@@ -1191,6 +1194,332 @@ namespace rsx
 		}
 	}
 
+	// ---- vanillad1: X548.3 T2 (SP80=3 / 4, the two threads; s2t_brief.md "T2, the threads"; re/notes/X548.3/t2tb_builder.md) ----
+
+	bool thread::vd1_b_in_draw() const
+	{
+		return vd1_halves::threaded() ? vd1_s2::g_b.in_draw : in_begin_end;
+	}
+
+	// B's local work (on_task's block, B's parts): the local tasks (flush requests, async flips, the invalidation queue, the
+	// pipe flush; not the FIFO reset), the zcull unit, the host DMA control
+	void thread::vd1_b_local(FIFO::state st)
+	{
+		rsx::vd1_wait::local_scope vd1_local;
+		{ rsx::scoped_stat_timer vd1_timer(m_profiler.enabled, m_frame_stats.vd1_local); do_local_task(st); }
+		zcull_ctrl->update(this);
+		if (m_host_dma_ctrl)
+		{
+			m_host_dma_ctrl->update();
+		}
+	}
+
+	// B's pause ack in modes 3-4 (vd1_athread.h: "load a_quiet() FIRST, then drain the stream to empty, then set the ack;
+	// re-check a_quiet() before every ack"): A is parked (for this pause or for a switch) and posts nothing; B has run the stream.
+	// Then stock's wait_pause, but a second ack (the lock taken again at once) only if A is still quiet and the stream still run;
+	// else B returns to its loop and acks on a later turn. False: not now (A not yet quiet, or the stream not run).
+	bool thread::vd1_b_try_pause()
+	{
+		if (!vd1_at::a_quiet() || !vd1_s2::b_caught_up())
+		{
+			return false;
+		}
+
+		rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
+		for (;;)
+		{
+			if (g_cfg.video.multithreaded_rsx)
+			{
+				g_fxo->get<rsx::dma_manager>().sync();
+			}
+
+			external_interrupt_ack.store(true);
+
+			while (external_interrupt_lock && (cpu_flag::ret - state))
+			{
+				utils::pause();
+			}
+
+			external_interrupt_ack.store(false);
+
+			if (!(external_interrupt_lock && (cpu_flag::ret - state)) || !vd1_at::a_quiet() || !vd1_s2::b_caught_up())
+			{
+				return true;
+			}
+		}
+	}
+
+	// B's loop in modes 3-4 (the RSX thread, after loop_point switched; returns when the mode leaves 3-4 or the thread stops).
+	// Each turn: the pause (acked only with A parked and the stream run), a switch out (once A parked and the stream run), up to
+	// eight entries taken and run, then (caught up) A's fault and A's stop answered, and the local work every 64th turn or when
+	// the interrupt mask asks (a game thread's flush request, a flip, the invalidation queue), or B waits for A (spin, yield).
+	void thread::vd1_b_run()
+	{
+		auto& t = vd1_s2::g_thr;
+		auto& sc = vd1_stream::g_ctr;
+		vd1_halves::tl_role = vd1_halves::role_b;
+		u32 idle_n = 0;
+		bool switch_asked = false;
+
+		while (vd1_halves::threaded())
+		{
+			if (test_stopped())
+			{
+				return; // on_exit: vd1_b_shutdown
+			}
+
+			if (external_interrupt_lock) [[unlikely]]
+			{
+				if (vd1_b_try_pause())
+				{
+					if (!rsx_thread_running)
+					{
+						return;
+					}
+					continue;
+				}
+			}
+
+			if (switch_asked && vd1_s2::g_switch_want == vd1_s2::no_switch) [[unlikely]]
+			{
+				// SP80 went back to this mode before A parked (on_flip cleared the wish): A runs on (start again: A's cmd_run)
+				vd1_at::start(this);
+				switch_asked = false;
+			}
+
+			if (vd1_s2::g_switch_want != vd1_s2::no_switch) [[unlikely]]
+			{
+				// vd1_athread.h: ask A to park; keep taking until A is parked, take once more, then switch
+				if (!switch_asked)
+				{
+					vd1_at::ask_park();
+					switch_asked = true;
+				}
+
+				if (vd1_at::a_parked() && vd1_s2::b_caught_up() && !t.fault_req.load(std::memory_order_acquire))
+				{
+					const u32 want = vd1_s2::g_switch_want;
+					vd1_s2::g_switch_want = vd1_s2::no_switch;
+					switch_asked = false;
+					vd1_s2::switch_mode(want, ctrl ? +ctrl->get : 0u);
+					if (!vd1_halves::threaded())
+					{
+						return; // modes 0-2: on_task's loop runs the FIFO on this thread again
+					}
+					continue; // 3 <-> 4 went through 0: A runs again
+				}
+			}
+
+			const u32 n = vd1_s2::b_take_some(8);
+
+			if (!n)
+			{
+				// Caught up: A's fault (A is stopped in it, so this is A's place)
+				if (t.fault_req.load(std::memory_order_acquire)) [[unlikely]]
+				{
+					sc.b_faults++;
+					const bool handled = on_access_violation(t.fault_addr, t.fault_write);
+					t.fault_res.store(handled ? 1u : 0u, std::memory_order_relaxed);
+					t.fault_req.store(0, std::memory_order_release);
+				}
+			}
+
+			if ((++m_vd1_b_cycles & 63) == 0 || m_eng_interrupt_mask)
+			{
+				const u64 tl = utils::get_tsc();
+				vd1_b_local(n ? FIFO::state::running : FIFO::state::empty);
+				sc.b_locals++;
+				sc.tsc_b_local += utils::get_tsc() - tl;
+			}
+
+			if (n)
+			{
+				idle_n = 0;
+				continue;
+			}
+
+			// Waiting for A: spin, then yield (B's core is its own; A's posts are microseconds apart in play)
+			const u64 ti = utils::get_tsc();
+			sc.b_idle++;
+			if (idle_n++ < 256)
+			{
+				utils::pause();
+			}
+			else
+			{
+				std::this_thread::yield();
+			}
+			sc.tsc_b_idle += utils::get_tsc() - ti;
+		}
+	}
+
+	// The RSX thread stops (on_exit): A is told to exit (A's waits give up; a full ring's wait drops A's posts from then on);
+	// meanwhile B throws away what A still posts and answers A's fault (A never gives that up), until A's loop has ended; then
+	// A's thread is joined (vd1_at::shutdown)
+	void thread::vd1_b_shutdown()
+	{
+		auto& t = vd1_s2::g_thr;
+		if (!t.a_started)
+		{
+			return;
+		}
+
+		t.discard.store(true, std::memory_order_release);
+		vd1_at::g_cmd.store(vd1_at::cmd_exit, std::memory_order_release);
+		for (u32 st = vd1_at::g_state.load(std::memory_order_acquire); st != vd1_at::st_exited && st != vd1_at::st_none;
+			st = vd1_at::g_state.load(std::memory_order_acquire))
+		{
+			vd1_s2::b_take_some(1u << 16);
+			if (t.fault_req.load(std::memory_order_acquire))
+			{
+				const bool handled = on_access_violation(t.fault_addr, t.fault_write);
+				t.fault_res.store(handled ? 1u : 0u, std::memory_order_relaxed);
+				t.fault_req.store(0, std::memory_order_release);
+			}
+			std::this_thread::yield();
+		}
+
+		vd1_at::shutdown();
+		t.a_started = false;
+	}
+
+	// B at A's fence (vd1_split.h execute, before exec_fence lets A go on; A waits there, so the global and in_begin_end are
+	// still): SP66 on and no marks pending (post_raw sends them with the fence then) = B's file against the global; and B's
+	// draw flag against A's
+	void vd1_s2::b_check_at_fence(context* ctx)
+	{
+		auto& sc = vd1_stream::g_ctr;
+		sc.flag_checks++;
+		sc.flag_diffs += g_b.in_draw != ctx->rsxthr->in_begin_end;
+
+		if (vd1_ticket::check_mode() && !vd1_halves::g_pending.load(std::memory_order_acquire)) [[unlikely]]
+		{
+			const u64 t0 = utils::get_tsc();
+			sc.b_bar_compares++;
+			vd1_ticket::g_ctr.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
+			{
+				sc.b_bar_diffs += d;
+				vd1_ticket::g_ctr.diff_events++;
+				vd1_ticket::g_ctr.diff_words += d;
+				resync_b();
+			}
+			sc.tsc_compare += utils::get_tsc() - t0;
+		}
+	}
+
+	// ---- vanillad1: X548.3 T2 (mode 4): the late-read check's two sides (vd1_lateread.h) ----
+
+	void vd1_s2::lr_init()
+	{
+		vd1_lr::g_q.init();
+	}
+
+	// A, at the post (the stock moment of the back half): the event's guest reads hashed, queued for B
+	void vd1_s2::lr_note_a(vd1_ticket::event kind, const void* payload, u32 words)
+	{
+		if (!vd1_lr::hashed(kind))
+		{
+			return;
+		}
+
+		auto& q = vd1_lr::g_q;
+		auto& sc = vd1_stream::g_ctr_a;
+		const u64 t0 = utils::get_tsc();
+		thread* const thr = get_current_renderer();
+
+		vd1_lr::hasher_t hs;
+		if (kind == vd1_ticket::event::end)
+		{
+			vd1_lr::hash_draw(hs, thr, rsx::method_registers);
+		}
+		else
+		{
+			vd1_lr::hash_payload(hs, thr, kind, static_cast<const u32*>(payload), words);
+		}
+
+		// B behind at A's moment: something A posted before this has not been run (B's own guest writes may still come)
+		const bool behind = g_thr.retired.load(std::memory_order_acquire) != vd1_stream::g_ring.head.load(std::memory_order_relaxed);
+		const u64 seq = ++q.a_seq;
+		const u64 w = q.w.load(std::memory_order_relaxed);
+		if (w - q.r.load(std::memory_order_acquire) < vd1_lr::queue_size)
+		{
+			q.data[w % vd1_lr::queue_size] = { seq, hs.h, hs.bytes, behind ? 1u : 0u };
+			q.w.store(w + 1, std::memory_order_release);
+			sc.lr_noted++;
+		}
+		else
+		{
+			sc.lr_dropped++;
+		}
+		sc.tsc_lr_a += utils::get_tsc() - t0;
+	}
+
+	// B, at its moment (execute, before the back half): the same reads hashed from B's file, compared with A's
+	void vd1_s2::lr_check_b(vd1_ticket::event kind, const u32* payload, u32 words)
+	{
+		if (!vd1_lr::hashed(kind))
+		{
+			return;
+		}
+
+		auto& q = vd1_lr::g_q;
+		auto& sc = vd1_stream::g_ctr;
+		const u64 t0 = utils::get_tsc();
+		const u64 seq = ++q.b_seq;
+
+		// A's entry for this event (A pushed it before the post; a dropped one leaves a gap in the numbers)
+		u64 r = q.r.load(std::memory_order_relaxed);
+		const vd1_lr::entry_t* e = nullptr;
+		while (r != q.w.load(std::memory_order_acquire))
+		{
+			const vd1_lr::entry_t& c = q.data[r % vd1_lr::queue_size];
+			if (c.seq < seq)
+			{
+				q.r.store(++r, std::memory_order_release); // never expected (B runs every hashed event A posts, in order)
+				continue;
+			}
+			if (c.seq == seq)
+			{
+				e = &c;
+			}
+			break;
+		}
+
+		if (!e)
+		{
+			sc.lr_missing++;
+		}
+		else
+		{
+			thread* const thr = get_current_renderer();
+			vd1_lr::hasher_t hs;
+			if (kind == vd1_ticket::event::end)
+			{
+				vd1_lr::hash_draw(hs, thr, vd1_halves::g_b_regs);
+			}
+			else
+			{
+				vd1_lr::hash_payload(hs, thr, kind, payload, words);
+			}
+
+			sc.lr_compared++;
+			if (hs.h != e->hash)
+			{
+				(e->behind ? sc.lr_diff_behind : sc.lr_diff_clean)++;
+				static u32 s_logged = 0;
+				if (s_logged++ < 16)
+				{
+					rsx_log.warning("vanillad1: X548.3 T2: late read differs (%s, event %llu, %u bytes at A's moment, B %s then)",
+						vd1_ticket::event_names[static_cast<u32>(kind)], seq, e->bytes, e->behind ? "behind" : "caught up");
+				}
+			}
+			q.r.store(r + 1, std::memory_order_release);
+		}
+
+		sc.tsc_lr_b += utils::get_tsc() - t0;
+	}
+
 	void thread::cpu_task()
 	{
 		while (Emu.IsReady())
@@ -1218,8 +1547,17 @@ namespace rsx
 
 		if (external_interrupt_lock)
 		{
-			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
-			wait_pause();
+			if (vd1_halves::threaded()) [[unlikely]]
+			{
+				// vanillad1: X548.3 T2: modes 3-4: the ack only with A parked and the stream run (else the caller asks again; B does
+				// not take the stream here: this thread is held by check_state)
+				vd1_b_try_pause();
+			}
+			else
+			{
+				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
+				wait_pause();
+			}
 		}
 
 		if ((state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause)
@@ -1269,6 +1607,7 @@ namespace rsx
 	void thread::on_task()
 	{
 		rsx::vd1_wait::tl_rsx = true; // vanillad1: X548.1 instruments: FRAME / RSXWAIT / TEXTIME count on this thread only
+		vd1_halves::tl_role = vd1_halves::role_b; // vanillad1: X548.3 T2: this thread is B in modes 3-4 (read only there)
 
 		g_tls_log_prefix = []
 		{
@@ -1504,6 +1843,14 @@ namespace rsx
 				if (vd1_s2::loop_due()) [[unlikely]]
 				{
 					vd1_s2::loop_point(in_begin_end, ctrl ? +ctrl->get : 0u);
+
+					// vanillad1: X548.3 T2: switched into modes 3-4 just now (SP80=3 / 4): A runs the FIFO on its own thread from here;
+					// this thread is B (vd1_b_run returns when the mode leaves 3-4, or the thread stops)
+					if (vd1_halves::threaded()) [[unlikely]]
+					{
+						vd1_b_run();
+						continue;
+					}
 				}
 
 				// vanillad1: X548.3 T1: B's own work (mode 2's net counts back-half reads outside it; one branch otherwise)
@@ -1528,6 +1875,8 @@ namespace rsx
 
 	void thread::on_exit()
 	{
+		vd1_b_shutdown(); // vanillad1: X548.3 T2: A's thread leaves first (nothing if it never ran)
+
 		if (zcull_ctrl)
 		{
 			zcull_ctrl->sync(this);
@@ -1596,7 +1945,7 @@ namespace rsx
 
 		if (state != FIFO::state::lock_wait)
 		{
-			if (!in_begin_end && atomic_storage<u32>::load(m_invalidated_memory_range.end) != 0)
+			if (!vd1_b_in_draw() && atomic_storage<u32>::load(m_invalidated_memory_range.end) != 0) // vanillad1: X548.3 T2: B's flag in modes 3-4
 			{
 				std::lock_guard lock(m_mtx_task);
 
@@ -1606,7 +1955,8 @@ namespace rsx
 				}
 			}
 
-			if (m_eng_interrupt_mask & rsx::dma_control_interrupt && !is_stopped())
+			// vanillad1: X548.3 T2: modes 3-4: the FIFO reset is A's (run_FIFO's mode-3 block on A, after a fence); the bit stays for A
+			if (m_eng_interrupt_mask & rsx::dma_control_interrupt && !is_stopped() && !vd1_halves::threaded())
 			{
 				if (const u64 get_put = new_get_put.exchange(u64{umax});
 					get_put != umax)
@@ -2100,6 +2450,7 @@ namespace rsx
 
 	void thread::on_framebuffer_options_changed(u32 opt)
 	{
+		const rsx_state& vd1_r = vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4 (exec_fb_options runs on B); the global before
 		if (m_graphics_state & rsx::rtt_config_dirty)
 		{
 			// Nothing to do
@@ -2122,28 +2473,28 @@ namespace rsx
 
 		auto evaluate_depth_buffer_state = [&]()
 		{
-			const bool zeta_write_en = (rsx::method_registers.depth_test_enabled() && rsx::method_registers.depth_write_enabled());
+			const bool zeta_write_en = (vd1_r.depth_test_enabled() && vd1_r.depth_write_enabled());
 			set_zeta_write_enabled(zeta_write_en);
 		};
 
 		auto evaluate_stencil_buffer_state = [&]()
 		{
 			if (!m_framebuffer_layout.zeta_write_enabled &&
-				rsx::method_registers.stencil_test_enabled() &&
+				vd1_r.stencil_test_enabled() &&
 				is_depth_stencil_format(m_framebuffer_layout.depth_format))
 			{
 				// Check if stencil data is modified
-				auto mask = rsx::method_registers.stencil_mask();
-				bool active_write_op = (rsx::method_registers.stencil_op_zpass() != rsx::stencil_op::keep ||
-					rsx::method_registers.stencil_op_fail() != rsx::stencil_op::keep ||
-					rsx::method_registers.stencil_op_zfail() != rsx::stencil_op::keep);
+				auto mask = vd1_r.stencil_mask();
+				bool active_write_op = (vd1_r.stencil_op_zpass() != rsx::stencil_op::keep ||
+					vd1_r.stencil_op_fail() != rsx::stencil_op::keep ||
+					vd1_r.stencil_op_zfail() != rsx::stencil_op::keep);
 
-				if ((!mask || !active_write_op) && rsx::method_registers.two_sided_stencil_test_enabled())
+				if ((!mask || !active_write_op) && vd1_r.two_sided_stencil_test_enabled())
 				{
-					mask |= rsx::method_registers.back_stencil_mask();
-					active_write_op |= (rsx::method_registers.back_stencil_op_zpass() != rsx::stencil_op::keep ||
-						rsx::method_registers.back_stencil_op_fail() != rsx::stencil_op::keep ||
-						rsx::method_registers.back_stencil_op_zfail() != rsx::stencil_op::keep);
+					mask |= vd1_r.back_stencil_mask();
+					active_write_op |= (vd1_r.back_stencil_op_zpass() != rsx::stencil_op::keep ||
+						vd1_r.back_stencil_op_fail() != rsx::stencil_op::keep ||
+						vd1_r.back_stencil_op_zfail() != rsx::stencil_op::keep);
 				}
 
 				set_zeta_write_enabled(mask && active_write_op);
@@ -2157,7 +2508,7 @@ namespace rsx
 
 			for (uint i = 0; i < mrt_buffers.size(); ++i)
 			{
-				if (REGS(m_ctx)->color_write_enabled(i))
+				if (vd1_r.color_write_enabled(i))
 				{
 					const auto real_index = mrt_buffers[i];
 					m_framebuffer_layout.color_write_enabled[real_index] = true;
@@ -2179,14 +2530,14 @@ namespace rsx
 
 			// Check if depth read/write is enabled
 			if (m_framebuffer_layout.zeta_write_enabled ||
-				rsx::method_registers.depth_test_enabled())
+				vd1_r.depth_test_enabled())
 			{
 				return true;
 			}
 
 			// Check if stencil read is enabled
 			if (is_depth_stencil_format(m_framebuffer_layout.depth_format) &&
-				rsx::method_registers.stencil_test_enabled())
+				vd1_r.stencil_test_enabled())
 			{
 				return true;
 			}
@@ -2266,12 +2617,13 @@ namespace rsx
 
 	void thread::on_framebuffer_layout_updated()
 	{
+		const rsx_state& vd1_r = vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4 (exec_fb_options runs on B); the global before
 		if (m_graphics_state.test(rsx::fragment_program_state_dirty))
 		{
 			return;
 		}
 
-		const auto target = REGS(m_ctx)->surface_color_target();
+		const auto target = vd1_r.surface_color_target();
 		if (rsx::utility::get_mrt_buffers_count(target) == current_fragment_program.mrt_buffers_count)
 		{
 			return;
@@ -3816,7 +4168,7 @@ namespace rsx
 			return false;
 		}
 
-		const auto [shader_offset, shader_dma] = rsx::method_registers.shader_program_address();
+		const auto [shader_offset, shader_dma] = vd1_halves::b_file().shader_program_address(); // vanillad1: X548.3 T2: B's file in modes 3-4
 		if ((dst_dma & CELL_GCM_LOCATION_MAIN) != shader_dma)
 		{
 			// Shader not loaded in XDR memory
@@ -3844,7 +4196,7 @@ namespace rsx
 		// Every unit marked, so PREC's next record step compares them all (stock relies on the flip's m_samplers_dirty here).
 		m_vd1_prec_unit_marks = 0xffff;
 		check_zcull_status(false);
-		if (vd1_ev::t1()) [[unlikely]]
+		if (vd1_halves::posting()) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4
 		{
 			// vanillad1: X548.3 T1: mode 2 (HLE flip_command's reset, cold): the bound handler is mode 2's twin, which posts the
 			// render mode as an event (the stock handler would call the back half outside the executor)
@@ -4021,7 +4373,7 @@ namespace rsx
 	void thread::flip(const display_flip_info_t& info)
 	{
 		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::flip); // vanillad1: X548.3 S1
-		vd1_s2::on_flip(in_begin_end); // vanillad1: X548.3 S2.1: SP80's switch (a live read a flip) and mode 1's flip work
+		vd1_s2::on_flip(vd1_b_in_draw()); // vanillad1: X548.3 S2.1: SP80's switch (a live read a flip) and mode 1's flip work (T2: B's flag in modes 3-4)
 		rsx::vd1_wait::refresh_xc(); // vanillad1: X548.3 s2b: the census split's gate; s2c: RSXWAIT's bool (SP62=1), one live read a flip
 
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
@@ -4058,9 +4410,10 @@ namespace rsx
 
 	void thread::check_zcull_status(bool framebuffer_swap)
 	{
-		const bool zcull_rendering_enabled = !!method_registers.registers[NV4097_SET_ZCULL_EN];
-		const bool zcull_stats_enabled = !!method_registers.registers[NV4097_SET_ZCULL_STATS_ENABLE];
-		const bool zcull_pixel_cnt_enabled = !!method_registers.registers[NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE];
+		const rsx_state& vd1_r = vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4, the global before
+		const bool zcull_rendering_enabled = !!vd1_r.registers[NV4097_SET_ZCULL_EN];
+		const bool zcull_stats_enabled = !!vd1_r.registers[NV4097_SET_ZCULL_STATS_ENABLE];
+		const bool zcull_pixel_cnt_enabled = !!vd1_r.registers[NV4097_SET_ZPASS_PIXEL_COUNT_ENABLE];
 
 		if (framebuffer_swap)
 		{
@@ -4074,7 +4427,7 @@ namespace rsx
 				{
 					if (zcull.bound &&
 						rsx::to_surface_depth_format(zcull.zFormat) == m_depth_surface_info.depth_format &&
-						rsx::to_surface_antialiasing(zcull.aaFormat) == rsx::method_registers.surface_antialias())
+						rsx::to_surface_antialiasing(zcull.aaFormat) == vd1_r.surface_antialias())
 					{
 						const u32 rsx_address = rsx::get_address(zcull.offset, CELL_GCM_LOCATION_LOCAL);
 						if (rsx_address == zeta_address)
@@ -4296,6 +4649,13 @@ namespace rsx
 
 	void thread::recover_fifo(std::source_location src_loc)
 	{
+		// vanillad1: X548.3 T2 (modes 3-4, on A; q2: recovery is A's, only after B drained): A stops until B ran everything A
+		// posted before it moves its read position back
+		if (vd1_halves::threaded() && vd1_at::is_a()) [[unlikely]]
+		{
+			vd1_at::fence('V', false); // vd1_athread.h: 'V' recovery
+		}
+
 		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
 
 		const u64 current_time = get_system_time();
@@ -4334,7 +4694,7 @@ namespace rsx
 		{
 			// vanillad1: X548.3 S2.1: the open clause goes to B (abort draw); the command side replays its barriers after
 			const u32 vd1_b = vd1_halves::g_mode;
-			if (vd1_b == vd1_ev::mode_t1) [[unlikely]]
+			if (vd1_b >= vd1_ev::mode_t1) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4
 			{
 				// vanillad1: X548.3 T1: mode 2: the nop draw and the end are B's, run by the executor from the ticket (exec_b)
 				vd1_s2::post_b(vd1_ticket::event::abort_draw);
@@ -4347,7 +4707,7 @@ namespace rsx
 			}
 			if (vd1_b) [[unlikely]] vd1_s2::after_draw(m_ctx);
 		}
-		else if (vd1_was && vd1_ev::t1()) [[unlikely]]
+		else if (vd1_was && vd1_halves::posting()) [[unlikely]] // vanillad1: X548.3 T2: modes 2-4
 		{
 			// vanillad1: X548.3 T2 cut: an open draw with an empty clause: A's flag went down with no draw for B (stock calls no
 			// end), so B's flag follows it by the draw_flag event, as A's empty END posts it (B's flag stayed up here in T1)

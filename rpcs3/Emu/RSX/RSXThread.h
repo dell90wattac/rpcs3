@@ -536,6 +536,24 @@ namespace rsx
 		void unpause();
 		void wait_pause();
 
+		// vanillad1: X548.3 T2 (SP80=3 / 4, the two threads; re/notes/X548.3/t2tb_builder.md "The interface"). B = this thread.
+		// B's draw flag: in modes 3-4 B's own (vd1_s2::g_b.in_draw, set from the events in stream order), in modes 0-2
+		// in_begin_end as before (B's tests of the draw state: the local tasks, the flip)
+		bool vd1_b_in_draw() const;
+	protected:
+		// B's loop in modes 3-4 (on_task calls it; it returns when the mode leaves 3-4 or the thread stops)
+		void vd1_b_run();
+		// B's answer to a pause request, modes 3-4: only with A quiet (vd1_at::a_quiet) and the stream run to A's stop (the ack
+		// then means both halves stopped, B drained: s2_plan constraint 1). False: not yet (the caller keeps taking the stream).
+		bool vd1_b_try_pause();
+		// The RSX thread stops (on_exit): A is told to exit, B throws away what A still posts and answers A's fault until A's loop
+		// ended, then A's thread is joined (vd1_at::shutdown)
+		void vd1_b_shutdown();
+		// B's local work in modes 3-4 (on_task's block, B's parts): local tasks, the zcull unit, the host DMA control
+		void vd1_b_local(FIFO::state st);
+		u32 m_vd1_b_cycles = 0;
+	public:
+
 		// Get RSX approximate load in %
 		u32 get_load();
 

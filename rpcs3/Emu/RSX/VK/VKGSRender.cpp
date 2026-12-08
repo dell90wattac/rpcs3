@@ -2,6 +2,7 @@
 #include "Emu/vd1_live.h"
 #include "stdafx.h"
 #include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S1: rsx::back_ctx()
+#include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 T2: A's fault to B (vd1_s2::a_fault)
 #include "../Overlays/overlay_compile_notification.h"
 #include "../Overlays/Shaders/shader_loading_dialog_native.h"
 
@@ -239,11 +240,12 @@ namespace vk
 
 	vertex_input_assembly_state decode_vertex_input_assembly_state()
 	{
+		const auto& vd1_r = rsx::vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4, the global before
 		vertex_input_assembly_state state{};
-		const auto& current_draw = rsx::method_registers.current_draw_clause;
+		const auto& current_draw = vd1_r.current_draw_clause;
 		const auto [primitive, emulated_primitive] = vk::get_appropriate_topology(current_draw.primitive);
 
-		if (rsx::method_registers.restart_index_enabled() &&
+		if (vd1_r.restart_index_enabled() &&
 			!current_draw.is_disjoint_primitive &&
 			current_draw.command == rsx::draw_command::indexed &&
 			!emulated_primitive &&
@@ -1415,6 +1417,14 @@ struct vd1_xc_fault_t
 
 bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 {
+	// vanillad1: X548.3 T2 (modes 3-4; q3, s2_plan constraints 2 and 7): A's own fault never enters the texture cache (A takes
+	// no cache lock). It is a stream barrier: B runs everything A posted (A is stopped here, so that is A's place), then runs
+	// this fault as its own (is_current_thread() is B: the inline service as today) and answers (vd1_s2::a_fault)
+	if (rsx::vd1_halves::threaded() && rsx::vd1_at::is_a()) [[unlikely]]
+	{
+		return rsx::vd1_s2::a_fault(address, is_writing);
+	}
+
 	rsx::vd1_wait::site_tag vd1_st("fault"); // vanillad1: X548.3 build W: the texture cache lock's holder census
 	// vanillad1: X548.3 S2: a game thread's fault books its holds of the cache lock (the census split, SP62=1)
 	vd1_xc_fault_t vd1_xc(address, is_writing, rsx::vd1_wait::rsxwait_on() && !is_current_thread()); // s2b: the gate at the flip (s2c: SP62=1 only)
@@ -1728,8 +1738,8 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 				}
 			};
 
-			scan_array(rsx::method_registers.fragment_textures);
-			scan_array(rsx::method_registers.vertex_textures);
+			scan_array(rsx::vd1_halves::b_file().fragment_textures);
+			scan_array(rsx::vd1_halves::b_file().vertex_textures);
 
 			// Hold the secondary lock guard to prevent threads from trying to touch access violation handler stuff
 			std::lock_guard lock(m_secondary_cb_guard);
@@ -1794,8 +1804,8 @@ bool VKGSRender::on_vram_exhausted(rsx::problem_severity severity)
 			}
 		};
 
-		scan_array(rsx::method_registers.fragment_textures, fs_sampler_state);
-		scan_array(rsx::method_registers.vertex_textures, vs_sampler_state);
+		scan_array(rsx::vd1_halves::b_file().fragment_textures, fs_sampler_state);
+		scan_array(rsx::vd1_halves::b_file().vertex_textures, vs_sampler_state);
 
 		if (invalidate_samplers)
 		{
@@ -1856,12 +1866,13 @@ void VKGSRender::check_present_status()
 
 void VKGSRender::set_viewport()
 {
+	const auto& vd1_r = rsx::vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4, the global before
 	const auto [clip_width, clip_height] = rsx::apply_resolution_scale<true>(
 		resolution_scaling_config,
-		rsx::method_registers.surface_clip_width(), rsx::method_registers.surface_clip_height());
+		vd1_r.surface_clip_width(), vd1_r.surface_clip_height());
 
-	const auto zclip_near = rsx::method_registers.clip_min();
-	const auto zclip_far = rsx::method_registers.clip_max();
+	const auto zclip_near = vd1_r.clip_min();
+	const auto zclip_far = vd1_r.clip_max();
 
 	//NOTE: The scale_offset matrix already has viewport matrix factored in
 	m_viewport.x = 0;
@@ -1904,8 +1915,8 @@ void VKGSRender::bind_viewport()
 	{
 		if (m_device->get_unrestricted_depth_range_support())
 		{
-			m_viewport.minDepth = rsx::method_registers.clip_min();
-			m_viewport.maxDepth = rsx::method_registers.clip_max();
+			m_viewport.minDepth = rsx::vd1_halves::b_file().clip_min();
+			m_viewport.maxDepth = rsx::vd1_halves::b_file().clip_max();
 		}
 
 		m_graphics_state.clear(rsx::pipeline_state::zclip_config_state_dirty);
@@ -1971,10 +1982,11 @@ void VKGSRender::on_exit()
 
 void VKGSRender::clear_surface(u32 mask)
 {
+	const auto& vd1_r = rsx::vd1_halves::b_file(); // vanillad1: X548.3 T2: B's file in modes 3-4, the global before
 	if (skip_current_frame || swapchain_unavailable) return;
 
 	// If stencil write mask is disabled, remove clear_stencil bit
-	if (!rsx::method_registers.stencil_mask()) mask &= ~RSX_GCM_CLEAR_STENCIL_BIT;
+	if (!vd1_r.stencil_mask()) mask &= ~RSX_GCM_CLEAR_STENCIL_BIT;
 
 	// Ignore invalid clear flags
 	if (!(mask & RSX_GCM_CLEAR_ANY_MASK)) return;
@@ -1986,7 +1998,7 @@ void VKGSRender::clear_surface(u32 mask)
 	// vanillad1: X527 CFDROP: a depth clear whose scissor covers the whole surface clip (prepare_rtts' depth commit may drop
 	// the dead colour section at the same address instead of writing it back)
 	{
-		const auto& r = rsx::method_registers;
+		const auto& r = vd1_r;
 		m_vd1_cfdrop_clear = (mask & RSX_GCM_CLEAR_DEPTH_BIT) && vd1::live(vd1::lf::CFDROP) &&
 			r.surface_clip_origin_x() == 0 && r.surface_clip_origin_y() == 0 &&
 			r.scissor_origin_x() == 0 && r.scissor_origin_y() == 0 &&
@@ -2021,7 +2033,7 @@ void VKGSRender::clear_surface(u32 mask)
 
 	const bool full_frame = (scissor_w == fb_width && scissor_h == fb_height);
 	bool update_color = false, update_z = false;
-	auto surface_depth_format = rsx::method_registers.surface_depth_fmt();
+	auto surface_depth_format = vd1_r.surface_depth_fmt();
 
 	if (auto ds = std::get<1>(m_rtts.m_bound_depth_stencil); mask & RSX_GCM_CLEAR_DEPTH_STENCIL_MASK)
 	{
@@ -2029,7 +2041,7 @@ void VKGSRender::clear_surface(u32 mask)
 		{
 			u32 max_depth_value = get_max_depth_value(surface_depth_format);
 
-			u32 clear_depth = rsx::method_registers.z_clear_value(is_depth_stencil_format(surface_depth_format));
+			u32 clear_depth = vd1_r.z_clear_value(is_depth_stencil_format(surface_depth_format));
 			float depth_clear = static_cast<float>(clear_depth) / max_depth_value;
 
 			depth_stencil_clear_values.depthStencil.depth = depth_clear;
@@ -2042,7 +2054,7 @@ void VKGSRender::clear_surface(u32 mask)
 		{
 			if (mask & RSX_GCM_CLEAR_STENCIL_BIT)
 			{
-				u8 clear_stencil = rsx::method_registers.stencil_clear_value();
+				u8 clear_stencil = vd1_r.stencil_clear_value();
 				depth_stencil_clear_values.depthStencil.stencil = clear_stencil;
 
 				depth_stencil_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -2093,12 +2105,12 @@ void VKGSRender::clear_surface(u32 mask)
 		if (!m_draw_buffers.empty())
 		{
 			bool use_fast_clear = (colormask == RSX_GCM_CLEAR_COLOR_RGBA_MASK);;
-			u8 clear_a = rsx::method_registers.clear_color_a();
-			u8 clear_r = rsx::method_registers.clear_color_r();
-			u8 clear_g = rsx::method_registers.clear_color_g();
-			u8 clear_b = rsx::method_registers.clear_color_b();
+			u8 clear_a = vd1_r.clear_color_a();
+			u8 clear_r = vd1_r.clear_color_r();
+			u8 clear_g = vd1_r.clear_color_g();
+			u8 clear_b = vd1_r.clear_color_b();
 
-			switch (rsx::method_registers.surface_color())
+			switch (vd1_r.surface_color())
 			{
 			case rsx::surface_color_format::x32:
 			case rsx::surface_color_format::w16z16y16x16:
@@ -2199,7 +2211,7 @@ void VKGSRender::clear_surface(u32 mask)
 	if (depth_stencil_mask)
 	{
 		if ((depth_stencil_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
-			rsx::method_registers.stencil_mask() != 0xff)
+			vd1_r.stencil_mask() != 0xff)
 		{
 			// Partial stencil clear. Disables fast stencil clear
 			auto ds = std::get<1>(m_rtts.m_bound_depth_stencil);
@@ -2209,7 +2221,7 @@ void VKGSRender::clear_surface(u32 mask)
 			vk::get_overlay_pass<vk::stencil_clear_pass>()->run(
 				*m_current_command_buffer, ds, region.rect,
 				depth_stencil_clear_values.depthStencil.stencil,
-				rsx::method_registers.stencil_mask(), renderpass);
+				vd1_r.stencil_mask(), renderpass);
 
 			depth_stencil_mask &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
 		}
@@ -2968,7 +2980,7 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 			m_flush_queue_mutex.unlock();
 		}
 	}
-	else if (!in_begin_end && state != rsx::FIFO::state::lock_wait)
+	else if (!vd1_b_in_draw() && state != rsx::FIFO::state::lock_wait) // vanillad1: X548.3 T2: B's own flag in modes 3-4
 	{
 		if (m_graphics_state & rsx::pipeline_state::framebuffer_reads_dirty)
 		{
@@ -3022,7 +3034,7 @@ void VKGSRender::do_local_task(rsx::FIFO::state state)
 
 	if (m_overlay_manager)
 	{
-		const auto should_ignore = in_begin_end && state != rsx::FIFO::state::empty;
+		const auto should_ignore = vd1_b_in_draw() && state != rsx::FIFO::state::empty; // vanillad1: X548.3 T2: B's flag in modes 3-4
 		if ((async_flip_requested & flip_request::native_ui) && !should_ignore && !is_stopped())
 		{
 			flush_command_queue(true);
@@ -4995,7 +5007,7 @@ void VKGSRender::patch_transform_constants(rsx::context* /*ctx*/, u32 index, u32
 	// build: VK_ERROR_DEVICE_LOST when clauses of different ranges were chained). Here the block comes from the same
 	// allocator, the window is taken around it, the offset made relative, and the window bound for the next subdraw's bind.
 	// X527.17j review 6: only a clause SP40 built (SP40=2 and any clause it did not build stay stock, draw for draw)
-	if (rsx::method_registers.current_draw_clause.vd1_dmerge)
+	if (rsx::vd1_halves::b_file().current_draw_clause.vd1_dmerge)
 	{
 		const auto& gpu_limits = m_device->gpu().get_limits();
 		usz mem_offset = 0;
