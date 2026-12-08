@@ -257,6 +257,10 @@ namespace rsx
 			rthr->m_vd1_nv0039_held.state = vd1_nv0039_args::none;
 			if (h.state == vd1_nv0039_args::held)
 			{
+				// vanillad1: X548.3 T2 review I2: a hook's guest write (the lighting word releases the copy): checked against A's ranges
+				// only inside an I-cut word's hooks (thread::vd1_hook_cut_t); its rows as vd1_at::start takes them (held: positive pitch)
+				thread::vd1_hook_note_write(h.dst, h.out_pitch > 0 && h.line_count ?
+					u64(h.out_pitch) * (h.line_count - 1) + u64{h.line_length} * h.out_format : u64{h.line_length} * h.out_format);
 				rthr->m_vd1_nv0039_released++;
 				do_buffer_notify(rthr, h);
 			}

@@ -528,6 +528,40 @@ namespace rsx
 			bool held = false;
 		};
 		virtual bool vd1_hook_writes(u32 /*ea*/, u32 /*value*/, vd1_hook_writes_t& /*out*/) const { return false; }
+		// vanillad1: X548.3 T2 review I2: the hooks' REAL writes. While vd1_color_back (on B) runs the hooks of a word A posted
+		// without its stop, A's ranges are here; each hook write site (the lighting swap's tile counter, vd1_release_held's
+		// copy, sdsm's guest writes) reports its write, and one outside every range is counted (nv308a.cpp books it with the
+		// I-cut's check): a write the rule above does not name shows up as a measured miss. Off (on = false) everywhere else.
+		struct vd1_hook_cut_t
+		{
+			bool on = false;
+			u64 lo[2]{}, hi[2]{};        // A's ranges [lo, hi) (lo >= hi: none): the hook's own, the held copy's
+			u32 writes = 0, outside = 0; // writes reported, of them outside every range
+			u64 out_lo = 0, out_hi = 0;  // the first one outside
+		};
+		static inline thread_local vd1_hook_cut_t tl_vd1_hook_cut{};
+		static void vd1_hook_note_write(u64 lo, u64 len)
+		{
+			auto& c = tl_vd1_hook_cut;
+			if (!c.on || !len)
+			{
+				return;
+			}
+			c.writes++;
+			const u64 hi = lo + len;
+			for (u32 i = 0; i < 2; i++)
+			{
+				if (lo >= c.lo[i] && hi <= c.hi[i])
+				{
+					return;
+				}
+			}
+			if (!c.outside++)
+			{
+				c.out_lo = lo;
+				c.out_hi = hi;
+			}
+		}
 
 
 		// Program public "get" handlers

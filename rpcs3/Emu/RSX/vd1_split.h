@@ -1284,11 +1284,11 @@ namespace rsx::vd1_s2
 				rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; B waiting for A: %.2f ms a second, %.3f ms a frame (%llu frames) = idle %.2f + local tasks "
 					"with the ring empty %.2f; by what A was doing:%s; the executor %.2f ms a second (%llu of %llu events timed, scaled): the back halves: "
 					"draws %.2f + other events %.2f, A's carries %.2f, around them %.2f, plus B waiting at passed acquires %.2f (the Q-pass: %llu passed, "
-					"%llu with the value there at once, %llu waited, %llu timed out); the I-cut: %llu hooked words checked, B's hooks outside A's ranges %llu "
-					"(must be 0)%s",
+					"%llu with the value there at once, %llu waited, %llu timed out); the I-cut: %llu hooked words checked (their hooks' writes seen %llu), B's hooks "
+					"outside A's ranges %llu (must be 0)%s",
 					vd1_halves::g_mode, wait_ms, frames ? wait_ms * secs / static_cast<f64>(frames) : 0., frames, ms(sc.tsc_b_idle), ms(sc.tsc_b_local_idle),
 					by, ms(sc.tsc_exec), sc.ex_timed, sc.ex_outer, ex_draw, ex_other, ex_carry, std::max(0., ex_all - ex_carry - ex_draw - ex_other),
-					ms(sc.tsc_b_acq), sc.b_acq_known, sc.b_acq_at_once, sc.b_acq_waited, sc.b_acq_timeout, sc.icut_checked, sc.icut_miss, miss);
+					ms(sc.tsc_b_acq), sc.b_acq_known, sc.b_acq_at_once, sc.b_acq_waited, sc.b_acq_timeout, sc.icut_checked, sc.icut_writes, sc.icut_miss, miss);
 			}
 
 			// vanillad1: X548.3 T2 late-read: the line by kind, from the check's own counters (vd1_lateread.h; RSXThread.cpp lr_log:

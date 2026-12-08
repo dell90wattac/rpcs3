@@ -6451,6 +6451,7 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 			return;
 		}
 		ctr = (w / 32u) * (h / 24u) - 1u;   // the SPU job's own last tile: the guest size (X467.2: whatever the pass's host size)
+		vd1_hook_note_write(ctr_ea, 4);     // vanillad1: X548.3 T2 review I2: a hook's guest write, checked against A's ranges (B, an I-cut word)
 	}
 
 	// The scratch layout (bytes): depth, G-buffer A, the 8-bit buffer, the light target, P, lights, table, LUT, [G-buffer A in],
@@ -6999,6 +7000,7 @@ namespace
 		{
 			return;
 		}
+		rsx::thread::vd1_hook_note_write(ea, len); // vanillad1: X548.3 T2 review I2: a hook's guest write (checked only inside an I-cut word's hooks)
 		rsx::reservation_lock<true> lock(ea, len);
 		u8* dst = vm::_ptr<u8>(ea);
 		const rsx::simple_array<utils::address_range64> ranges = { utils::address_range64::start_length(reinterpret_cast<u64>(dst), len) };
@@ -7192,10 +7194,12 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 				return;
 			}
 			tile = (w / 32u) * (h / 24u) - 1u;
+			vd1_hook_note_write(tile_ea, 4); // vanillad1: X548.3 T2 review I2
 		}
 		{
 			rsx::reservation_lock<true> lock(claim_ea, 4);
 			*vm::get_super_ptr<be_t<u32>>(claim_ea) = 0u;
+			vd1_hook_note_write(claim_ea, 4); // vanillad1: X548.3 T2 review I2
 		}
 	}
 
