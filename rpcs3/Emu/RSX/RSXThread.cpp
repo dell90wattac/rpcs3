@@ -1348,12 +1348,22 @@ namespace rsx
 
 			// vanillad1: X548.3 T2 review finding 11: the FIFO-reset bit is A's (do_local_task leaves it set in 3-4 until A's loop
 			// top takes it): not a reason for B's local work on every turn
+			// vanillad1: X548.3 T2 (e) (STREAM "B waiting for A"): with the ring empty, B's wait (the local tasks below and the idle
+			// step) is booked by what A is doing (vd1_athread.h a_doing_t: A's own word, read once a turn)
+			const u32 vd1_doing = n ? 0u : std::min<u32>(vd1_at::g_a_doing.load(std::memory_order_relaxed), 7u);
+
 			if ((++m_vd1_b_cycles & 63) == 0 || (static_cast<u32>(m_eng_interrupt_mask.load()) & ~static_cast<u32>(rsx::dma_control_interrupt)))
 			{
 				const u64 tl = utils::get_tsc();
 				vd1_b_local(n ? FIFO::state::running : FIFO::state::empty);
 				sc.b_locals++;
-				sc.tsc_b_local += utils::get_tsc() - tl;
+				const u64 dl = utils::get_tsc() - tl;
+				sc.tsc_b_local += dl;
+				if (!n)
+				{
+					sc.tsc_b_local_idle += dl;
+					sc.tsc_b_wait_by[vd1_doing] += dl;
+				}
 			}
 
 			if (n)
@@ -1373,7 +1383,9 @@ namespace rsx
 			{
 				std::this_thread::yield();
 			}
-			sc.tsc_b_idle += utils::get_tsc() - ti;
+			const u64 di = utils::get_tsc() - ti;
+			sc.tsc_b_idle += di;
+			sc.tsc_b_wait_by[vd1_doing] += di;
 		}
 	}
 

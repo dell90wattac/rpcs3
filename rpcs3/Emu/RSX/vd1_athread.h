@@ -293,6 +293,35 @@ namespace rsx::vd1_at
 	inline icut_ctr_t g_icut{}; // A only
 	void icut_log(f64 secs);    // A's line ("A's I-cut and Q-pass"), then the counters reset
 
+	// ---- vanillad1: X548.3 T2 (e) "B waiting for A" by A's cause (the STREAM line): what A is doing, written by A (relaxed,
+	// only when it changes) at its loop top, its waits and its empty list / self-jump; read by B while B waits for A ----
+	enum a_doing_t : u8
+	{
+		ad_reading = 0,  // A reads and decodes commands (the default: A at its loop top)
+		ad_empty,        // the empty list: A waits for the game's PUT (RSXFIFO.cpp's FIFO_EMPTY)
+		ad_sdsm_jump,    // A spins on sdsm's self-jump (the SPUs' job, or B's retire, zeroes the block)
+		ad_jump,         // A spins on another jump-to-self (the game links the next segment)
+		ad_sema,         // A spins on an acquire's semaphore (the game's or the card's value)
+		ad_arg,          // A waits for a packet's argument words or the fetch (the game's PUT)
+		ad_fence,        // A at a fence (B runs everything before it)
+		ad_other,        // A parked (a pause, a switch), the reservation lock, a full ring
+		ad_count
+	};
+	// On a cache line of its own (B reads it at every idle turn; nothing A writes often may share the line)
+	struct alignas(64) a_doing_box_t
+	{
+		std::atomic<u8> v{ ad_reading };
+		u8 load(std::memory_order o) const { return v.load(o); }
+	};
+	inline a_doing_box_t g_a_doing{};
+	inline void a_doing(a_doing_t d)
+	{
+		if (g_a_doing.v.load(std::memory_order_relaxed) != d)
+		{
+			g_a_doing.v.store(d, std::memory_order_relaxed);
+		}
+	}
+
 	struct lazy_t
 	{
 		u64 sites[32]{};       // by cause letter (& 31): entries made (T N I R C L), acquires tested (Q)

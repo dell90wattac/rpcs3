@@ -191,6 +191,15 @@ namespace rsx::vd1_stream
 		u64 tsc_lr_b = 0;
 
 		// vanillad1: X548.3 T2 (e) (s2t_brief.md "After the first timed read" 4; re/notes/X548.3/icut_builder.md): B's side
+		u64 flips = 0;             // flips in the window (vd1_s2::flip_work, modes 1-4): the "per frame" divisor
+		u64 tsc_b_local_idle = 0;  // B's local-task blocks taken with the ring empty (part of tsc_b_local): B waiting for A too
+		u64 tsc_b_wait_by[8]{};    // B waiting for A (idle + those local tasks) by what A was doing (vd1_athread.h a_doing_t)
+		u64 ex_outer = 0;          // modes 3-4: outermost events the executor ran; one in 16 timed by part:
+		u64 ex_timed = 0;
+		u64 tsc_ex_timed = 0;      // ... their whole time
+		u64 tsc_ex_carry = 0;      // ... A's carry applied (GET, the texture marks, the graphics-state bits)
+		u64 tsc_ex_draw = 0;       // ... the back half of a draw's end (the draw itself)
+		u64 tsc_ex_other = 0;      // ... every other back half (a passed acquire's wait left out: tsc_b_acq, fully timed)
 		u64 b_acq_known = 0;       // the Q-pass: acquires A passed on a known value (B waits for it at the event)
 		u64 b_acq_at_once = 0;     // ... the value already there at B's first read
 		u64 b_acq_waited = 0;      // ... B waited (stock's spin)

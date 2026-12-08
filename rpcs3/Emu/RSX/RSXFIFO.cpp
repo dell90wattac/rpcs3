@@ -2436,6 +2436,10 @@ namespace rsx
 				// the next method is dispatched (the state block below). X548.3 T2: not on A (mode 3: the instruments' state is B's)
 				if (vd1_t2_run) [[unlikely]]
 				{
+					// vanillad1: X548.3 T2 (e): A's cause for B's "waiting for A" (vd1_athread.h a_doing_t; sdsm's block address is B's,
+					// set at its label: read here for the booking only)
+					const u32 vd1_ea = fifo_ctrl->vd1_spin_ea();
+					vd1_at::a_doing(!vd1_ea ? vd1_at::ad_empty : vd1_ea == m_vd1_sdsm_wait_ea ? vd1_at::ad_sdsm_jump : vd1_at::ad_jump);
 				}
 				else if (const u32 vd1_ea = fifo_ctrl->vd1_spin_ea())
 				{

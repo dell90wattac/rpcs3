@@ -168,6 +168,15 @@ namespace rsx::vd1_s2
 		auto& sc = vd1_stream::g_ctr;
 		const bool outer = g_exec_depth == 0;
 		const u64 t0 = outer ? utils::get_tsc() : 0;
+		// vanillad1: X548.3 T2 (e) (STREAM): modes 3-4, one outermost event in 16 timed by part (the carry, the back half by
+		// kind, the rest around them); scaled by ex_outer / ex_timed in the line
+		bool ex_split = false;
+		if (outer && vd1_halves::threaded()) [[unlikely]]
+		{
+			ex_split = (sc.ex_outer++ & 15) == 0;
+		}
+		u64 t_carry = 0, t_back = 0;
+		const u64 acq0 = ex_split ? sc.tsc_b_acq : 0;
 		{
 			exec_scope_t scope;
 			context* const ctx = &vd1_halves::g_b_ctx;
@@ -177,6 +186,10 @@ namespace rsx::vd1_s2
 			if (carry)
 			{
 				vd1_ev::apply_carry(ctx, *carry);
+			}
+			if (ex_split) [[unlikely]]
+			{
+				t_carry = utils::get_tsc();
 			}
 
 			if (flags & vd1_ticket::flag_payload)
@@ -193,7 +206,13 @@ namespace rsx::vd1_s2
 					b_check_at_fence(ctx);
 				}
 
-				if (vd1_ev::dispatch(ctx, kind, payload, words)) [[likely]]
+				const u64 t_d0 = ex_split ? utils::get_tsc() : 0; // vanillad1: X548.3 T2 (e)
+				const bool ran = vd1_ev::dispatch(ctx, kind, payload, words);
+				if (ex_split) [[unlikely]]
+				{
+					t_back = utils::get_tsc() - t_d0;
+				}
+				if (ran) [[likely]]
 				{
 					sc.execs++;
 				}
@@ -228,7 +247,19 @@ namespace rsx::vd1_s2
 		}
 		if (outer)
 		{
-			sc.tsc_exec += utils::get_tsc() - t0;
+			const u64 t_end = utils::get_tsc();
+			sc.tsc_exec += t_end - t0;
+
+			// vanillad1: X548.3 T2 (e): the timed event's parts; a passed acquire's wait (Q-pass, fully timed in tsc_b_acq) is
+			// taken out of both its back half and the whole, so the scaled parts hold no sampled share of it
+			if (ex_split) [[unlikely]]
+			{
+				const u64 acq = sc.tsc_b_acq - acq0;
+				sc.ex_timed++;
+				sc.tsc_ex_timed += (t_end - t0) - std::min(acq, t_end - t0);
+				sc.tsc_ex_carry += t_carry - t0;
+				(kind == event::end ? sc.tsc_ex_draw : sc.tsc_ex_other) += t_back - std::min(acq, t_back);
+			}
 		}
 	}
 
@@ -1219,6 +1250,45 @@ namespace rsx::vd1_s2
 				vd1_halves::g_mode, sc.stop_full, ms(sc.tsc_full_wait), sc.a_faults, ms(sc.tsc_a_fault), sc.b_idle, ms(sc.tsc_b_idle), sc.b_locals,
 				ms(sc.tsc_b_local), sc.b_faults, sc.b_indirect, sc.b_bar_compares, sc.b_bar_diffs, sc.flag_checks, sc.flag_diffs);
 
+			// vanillad1: X548.3 T2 (e) (s2t_brief.md "After the first timed read" 4; re/notes/X548.3/icut_builder.md): B waiting for A
+			// (the idle loop + the local tasks B ran with the ring empty) a second and a frame, by what A was doing then (A's
+			// cause, vd1_athread.h a_doing_t, sampled at each idle turn); the executor by part (one outermost event in 16, scaled);
+			// the Q-pass's waits on B; the I-cut's check
+			if (vd1_halves::threaded())
+			{
+				const u64 frames = sc.flips;
+				const f64 wait_ms = ms(sc.tsc_b_idle + sc.tsc_b_local_idle);
+				const f64 ex_scale = sc.ex_timed ? static_cast<f64>(sc.ex_outer) / static_cast<f64>(sc.ex_timed) : 0.;
+				const f64 ex_all = ms(sc.tsc_ex_timed) * ex_scale, ex_carry = ms(sc.tsc_ex_carry) * ex_scale;
+				const f64 ex_draw = ms(sc.tsc_ex_draw) * ex_scale, ex_other = ms(sc.tsc_ex_other) * ex_scale;
+				static constexpr const char* s_doing[8] = { "reading the commands", "the empty list", "sdsm's self-jump", "another self-jump",
+					"a semaphore", "argument words or the fetch", "a fence", "parked, a lock or a full ring" };
+				std::string by;
+				for (u32 i = 0; i < 8; i++)
+				{
+					fmt::append(by, "%s %s %.2f", i ? "," : "", s_doing[i], ms(sc.tsc_b_wait_by[i]));
+				}
+				std::string miss;
+				for (u64 i = 0; i < std::min<u64>(sc.icut_miss, 3); i++)
+				{
+					fmt::append(miss, "%s0x%08llx: [0x%llx, 0x%llx)%s", i ? "; " : " (the first: ", sc.icut_miss_ea[i], sc.icut_miss_lo[i], sc.icut_miss_hi[i],
+						sc.icut_miss_hi[i] ? "" : " the backend's rule says unknown now");
+				}
+				if (sc.icut_miss)
+				{
+					miss += ")";
+				}
+
+				rsx_log.notice("vanillad1: STREAM 10s: SP80 mode %u; B waiting for A: %.2f ms a second, %.3f ms a frame (%llu frames) = idle %.2f + local tasks "
+					"with the ring empty %.2f; by what A was doing:%s; the executor %.2f ms a second (%llu of %llu events timed, scaled): the back halves: "
+					"draws %.2f + other events %.2f, A's carries %.2f, around them %.2f, plus B waiting at passed acquires %.2f (the Q-pass: %llu passed, "
+					"%llu with the value there at once, %llu waited, %llu timed out); the I-cut: %llu hooked words checked, B's hooks outside A's ranges %llu "
+					"(must be 0)%s",
+					vd1_halves::g_mode, wait_ms, frames ? wait_ms * secs / static_cast<f64>(frames) : 0., frames, ms(sc.tsc_b_idle), ms(sc.tsc_b_local_idle),
+					by, ms(sc.tsc_exec), sc.ex_timed, sc.ex_outer, ex_draw, ex_other, ex_carry, std::max(0., ex_all - ex_carry - ex_draw - ex_other),
+					ms(sc.tsc_b_acq), sc.b_acq_known, sc.b_acq_at_once, sc.b_acq_waited, sc.b_acq_timeout, sc.icut_checked, sc.icut_miss, miss);
+			}
+
 			// vanillad1: X548.3 T2 late-read: the line by kind, from the check's own counters (vd1_lateread.h; RSXThread.cpp lr_log:
 			// nothing once mode 4 is left and both sides are quiet)
 			lr_log(secs);
@@ -1329,6 +1399,7 @@ namespace rsx::vd1_s2
 	{
 		auto& c = vd1_ticket::g_ctr;
 		c.ev_flip++;
+		vd1_stream::g_ctr.flips++; // vanillad1: X548.3 T2 (e): the STREAM line's "per frame" (counted before the line may print)
 		if (vd1_ticket::check_mode() == 1 && !vd1_halves::threaded()) // vanillad1: X548.3 T2: modes 3-4 check at A's fences (b_check_at_fence)
 		{
 			c.compares++;

@@ -160,6 +160,10 @@ namespace rsx::vd1_at
 		thread* const rsx = s_rsx;
 		g_stops.waits[why]++;
 
+		// vanillad1: X548.3 T2 (e): what A waits on, for B's "waiting for A" by cause (vd1_athread.h a_doing_t)
+		static constexpr a_doing_t s_doing[wait_count] = { ad_fence, ad_other, ad_other, ad_arg, ad_arg, ad_sema, ad_other };
+		a_doing(s_doing[why]);
+
 		if (!rsx || a_gives_up(rsx)) [[unlikely]]
 		{
 			std::this_thread::yield();
@@ -189,6 +193,7 @@ namespace rsx::vd1_at
 
 		const u64 t0 = utils::get_tsc();
 		bool ok = true;
+		a_doing(ad_fence); // vanillad1: X548.3 T2 (e)
 		while (g_fence_done.load(std::memory_order_acquire) < seq)
 		{
 			if (!a_wait_step(wait_fence))
@@ -197,6 +202,7 @@ namespace rsx::vd1_at
 				break;
 			}
 		}
+		a_doing(ad_reading); // vanillad1: X548.3 T2 (e): B has run everything; A reads on
 
 		const u32 k = static_cast<u32>(why) & 31;
 		g_stops.fences[k]++;
@@ -253,6 +259,7 @@ namespace rsx::vd1_at
 				}
 			}
 
+			a_doing(ad_reading); // vanillad1: X548.3 T2 (e): a store only when a wait or the empty list set another cause
 			vd1_a_access::run(rsx);
 
 			if (cmd_of(g_ctl.load(std::memory_order_acquire)) == cmd_park && !rsx->in_begin_end)
