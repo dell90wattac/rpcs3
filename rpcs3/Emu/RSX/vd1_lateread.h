@@ -18,10 +18,14 @@
 // Not covered (named in t2tb_builder.md): vertex data beyond the first window, index data beyond it, the hooks' own guest
 // reads (VKGSRender.cpp lighting / sdsm), the report and label words B reads.
 //
-// The queue: A pushes one entry per hashed event (SPSC, A producer, B consumer), numbered; B numbers the hashed events it runs
-// the same way, so an entry A could not push (queue full: dropped) shows as missing, never as a misaligned compare. An entry
-// also says whether B had run everything A posted before it at A's moment ("behind": B's own guest writes still to come, a
-// transfer or a label, may then explain a difference; "clean": only another thread can).
+// The queue: A pushes one entry per hashed event (SPSC, A producer, B consumer), keyed by the event's stream position: the
+// ring's head before A's post, which is B's `retired` (vd1_split.h g_thr: the ring position after the last entry B ran) when
+// B runs that event (one post = one ring entry; a wrap word sits after the previous entry's end, so the two agree across a
+// wrap). An entry A could not push (queue full: dropped) shows as missing at B, never as a misaligned compare; an entry whose
+// event never reached B (A's post thrown away while the RSX thread stops) has a key below B's and is skipped ("stale").
+// An entry also says whether B had run everything A posted before it at A's moment, sampled BEFORE A hashes ("behind": B's
+// own guest writes still to come, a transfer or a label, may then explain a difference; "clean": B ran nothing between A's
+// look and the post, so only another thread, or B's own work outside the stream, can).
 
 #include "Emu/RSX/RSXThread.h" // the thread's io map and local memory size (only RSXThread.cpp includes this file)
 #include "Emu/RSX/vd1_events.h"
@@ -49,7 +53,7 @@ namespace rsx::vd1_lr
 
 	struct entry_t
 	{
-		u64 seq;
+		u64 key;     // the event's stream position: the ring's head before A's post (= B's retired when B runs it)
 		u64 hash;
 		u32 bytes;   // bytes hashed (0: nothing mapped)
 		u32 behind;  // 1: B had not run everything A posted before this event at A's moment
@@ -60,8 +64,6 @@ namespace rsx::vd1_lr
 		std::unique_ptr<entry_t[]> data;
 		alignas(64) std::atomic<u64> w{ 0 }; // A
 		alignas(64) std::atomic<u64> r{ 0 }; // B
-		u64 a_seq = 0; // A: hashed events posted
-		u64 b_seq = 0; // B: hashed events run
 
 		void init()
 		{
@@ -71,8 +73,6 @@ namespace rsx::vd1_lr
 			}
 			w.store(0);
 			r.store(0);
-			a_seq = 0;
-			b_seq = 0;
 		}
 	};
 
@@ -163,7 +163,9 @@ namespace rsx::vd1_lr
 
 		if (r.current_draw_clause.command == rsx::draw_command::indexed)
 		{
-			hs.window(quiet_address(thr, r.index_array_address(), r.index_array_location()), win);
+			// aligned down to the index size, as stock's get_raw_index_array reads it
+			const u32 ts = r.index_type() == rsx::index_array_type::u32 ? 4u : 2u;
+			hs.window(quiet_address(thr, r.index_array_address(), r.index_array_location()) & (0u - ts), win);
 		}
 
 		const u32 inputs = r.vertex_attrib_input_mask();

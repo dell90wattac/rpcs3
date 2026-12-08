@@ -1474,6 +1474,12 @@ namespace rsx
 		const u64 t0 = utils::get_tsc();
 		thread* const thr = get_current_renderer();
 
+		// The event's stream position (A's own head: nothing else is posted between here and the post) and B's at A's moment,
+		// read BEFORE the hash: B behind = something A posted before this has not been run (B's own guest writes may still
+		// come); read after, B could have run (and written) while A was hashing and the entry would pass as caught up
+		const u64 key = vd1_stream::g_ring.head.load(std::memory_order_relaxed);
+		const bool behind = g_thr.retired.load(std::memory_order_acquire) != key;
+
 		vd1_lr::hasher_t hs;
 		if (kind == vd1_ticket::event::end)
 		{
@@ -1484,13 +1490,10 @@ namespace rsx
 			vd1_lr::hash_payload(hs, thr, kind, static_cast<const u32*>(payload), words);
 		}
 
-		// B behind at A's moment: something A posted before this has not been run (B's own guest writes may still come)
-		const bool behind = g_thr.retired.load(std::memory_order_acquire) != vd1_stream::g_ring.head.load(std::memory_order_relaxed);
-		const u64 seq = ++q.a_seq;
 		const u64 w = q.w.load(std::memory_order_relaxed);
 		if (w - q.r.load(std::memory_order_acquire) < vd1_lr::queue_size)
 		{
-			q.data[w % vd1_lr::queue_size] = { seq, hs.h, hs.bytes, behind ? 1u : 0u };
+			q.data[w % vd1_lr::queue_size] = { key, hs.h, hs.bytes, behind ? 1u : 0u };
 			q.w.store(w + 1, std::memory_order_release);
 			sc.lr_noted++;
 		}
@@ -1512,20 +1515,23 @@ namespace rsx
 		auto& q = vd1_lr::g_q;
 		auto& sc = vd1_stream::g_ctr;
 		const u64 t0 = utils::get_tsc();
-		const u64 seq = ++q.b_seq;
 
-		// A's entry for this event (A pushed it before the post; a dropped one leaves a gap in the numbers)
+		// This event's stream position: B's retired (B's own: stored after each entry b_take_some ran, so it is the end of the
+		// entry before this one, i.e. A's head before this event's post: vd1_lateread.h "The queue")
+		const u64 key = g_thr.retired.load(std::memory_order_relaxed);
+
+		// A's entry for this event (A pushed it before the post; a dropped one leaves a gap: the next key is higher)
 		u64 r = q.r.load(std::memory_order_relaxed);
 		const vd1_lr::entry_t* e = nullptr;
 		while (r != q.w.load(std::memory_order_acquire))
 		{
 			const vd1_lr::entry_t& c = q.data[r % vd1_lr::queue_size];
-			if (c.seq < seq)
+			if (c.key < key)
 			{
-				q.r.store(++r, std::memory_order_release); // never expected (B runs every hashed event A posts, in order)
+				q.r.store(++r, std::memory_order_release); // stale: A hashed it, the post never reached B (the RSX thread stopping)
 				continue;
 			}
-			if (c.seq == seq)
+			if (c.key == key)
 			{
 				e = &c;
 			}
@@ -1556,8 +1562,8 @@ namespace rsx
 				static u32 s_logged = 0;
 				if (s_logged++ < 16)
 				{
-					rsx_log.warning("vanillad1: X548.3 T2: late read differs (%s, event %llu, %u bytes at A's moment, B %s then)",
-						vd1_ticket::event_names[static_cast<u32>(kind)], seq, e->bytes, e->behind ? "behind" : "caught up");
+					rsx_log.warning("vanillad1: X548.3 T2: late read differs (%s at stream position %llu, %u bytes at A's moment, B %s then)",
+						vd1_ticket::event_names[static_cast<u32>(kind)], key, e->bytes, e->behind ? "behind" : "caught up");
 				}
 			}
 			q.r.store(r + 1, std::memory_order_release);
