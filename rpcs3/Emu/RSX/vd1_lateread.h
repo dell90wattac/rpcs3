@@ -1052,6 +1052,19 @@ namespace rsx::vd1_lr
 			const auto p = vd1_ev::read_payload<vd1_ev::inline_308a_t>(payload, words);
 			ea = p.dst_address;
 			len = u64{p.count} * 4;
+
+			// vanillad1: X548.3 T2 review I3: the hooks' own range (the lighting swap's tile counter: rsx::thread::vd1_hook_writes,
+			// the rule the I-cut registers as 'G'), read from guest memory now, at B's moment before the back half; the held copy is
+			// logged above
+			constexpr u32 head = sizeof(vd1_ev::inline_308a_t) / 4;
+			if (p.format == 0 && p.count == 1 && words > head)
+			{
+				typename T::vd1_hook_writes_t hw{};
+				if (thr->vd1_hook_writes(p.dst_address, payload[head], hw) && hw.lo < hw.hi)
+				{
+					log(hw.lo, hw.hi - hw.lo);
+				}
+			}
 			break;
 		}
 		case event::transfer_3089:

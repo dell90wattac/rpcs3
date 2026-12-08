@@ -102,6 +102,13 @@ namespace rsx::vd1_at
 	// else a yield. false = A must give up the wait (the emulator stops, or A is asked to exit).
 	bool a_wait_step(wait_why why);
 
+	// vanillad1: X548.3 T2 review I1 (t2_review.md "Review of the I-cut and Q-pass"): A's fault wait (vd1_split.h a_fault: A
+	// stopped at its fault, posting nothing, until B serves it between entries) counts as quiet for a pause, so B can ack one
+	// from inside an event (a passed acquire's wait). begin: g_paused set before the spin; end: after B served the fault, A
+	// leaves quiet only with no pause due (a pause B may have acked meanwhile: A parks in a_pause first, posting nothing)
+	void a_fault_quiet_begin();
+	void a_fault_quiet_end();
+
 	// A's stop: a fence record (with the label batch's flush when label and A may have one open), then A waits until B has
 	// run it. false = given up (the emulator stops). why: a letter for the counters ('Q' acquire, 'T' NV3089, 'I' NV308A,
 	// 'N' NV0039, 'U' push buffer, 'J' the self-jump break, 'Z' the FIFO reset, 'V' recovery (B's recover_fifo), 'K' a fault,

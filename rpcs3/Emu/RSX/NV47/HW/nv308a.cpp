@@ -219,7 +219,20 @@ namespace rsx
 		// word A posted without its stop. The backend's rule read now (the hooks' own moment and reads) and B's held NV0039 copy
 		// must lie inside the ranges A registered; anything else is counted (STREAM: "B's hooks outside A's ranges", must be 0)
 		// and the first three named: A may have read there early (EARLYREAD's records say whether it did)
-		static void vd1_icut_check(context* ctx, const vd1_ev::inline_308a_t& p, u32 word)
+		static void vd1_icut_miss(u32 ea, u64 lo, u64 hi)
+		{
+			auto& sc = vd1_stream::g_ctr;
+			if (sc.icut_miss < 3)
+			{
+				sc.icut_miss_ea[sc.icut_miss] = ea;
+				sc.icut_miss_lo[sc.icut_miss] = lo;
+				sc.icut_miss_hi[sc.icut_miss] = hi;
+			}
+			sc.icut_miss++;
+		}
+
+		// false: a miss was counted
+		static bool vd1_icut_check(context* ctx, const vd1_ev::inline_308a_t& p, u32 word)
 		{
 			auto& sc = vd1_stream::g_ctr;
 			sc.icut_checked++;
@@ -252,13 +265,38 @@ namespace rsx
 
 			if (!ok)
 			{
-				if (sc.icut_miss < 3)
-				{
-					sc.icut_miss_ea[sc.icut_miss] = p.dst_address;
-					sc.icut_miss_lo[sc.icut_miss] = out_lo;
-					sc.icut_miss_hi[sc.icut_miss] = out_hi;
-				}
-				sc.icut_miss++;
+				vd1_icut_miss(p.dst_address, out_lo, out_hi);
+			}
+			return ok;
+		}
+
+		// vanillad1: X548.3 T2 review I2: the hooks' real writes (RSXThread.h vd1_hook_cut_t): armed with A's ranges before the
+		// hooks, booked after them (a write outside counts as a miss unless the check above counted this word already)
+		static void vd1_icut_arm(const vd1_ev::inline_308a_t& p)
+		{
+			auto& c = thread::tl_vd1_hook_cut;
+			c = {};
+			c.on = true;
+			if (p.flags & vd1_ev::inline_hook_range)
+			{
+				c.lo[0] = p.hook_lo;
+				c.hi[0] = u64{p.hook_last} + 1;
+			}
+			if (p.flags & vd1_ev::inline_hook_held)
+			{
+				c.lo[1] = p.held_lo;
+				c.hi[1] = u64{p.held_last} + 1;
+			}
+		}
+
+		static void vd1_icut_book(const vd1_ev::inline_308a_t& p, bool counted)
+		{
+			auto& c = thread::tl_vd1_hook_cut;
+			c.on = false;
+			vd1_stream::g_ctr.icut_writes += c.writes;
+			if (c.outside && !counted)
+			{
+				vd1_icut_miss(p.dst_address, c.out_lo, c.out_hi);
 			}
 		}
 
@@ -281,9 +319,12 @@ namespace rsx
 			{
 				const u32 data_length = count * 4;
 
-				if (p.flags & vd1_ev::inline_hook_cut) [[unlikely]] // vanillad1: X548.3 T2 (e): only A sets it (mode 3, lazy, one word)
+				const bool vd1_cut = (p.flags & vd1_ev::inline_hook_cut) != 0; // vanillad1: X548.3 T2 (e): only A sets it (mode 3, lazy, one word)
+				bool vd1_cut_counted = false;
+				if (vd1_cut) [[unlikely]]
 				{
-					vd1_icut_check(ctx, p, words[0]);
+					vd1_cut_counted = !vd1_icut_check(ctx, p, words[0]);
+					vd1_icut_arm(p); // vanillad1: X548.3 T2 review I2
 				}
 
 				// vanillad1: GPU lighting (X300.2): Destiny's "G-buffer ready" word (one inline word 0x60606060 into main
@@ -304,6 +345,11 @@ namespace rsx
 					RSX(ctx)->vd1_sdsm_label(dst_address, *reinterpret_cast<const be_t<u32>*>(words));
 					vd1_mark(s_vd1_c308a.t_sdsm, vd1_t0);
 					if (vd1_t) s_vd1_c308a.sdsm++;
+				}
+
+				if (vd1_cut) [[unlikely]]
+				{
+					vd1_icut_book(p, vd1_cut_counted); // vanillad1: X548.3 T2 review I2: the hooks are done (the copy below is the word's own)
 				}
 
 				const auto dst = vm::_ptr<u8>(dst_address);

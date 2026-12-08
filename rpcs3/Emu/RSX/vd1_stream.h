@@ -207,6 +207,7 @@ namespace rsx::vd1_stream
 		u64 tsc_b_acq = 0;         // ... B's time waiting
 		u64 icut_checked = 0;      // the I-cut: hooked words A posted without a stop, checked by B at the hooks' moment
 		u64 icut_miss = 0;         // ... a hook's write (or the held copy) outside what A registered: must be 0
+		u64 icut_writes = 0;       // ... the hooks' guest writes reported by their write sites (review I2: RSXThread.h)
 		u64 icut_miss_ea[3]{};     // ... the first three: the word's address, the range outside (lo, hi; 0, 0: sdsm's label now)
 		u64 icut_miss_lo[3]{};
 		u64 icut_miss_hi[3]{};
