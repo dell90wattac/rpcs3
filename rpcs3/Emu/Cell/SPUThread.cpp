@@ -4482,7 +4482,8 @@ namespace vd1_jq
 
 	static thread_local out_state t_o{};
 	static thread_local u64 t_slp_since = 0; // SP72: the TSC when this GETLLAR spin was first recognised
-	static atomic_t<u64> s_out_n[op_count * oh_count]{}, s_out_t[op_count * oh_count]{};
+	constexpr u32 out_cells = static_cast<u32>(op_count) * static_cast<u32>(oh_count);
+	static atomic_t<u64> s_out_n[out_cells]{}, s_out_t[out_cells]{};
 	static atomic_t<u64> s_out_wid[out_wids]{}, s_out_gap[2]{}, s_out_slp[2]{}, s_out_w[ow_count]{};
 	static atomic_t<u32> s_out_laddr[out_glines]{}, s_out_lpc[out_glines]{}, s_out_lplace[out_glines]{};
 	static atomic_t<u64> s_out_lt[out_glines]{};
