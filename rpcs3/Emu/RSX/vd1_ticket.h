@@ -399,8 +399,16 @@ namespace rsx::vd1_ticket
 		bool fresh = false; // the clause section is the begin's two words
 	};
 
-	// The ticket the current marks make (its size known before a word is written)
-	inline shape_t measure(const rsx_state& live, bool with_clause, event kind)
+	// vanillad1: X548.3 s2c: the measure pass folded into build (one pass). Every count is known before a word is written (the
+	// lists' lengths: registers 2 words each, slots 5; the program range; the vertex-info mask; the clause's vd1_pack_words(),
+	// or the fresh clause's two), so the size is a few additions with no walk, the space is reserved exact by reserve(n) (the
+	// ring's begin_write, or a vector for an oversize ticket; vd1_split.h), the header goes first with its final values (no
+	// patch needed) and the parts follow, read from the live file now (the ticket never reads the live file again). Returns
+	// what it wrote (the counters' numbers). stamps (null = none, else 6 words): the TSC after the sizing, after the
+	// reservation, after the registers, the constants, the program and vertex info, and the clause (vd1_split.h times one
+	// ticket in 16 by parts).
+	template <typename Reserve>
+	inline shape_t build(Reserve&& reserve, const rsx_state& live, bool with_clause, event kind, u64* stamps = nullptr)
 	{
 		const auto& m = g_marks;
 		shape_t s{};
@@ -430,15 +438,11 @@ namespace rsx::vd1_ticket
 			s.clause = s.fresh ? draw_clause::vd1_fresh_words : live.current_draw_clause.vd1_pack_words();
 			s.total += s.clause;
 		}
-		return s;
-	}
+		if (stamps) stamps[0] = utils::get_tsc();
 
-	// The values, read from the live file now (the ticket never reads the live file again)
-	// vanillad1: X548.3 s2b: stamps (null = none): the TSC after the registers, the constants, the program and vertex info,
-	// and the clause (vd1_split.h times one ticket in 16 by parts)
-	inline void build(u32* out, const shape_t& s, const rsx_state& live, event kind, u64* stamps = nullptr)
-	{
-		const auto& m = g_marks;
+		u32* const out = reserve(s.total);
+		if (stamps) stamps[1] = utils::get_tsc();
+
 		out[0] = s.total;
 		out[1] = static_cast<u32>(kind) | (((s.full ? flag_full : 0u) | (s.clause ? flag_clause : 0u) | (s.fresh ? flag_fresh : 0u)) << 16);
 		out[2] = s.regs;
@@ -453,7 +457,7 @@ namespace rsx::vd1_ticket
 		{
 			std::memcpy(p, live.registers.data(), reg_count * 4);
 			p += reg_count;
-			if (stamps) stamps[0] = utils::get_tsc();
+			if (stamps) stamps[2] = utils::get_tsc();
 			std::memcpy(p, live.transform_program.data(), prog_words * 4);
 			p += prog_words;
 			std::memcpy(p, live.transform_constants.data(), 512 * 16);
@@ -463,7 +467,7 @@ namespace rsx::vd1_ticket
 				std::memcpy(p, &live.register_vertex_info[a], sizeof(register_vertex_data_info));
 				p += vinfo_words;
 			}
-			if (stamps) stamps[1] = stamps[2] = utils::get_tsc(); // a full copy (the switch only): the rest booked as constants
+			if (stamps) stamps[3] = stamps[4] = utils::get_tsc(); // a full copy (the switch only): the rest booked as constants
 		}
 		else
 		{
@@ -475,7 +479,7 @@ namespace rsx::vd1_ticket
 				p[1] = live.registers[r];
 				p += 2;
 			}
-			if (stamps) stamps[0] = utils::get_tsc();
+			if (stamps) stamps[2] = utils::get_tsc();
 			const u16* const sll = m.slot_list.data();
 			for (u32 i = 0; i < s.slots; ++i)
 			{
@@ -484,7 +488,7 @@ namespace rsx::vd1_ticket
 				std::memcpy(p, live.transform_constants[sl], 16);
 				p += 4;
 			}
-			if (stamps) stamps[1] = utils::get_tsc();
+			if (stamps) stamps[3] = utils::get_tsc();
 			if (s.prog_n)
 			{
 				std::memcpy(p, &live.transform_program[s.prog_lo], s.prog_n * 4);
@@ -495,16 +499,17 @@ namespace rsx::vd1_ticket
 				std::memcpy(p, &live.register_vertex_info[std::countr_zero(v)], sizeof(register_vertex_data_info));
 				p += vinfo_words;
 			}
-			if (stamps) stamps[2] = utils::get_tsc();
+			if (stamps) stamps[4] = utils::get_tsc();
 		}
 
 		if (s.clause)
 		{
 			p = s.fresh ? live.current_draw_clause.vd1_pack_fresh(p) : live.current_draw_clause.vd1_pack(p);
 		}
-		if (stamps) stamps[3] = utils::get_tsc();
+		if (stamps) stamps[5] = utils::get_tsc();
 
 		ensure(p == out + s.total);
+		return s;
 	}
 
 	// B: a ticket's values into B's file (never the live file)

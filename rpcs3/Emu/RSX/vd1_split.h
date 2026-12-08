@@ -6,8 +6,8 @@
 //       no stream is touched. What it costs: one branch at each sync point below (a back-half event), one live read a flip,
 //       and the net's bool test in back_regs() / back_ctx() (vd1_halves.h; s2b: no compare, no source_location).
 //   1 = copy on one thread: at every sync point (a command-side call into back-half code) the marks since the last one become
-//       a ticket with their VALUES (vd1_ticket.h build), put into the stream (vd1_stream.h) and taken at once by B on the same
-//       thread (vd1_ticket.h apply into vd1_halves::g_b_regs). Every back-half read goes to B's copy. The draw's clause rides
+//       a ticket with their VALUES (vd1_ticket.h build; s2c: sized and written in one pass), put into the stream (vd1_stream.h)
+//       and taken at once by B on the same thread (vd1_ticket.h apply into vd1_halves::g_b_regs). Every back-half read goes to B's copy. The draw's clause rides
 //       the end ticket (the begin carries the fresh clause as two words, s2b); B draws and walks its own clause; the command side then replays the clause's barriers
 //       into its own file (after_draw), so the global stays what stock has. SP66=2 compares B's file with the global at
 //       every ticket (1: at the flip); SP67 / mode 1: the lines "TICKET 10s" and "STREAM 10s".
@@ -60,22 +60,41 @@ namespace rsx::vd1_s2
 		}
 
 		const rsx_state& live = rsx::method_registers;
-		const u64 t0 = utils::get_tsc();
-		const vd1_ticket::shape_t s = vd1_ticket::measure(live, clause, kind);
 		auto& ring = vd1_stream::g_ring;
 		u64 t1 = 0;
 
 		// vanillad1: X548.3 s2b: one ticket in 16 timed by parts (the STREAM line's "A's parts")
 		const bool timed = (sc.sample++ & 15) == 0;
-		u64 st[6]{}; // the measure's end, the reservation's end, then build's four stamps
+		u64 st[6]{}; // build's stamps: the sizing's end, the reservation's end, the registers, constants, program + vertex info, clause
 
-		if (s.total > vd1_stream::ring_words / 2) [[unlikely]]
+		// vanillad1: X548.3 s2c: the measure folded into build: build sizes the ticket (a few additions), asks for exactly that
+		// many words here, and writes it in one pass. More than the ring takes in one piece (only a huge inline-array clause can
+		// be) goes to `big`, applied after the tickets before it.
+		std::vector<u32> big;
+		const auto reserve = [&](u32 n) -> u32*
 		{
-			// More than the ring takes in one piece (only a huge inline-array clause can be): built aside, applied after the
-			// tickets before it
-			std::vector<u32> big(s.total);
-			vd1_ticket::build(big.data(), s, live, kind);
-			vd1_ticket::clear_marks();
+			if (n > vd1_stream::ring_words / 2) [[unlikely]]
+			{
+				big.resize(n);
+				return big.data();
+			}
+			u32* out = ring.begin_write(n);
+			if (!out) [[unlikely]]
+			{
+				// Back-pressure: on one thread the producer lets the consumer run first
+				sc.stop_full++;
+				drain();
+				out = ensure(ring.begin_write(n));
+			}
+			return out;
+		};
+
+		const u64 t0 = utils::get_tsc();
+		const vd1_ticket::shape_t s = vd1_ticket::build(reserve, live, clause, kind, timed ? st : nullptr);
+		vd1_ticket::clear_marks();
+
+		if (!big.empty()) [[unlikely]]
+		{
 			t1 = utils::get_tsc();
 			drain();
 			vd1_ticket::apply(big.data(), vd1_halves::g_b_regs);
@@ -83,19 +102,6 @@ namespace rsx::vd1_s2
 		}
 		else
 		{
-			if (timed) st[0] = utils::get_tsc();
-			u32* out = ring.begin_write(s.total);
-			if (!out) [[unlikely]]
-			{
-				// Back-pressure: on one thread the producer lets the consumer run first
-				sc.stop_full++;
-				drain();
-				out = ensure(ring.begin_write(s.total));
-			}
-			if (timed) st[1] = utils::get_tsc();
-
-			vd1_ticket::build(out, s, live, kind, timed ? st + 2 : nullptr);
-			vd1_ticket::clear_marks();
 			ring.commit();
 			sc.high_water = std::max<u64>(sc.high_water, ring.used());
 			t1 = utils::get_tsc();
