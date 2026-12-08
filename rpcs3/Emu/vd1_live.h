@@ -28,7 +28,7 @@ namespace vd1
 	X(SP64) \
 	X(SP62) X(SP65) X(SP66) X(SP67) \
 	X(SP80) X(EXPWB) \
-	X(SP70) X(SP71) X(SP72)
+	X(SP70)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -42,7 +42,7 @@ namespace vd1
 	// vanillad1: X548.3 s2c: EXPWB removed in s2c (it gained nothing; the code stays on the branch p41-x548-expwb): a reserved
 	// slot, read by nothing, kept so the flags after it and tools/live.py keep their places
 	// vanillad1: X549 join (from p42-x549, build 1; appended after X548's): SP70 = SPUOUT, the SPU threads' time by place and
-	// host state (SPUThread.cpp vd1_jq, the line "SPUOUT 10s"; 1 count); SP71 / SP72 = build 1's SPU sleep with no job (removed next)
+	// host state (SPUThread.cpp vd1_jq, the line "SPUOUT 10s"; 1 count)
 
 	enum class lf : u32
 	{
