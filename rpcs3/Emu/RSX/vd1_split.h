@@ -1051,7 +1051,10 @@ namespace rsx::vd1_s2
 		const bool on = (vd1_halves::g_mode != 0 && !vd1_halves::threaded()) || sp66;
 		if (on != vd1_halves::g_net) [[unlikely]]
 		{
-			if (on)
+			// vanillad1: X548.3 T2 review finding 8: modes 3-4: SP66 turned on live (on A, each run_FIFO) must not drop A's pending
+			// flag: the marks listed are real (A's, waiting for the next ticket), not a stale net's. Mode 2 as before (the review
+			// asked for posting(); threaded() keeps mode 2's switch-in clear exactly as it was)
+			if (on && !vd1_halves::threaded())
 			{
 				vd1_halves::g_pending.store(false, std::memory_order_relaxed);
 			}
