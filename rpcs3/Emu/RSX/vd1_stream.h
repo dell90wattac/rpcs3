@@ -146,6 +146,19 @@ namespace rsx::vd1_stream
 		u64 carry_waits = 0;   // B's own syncs that built nothing with A's carry due (it rides A's next post)
 		u64 tsc_rec_build = 0; // A: writing the records (also in tsc_build)
 		u64 rec_by_kind[32]{}; // records by vd1_ticket::event
+
+		// vanillad1: X548.3 T2 step 0 (s2t_brief.md "T2, the threads", builder B's timers): B's side split. Applying = a
+		// ticket's words into B's file (vd1_ticket::apply_ex in take_t1), one take in 16 timed and scaled by takes / timed;
+		// taking = the rest of tsc_apply (records, carries, the drain itself). B's own syncs with only a carry waiting
+		// (carry_waits): their time, one in 16 timed and scaled, and their count by the sync's kind (the next fold candidate).
+		u64 takes = 0;          // tickets B applied in mode 2 (take_t1)
+		u64 take_sample = 0;
+		u64 take_timed = 0;
+		u64 tsc_apply_regs = 0; // the timed takes' apply_ex
+		u64 cw_sample = 0;
+		u64 cw_timed = 0;
+		u64 tsc_carry_wait = 0; // the timed carry-only syncs, from sync_slow's start to its return
+		u64 cw_by_kind[32]{};   // carry_waits by the sync's vd1_ticket::event
 	};
 
 	inline ring_t g_ring;
