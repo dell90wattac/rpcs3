@@ -120,12 +120,8 @@ namespace rsx
 	};
 
 	// TODO: This class is a mess, this needs to be broken into smaller chunks, like I did for RSXFIFO and RSXZCULL (kd)
-	struct vd1_athread; // vanillad1: X548.3 T2: builder A's thread (vd1_athread.cpp): runs run_FIFO and the handlers in modes 3-4
-
 	class thread : public cpu_thread, public GCM_context, public GRAPH_backend
 	{
-		friend struct vd1_athread; // vanillad1: X548.3 T2
-
 		u64 timestamp_ctrl = 0;
 		u64 timestamp_subvalue = 0;
 		u64 m_cycles_counter = 0;
@@ -544,22 +540,14 @@ namespace rsx
 		// B's draw flag: in modes 3-4 B's own (vd1_s2::g_b.in_draw, set from the events in stream order), in modes 0-2
 		// in_begin_end as before (B's tests of the draw state: the local tasks, the flip)
 		bool vd1_b_in_draw() const;
-		// For A's thread (builder A): the parking place. A calls vd1_a_should_park() at its quiet points and in its long waits;
-		// when true, vd1_a_park(why) posts A's stop (GET and the label batch to the guest), parks (A posts and reads nothing),
-		// and returns once A may run again (false: the RSX thread stops, or the mode is no longer 3-4: A's loop leaves its run).
-		bool vd1_a_should_park();
-		bool vd1_a_park(char why);
-		// For A: the FIFO reset the game asked for (sys_rsx's dma_control_interrupt; stock in do_local_task, A's part): A runs it
-		// at its quiet point, after a stop (vd1_s2::a_barrier: B ran everything before). B's do_local_task leaves it in modes 3-4.
-		bool vd1_a_fifo_reset_due();
-		void vd1_a_fifo_reset();
 	protected:
 		// B's loop in modes 3-4 (on_task calls it; it returns when the mode leaves 3-4 or the thread stops)
 		void vd1_b_run();
-		// B's answer to a pause request, modes 3-4: only with A parked and the stream run to A's stop (the pause's ack then means
-		// both halves stopped, B drained: s2_plan constraint 1). False: not yet (the caller keeps taking the stream).
+		// B's answer to a pause request, modes 3-4: only with A quiet (vd1_at::a_quiet) and the stream run to A's stop (the ack
+		// then means both halves stopped, B drained: s2_plan constraint 1). False: not yet (the caller keeps taking the stream).
 		bool vd1_b_try_pause();
-		// The RSX thread stops (on_exit): A leaves its loop, B throws away what A still posts, A's thread is joined
+		// The RSX thread stops (on_exit): A is told to exit, B throws away what A still posts and answers A's fault until A's loop
+		// ended, then A's thread is joined (vd1_at::shutdown)
 		void vd1_b_shutdown();
 		// B's local work in modes 3-4 (on_task's block, B's parts): local tasks, the zcull unit, the host DMA control
 		void vd1_b_local(FIFO::state st);

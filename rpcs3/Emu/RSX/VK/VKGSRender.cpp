@@ -1420,7 +1420,7 @@ bool VKGSRender::on_access_violation(u32 address, bool is_writing)
 	// vanillad1: X548.3 T2 (modes 3-4; q3, s2_plan constraints 2 and 7): A's own fault never enters the texture cache (A takes
 	// no cache lock). It is a stream barrier: B runs everything A posted (A is stopped here, so that is A's place), then runs
 	// this fault as its own (is_current_thread() is B: the inline service as today) and answers (vd1_s2::a_fault)
-	if (rsx::vd1_halves::tl_role == rsx::vd1_halves::role_a && rsx::vd1_halves::threaded()) [[unlikely]]
+	if (rsx::vd1_halves::threaded() && rsx::vd1_at::is_a()) [[unlikely]]
 	{
 		return rsx::vd1_s2::a_fault(address, is_writing);
 	}

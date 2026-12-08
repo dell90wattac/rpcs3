@@ -67,9 +67,9 @@ namespace rsx
 		// B's file equals the global at every event, so these reads were exact there). One load and branch.
 		inline rsx_state& b_file() { return g_mode >= mode_thr ? g_b_regs : method_registers; }
 
-		// vanillad1: X548.3 T2: who runs on this thread in modes 3-4 (B's loop sets role_b on the RSX thread; A's thread sets
-		// role_a at its start). 0 = neither (a game thread, or modes 0-2, where it is not read).
-		inline constexpr u8 role_b = 1, role_a = 2;
+		// vanillad1: X548.3 T2: B's thread in modes 3-4 (the RSX thread sets role_b at on_task's start; read only in modes 3-4).
+		// A's thread is told by vd1_at::is_a() (builder A's vd1_athread.h).
+		inline constexpr u8 role_b = 1;
 		inline thread_local u8 tl_role = 0;
 
 		// vanillad1: X548.3 s2b: the two writers (nothing with VD1_NOSPLIT)

@@ -1201,90 +1201,6 @@ namespace rsx
 		return vd1_halves::threaded() ? vd1_s2::g_b.in_draw : in_begin_end;
 	}
 
-	// A's park conditions (A's thread reads them; one writer each): the RSX thread stops, the mode left 3-4, a pause request
-	// (G's eng_lock), a switch out of 3-4 asked by B (only outside a draw: the switch's quiet point), the emulator's pause
-	bool thread::vd1_a_should_park()
-	{
-		const auto& t = vd1_s2::g_thr;
-		if (t.stopping.load(std::memory_order_acquire) || !vd1_halves::threaded() || external_interrupt_lock)
-		{
-			return true;
-		}
-		if ((t.park_want.load(std::memory_order_acquire) & vd1_s2::park_switch) && !in_begin_end)
-		{
-			return true;
-		}
-		return (state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause;
-	}
-
-	// A parks (on A's thread): its stop goes first (GET and the label batch to the guest, A's idle marker's rule: the pausing
-	// thread or a game waiting for GET == PUT or a label sees them once B ran the stop), then A waits, posting and reading
-	// nothing, until no condition holds and B has left a pause. False: the RSX thread stops (A leaves its loop; a_parked stays).
-	bool thread::vd1_a_park(char why)
-	{
-		auto& t = vd1_s2::g_thr;
-		if (vd1_halves::threaded() && !t.stopping.load(std::memory_order_acquire))
-		{
-			const bool label = vd1_ev::g_a.label_maybe;
-			if (label || vd1_ev::get_due())
-			{
-				vd1_s2::post(vd1_ticket::event::position, vd1_ev::position_t{ (label ? vd1_ev::position_label : 0u) | vd1_ev::position_stop, static_cast<u32>(why) });
-				if (label)
-				{
-					vd1_ev::g_a.label_maybe = false;
-				}
-			}
-		}
-
-		vd1_stream::g_ctr_a.a_parks++;
-		t.a_parked.store(true, std::memory_order_release);
-
-		for (u32 n = 0;; ++n)
-		{
-			if (t.stopping.load(std::memory_order_acquire))
-			{
-				return false;
-			}
-
-			const bool hold = external_interrupt_lock || t.b_in_pause.load(std::memory_order_acquire) || t.park_want.load(std::memory_order_acquire) ||
-				!vd1_halves::threaded() || (state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause;
-			if (!hold)
-			{
-				break;
-			}
-
-			// A pause is short (spin, as G spins); a stay in modes 0-2 or the emulator's pause is long (sleep)
-			if (n < 64) utils::pause();
-			else if (n < 4096) std::this_thread::yield();
-			else std::this_thread::sleep_for(std::chrono::microseconds(500));
-		}
-
-		t.a_parked.store(false, std::memory_order_release);
-		return true;
-	}
-
-	bool thread::vd1_a_fifo_reset_due()
-	{
-		return !!(m_eng_interrupt_mask & rsx::dma_control_interrupt) && !is_stopped();
-	}
-
-	// do_local_task's FIFO reset, A's part (on A, after vd1_s2::a_barrier: PUT and GET move only once B ran everything before)
-	void thread::vd1_a_fifo_reset()
-	{
-		if (const u64 get_put = new_get_put.exchange(u64{umax});
-			get_put != umax)
-		{
-			vm::_ptr<atomic_be_t<u64>>(dma_address + ::offset32(&RsxDmaControl::put))->release(get_put);
-			fifo_ctrl->set_get(static_cast<u32>(get_put));
-			fifo_ctrl->abort();
-			fifo_ret_addr = RSX_CALL_STACK_EMPTY;
-			last_known_code_start = static_cast<u32>(get_put);
-			sync_point_request.release(true);
-		}
-
-		m_eng_interrupt_mask.clear(rsx::dma_control_interrupt);
-	}
-
 	// B's local work (on_task's block, B's parts): the local tasks (flush requests, async flips, the invalidation queue, the
 	// pipe flush; not the FIFO reset), the zcull unit, the host DMA control
 	void thread::vd1_b_local(FIFO::state st)
@@ -1298,21 +1214,39 @@ namespace rsx
 		}
 	}
 
+	// B's pause ack in modes 3-4 (vd1_athread.h: "load a_quiet() FIRST, then drain the stream to empty, then set the ack;
+	// re-check a_quiet() before every ack"): A is parked (for this pause or for a switch) and posts nothing; B has run the stream.
+	// Then stock's wait_pause, but a second ack (the lock taken again at once) only if A is still quiet and the stream still run;
+	// else B returns to its loop and acks on a later turn. False: not now (A not yet quiet, or the stream not run).
 	bool thread::vd1_b_try_pause()
 	{
-		auto& t = vd1_s2::g_thr;
-		if (!t.a_parked.load(std::memory_order_acquire) || !vd1_s2::b_caught_up())
+		if (!vd1_at::a_quiet() || !vd1_s2::b_caught_up())
 		{
 			return false;
 		}
 
-		t.b_in_pause.store(true, std::memory_order_release);
+		rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
+		for (;;)
 		{
-			rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_lock, rsx::vd1_wait::ls_pause, rsx::vd1_wait::m_spin); // vanillad1: X548.1 instruments
-			wait_pause();
+			if (g_cfg.video.multithreaded_rsx)
+			{
+				g_fxo->get<rsx::dma_manager>().sync();
+			}
+
+			external_interrupt_ack.store(true);
+
+			while (external_interrupt_lock && (cpu_flag::ret - state))
+			{
+				utils::pause();
+			}
+
+			external_interrupt_ack.store(false);
+
+			if (!(external_interrupt_lock && (cpu_flag::ret - state)) || !vd1_at::a_quiet() || !vd1_s2::b_caught_up())
+			{
+				return true;
+			}
 		}
-		t.b_in_pause.store(false, std::memory_order_release);
-		return true;
 	}
 
 	// B's loop in modes 3-4 (the RSX thread, after loop_point switched; returns when the mode leaves 3-4 or the thread stops).
@@ -1348,20 +1282,21 @@ namespace rsx
 
 			if (switch_asked && vd1_s2::g_switch_want == vd1_s2::no_switch) [[unlikely]]
 			{
-				// SP80 went back to this mode before A parked (on_flip cleared the wish): A runs on
-				t.park_want.fetch_and(~vd1_s2::park_switch, std::memory_order_acq_rel);
+				// SP80 went back to this mode before A parked (on_flip cleared the wish): A runs on (start again: A's cmd_run)
+				vd1_at::start(this);
 				switch_asked = false;
 			}
 
 			if (vd1_s2::g_switch_want != vd1_s2::no_switch) [[unlikely]]
 			{
+				// vd1_athread.h: ask A to park; keep taking until A is parked, take once more, then switch
 				if (!switch_asked)
 				{
-					t.park_want.fetch_or(vd1_s2::park_switch, std::memory_order_acq_rel);
+					vd1_at::ask_park();
 					switch_asked = true;
 				}
 
-				if (t.a_parked.load(std::memory_order_acquire) && vd1_s2::b_caught_up() && !t.fault_req.load(std::memory_order_acquire))
+				if (vd1_at::a_parked() && vd1_s2::b_caught_up() && !t.fault_req.load(std::memory_order_acquire))
 				{
 					const u32 want = vd1_s2::g_switch_want;
 					vd1_s2::g_switch_want = vd1_s2::no_switch;
@@ -1379,7 +1314,7 @@ namespace rsx
 
 			if (!n)
 			{
-				// Caught up: A's fault (A is stopped in it), then A's stop
+				// Caught up: A's fault (A is stopped in it, so this is A's place)
 				if (t.fault_req.load(std::memory_order_acquire)) [[unlikely]]
 				{
 					sc.b_faults++;
@@ -1387,7 +1322,6 @@ namespace rsx
 					t.fault_res.store(handled ? 1u : 0u, std::memory_order_relaxed);
 					t.fault_req.store(0, std::memory_order_release);
 				}
-				vd1_s2::b_serve_barrier(&in_begin_end);
 			}
 
 			if ((++m_vd1_b_cycles & 63) == 0 || m_eng_interrupt_mask)
@@ -1419,6 +1353,9 @@ namespace rsx
 		}
 	}
 
+	// The RSX thread stops (on_exit): A is told to exit (A's waits give up; a full ring's wait drops A's posts from then on);
+	// meanwhile B throws away what A still posts and answers A's fault (A never gives that up), until A's loop has ended; then
+	// A's thread is joined (vd1_at::shutdown)
 	void thread::vd1_b_shutdown()
 	{
 		auto& t = vd1_s2::g_thr;
@@ -1427,10 +1364,10 @@ namespace rsx
 			return;
 		}
 
-		// A may be waiting for room, at a stop, in its fault or parked: B throws away what A still posts (b_take_some with
-		// stopping set) and answers a fault, until A left its loop; then A's thread is joined
-		t.stopping.store(true, std::memory_order_release);
-		while (t.a_running.load(std::memory_order_acquire))
+		t.discard.store(true, std::memory_order_release);
+		vd1_at::g_cmd.store(vd1_at::cmd_exit, std::memory_order_release);
+		for (u32 st = vd1_at::g_state.load(std::memory_order_acquire); st != vd1_at::st_exited && st != vd1_at::st_none;
+			st = vd1_at::g_state.load(std::memory_order_acquire))
 		{
 			vd1_s2::b_take_some(1u << 16);
 			if (t.fault_req.load(std::memory_order_acquire))
@@ -1442,9 +1379,32 @@ namespace rsx
 			std::this_thread::yield();
 		}
 
-		if (vd1_s2::g_a_join)
+		vd1_at::shutdown();
+		t.a_started = false;
+	}
+
+	// B at A's fence (vd1_split.h execute, before exec_fence lets A go on; A waits there, so the global and in_begin_end are
+	// still): SP66 on and no marks pending (post_raw sends them with the fence then) = B's file against the global; and B's
+	// draw flag against A's
+	void vd1_s2::b_check_at_fence(context* ctx)
+	{
+		auto& sc = vd1_stream::g_ctr;
+		sc.flag_checks++;
+		sc.flag_diffs += g_b.in_draw != ctx->rsxthr->in_begin_end;
+
+		if (vd1_ticket::check_mode() && !vd1_halves::g_pending.load(std::memory_order_acquire)) [[unlikely]]
 		{
-			vd1_s2::g_a_join();
+			const u64 t0 = utils::get_tsc();
+			sc.b_bar_compares++;
+			vd1_ticket::g_ctr.compares++;
+			if (const u64 d = vd1_ticket::compare(vd1_halves::g_b_regs, rsx::method_registers))
+			{
+				sc.b_bar_diffs += d;
+				vd1_ticket::g_ctr.diff_events++;
+				vd1_ticket::g_ctr.diff_words += d;
+				resync_b();
+			}
+			sc.tsc_compare += utils::get_tsc() - t0;
 		}
 	}
 
@@ -1995,7 +1955,7 @@ namespace rsx
 				}
 			}
 
-			// vanillad1: X548.3 T2: modes 3-4: the FIFO reset is A's (vd1_a_fifo_reset, after a stop); the bit stays for A
+			// vanillad1: X548.3 T2: modes 3-4: the FIFO reset is A's (run_FIFO's mode-3 block on A, after a fence); the bit stays for A
 			if (m_eng_interrupt_mask & rsx::dma_control_interrupt && !is_stopped() && !vd1_halves::threaded())
 			{
 				if (const u64 get_put = new_get_put.exchange(u64{umax});
@@ -4691,9 +4651,9 @@ namespace rsx
 	{
 		// vanillad1: X548.3 T2 (modes 3-4, on A; q2: recovery is A's, only after B drained): A stops until B ran everything A
 		// posted before it moves its read position back
-		if (vd1_halves::threaded() && vd1_halves::tl_role != vd1_halves::role_b) [[unlikely]]
+		if (vd1_halves::threaded() && vd1_at::is_a()) [[unlikely]]
 		{
-			vd1_s2::a_barrier(vd1_ticket::event::position);
+			vd1_at::fence('V', false); // vd1_athread.h: 'V' recovery
 		}
 
 		bool kill_itself = g_cfg.core.rsx_fifo_accuracy == rsx_fifo_mode::as_ps3;
