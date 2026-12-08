@@ -100,6 +100,5 @@ namespace vk
 
 	bool vd1_hold_post(vd1_present_fn fn, void* swapchain, VkSemaphore wait, u32 image, u64 target_us); // false: no worker, nothing posted
 	vd1_hold_outcome vd1_hold_flush();     // RSX thread: present a held one now if its target has not come; empties the slot
-	void vd1_hold_wait_until(u64 target_us); // the RSX thread's fallback (no worker): sleep, then yield to the target
 	void vd1_hold_sample_on_submit();      // VKPresent.cpp: the pairing's sampler, from queue_submit on the RSX thread (SP81 != 0)
 }

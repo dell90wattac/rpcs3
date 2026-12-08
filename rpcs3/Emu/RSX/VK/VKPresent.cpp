@@ -151,10 +151,10 @@ namespace
 		struct stats_t
 		{
 			u32 flips = 0;          // emu flips with SP81 on
-			u32 held = 0;           // presents held to their target (all three ways below)
+			u32 held = 0;           // presents held to their target by the worker
 			u32 cut = 0;            //   of them: presented early by the next flip (its target had not come)
-			u32 on_rsx = 0;         //   of them: held on the RSX thread (no worker)
 			u32 late = 0;           // the target had passed by the present: at once
+			u32 no_worker = 0;      // no submit worker (VANILLAD1_CS unset or 0, multithreaded RSX): at once, never held on the RSX thread
 			u32 unpaired = 0;       // no own start: sampler not ready, an id off the ring, a map that disagreed, not a WSI swapchain
 			u64 wait_sum = 0;       // held: how far the present moved past the moment it was ready (us)
 			u64 wait_max = 0;
@@ -173,7 +173,7 @@ namespace
 
 		stats_t s_stats;
 
-		// Every paired present (held, late or on the RSX thread), in present order, at the moment it is made
+		// Every paired present (held, late, or at once with no worker), in present order, at the moment it is made
 		void on_present(u64 t, u64 own_start_us)
 		{
 			auto& s = s_stats;
@@ -224,12 +224,12 @@ namespace
 
 			rsx_log.notice("vanillad1: PRESENT 10s: SP81=%u: held %u (mean %llu / max %llu wait us), late %u (past L), start->present p50 %.1f / p90 %.1f / max %.1f ms; "
 				"present intervals %u: within 1 / 2.1 ms of %.3f ms %.1f / %.1f %%, p99 %.1f ms; "
-				"held cut short by the next flip %u, held on the RSX thread %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
+				"held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
 				L, s.held, s.held ? s.wait_sum / s.held : 0ull, s.wait_max, s.late,
 				percentile_ms(s.hist, s.n, 0.5), percentile_ms(s.hist, s.n, 0.9), s.sp_max / 1000.,
 				s.iv_n, s_pair.period / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
 				percentile_ms(s.iv_hist, s.iv_n, 0.99),
-				s.cut, s.on_rsx, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
+				s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
 
 			const u64 last_present = s.last_present;
 			s = {};
@@ -564,7 +564,8 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 
 		// vanillad1: X548.3 (c) the flip hold (SP81): this picture at its own start + L. The frame's submit (it signals the present's
 		// semaphore) is in the queue now; a target still ahead goes to the submit worker and the RSX thread goes on (the next flip
-		// empties the slot before its acquire), or, with no worker, the RSX thread waits here. Past the target: at once, as stock
+		// empties the slot before its acquire). Past the target, or no worker: at once, as stock (the RSX thread never waits here:
+		// that wait delays the next frame's start, P4)
 		if (vd1_fh::s_next.paired) [[unlikely]]
 		{
 			vd1_fh::s_next.paired = false;
@@ -591,14 +592,8 @@ void VKGSRender::present(vk::frame_context_t *ctx)
 			}
 			else
 			{
-				vk::vd1_hold_wait_until(vd1_target); // the fallback: no worker (VANILLAD1_CS=0, multithreaded RSX)
-				const u64 vd1_t1 = get_system_time();
-				auto& s = vd1_fh::s_stats;
-				s.held++;
-				s.on_rsx++;
-				s.wait_sum += vd1_t1 - vd1_now;
-				s.wait_max = std::max(s.wait_max, vd1_t1 - vd1_now);
-				vd1_fh::on_present(vd1_t1, vd1_own);
+				vd1_fh::s_stats.no_worker++; // VANILLAD1_CS unset or 0, or multithreaded RSX: not held
+				vd1_fh::on_present(vd1_now, vd1_own);
 			}
 		}
 

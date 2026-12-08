@@ -365,20 +365,6 @@ namespace vk
 		return out;
 	}
 
-	void vd1_hold_wait_until(u64 target_us)
-	{
-		for (u64 now = get_system_time(); now < target_us; now = get_system_time())
-		{
-			if (target_us - now > vd1_hold::spin_us)
-			{
-				thread_ctrl::wait_for(target_us - now - vd1_hold::spin_us, false);
-			}
-			else
-			{
-				std::this_thread::yield();
-			}
-		}
-	}
 	void vd1_cs_wake() // vanillad1: X527 CSREC=3: a chunk was published
 	{
 		vd1_cs::s_wake++;
