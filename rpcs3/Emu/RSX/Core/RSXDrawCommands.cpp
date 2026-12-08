@@ -9,6 +9,7 @@
 #include "Emu/RSX/rsx_methods.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/vd1_halves.h" // vanillad1: X548.3 S2.1: rsx::back_ctx() (the back-half methods read the back half's context)
+#include "Emu/RSX/vd1_events.h" // vanillad1: X548.3 T2 review finding 5: VD1_GS (A's graphics-state flags in mode 3)
 
 #include "Emu/Memory/vm.h"
 
@@ -263,7 +264,9 @@ namespace rsx
 		// This whole thing becomes a mess if we don't have a provoking attribute.
 		const auto vertex_id = m_vertex_push_buffers[0].get_vertex_id();
 		m_vertex_push_buffers[attribute].set_vertex_data(attribute, vertex_id, subreg_index, type, size, value);
-		RSX(m_ctx)->m_graphics_state |= rsx::pipeline_state::push_buffer_arrays_dirty;
+		// vanillad1: X548.3 T2 review finding 5: on A in mode 3 (push_vertex_data) the flag is A's own, carried to B in stream
+		// order as the handlers' flags (B's local tasks and draws write the thread's member meanwhile); else the member as before
+		VD1_GS(m_ctx) |= rsx::pipeline_state::push_buffer_arrays_dirty;
 	}
 
 	u32 draw_command_processor::get_push_buffer_vertex_count() const
