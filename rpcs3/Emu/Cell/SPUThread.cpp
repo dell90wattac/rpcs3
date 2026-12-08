@@ -1498,6 +1498,8 @@ void spu_thread::cpu_task()
 	{
 		spu_log.notice("vanillad1: X549 join: SPUOUT 10s (SP70=%u), JQOUT 10s (SP74=%u), gpu sdsm also below a 100 %% scale, the census's idle cut at its window",
 			vd1::live(vd1::lf::SP70), vd1::live(vd1::lf::SP74));
+		spu_log.notice("vanillad1: X549 build 2: JQSW 10s (SP85=%u), kept-out tell filter KOTELL 10s (SP86=%u), the census's idle reset when SP49 comes back",
+			vd1::live(vd1::lf::SP85), vd1::live(vd1::lf::SP86));
 	}
 
 	// Get next PC and SPU Interrupt status
