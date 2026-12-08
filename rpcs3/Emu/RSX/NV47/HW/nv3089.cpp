@@ -794,6 +794,13 @@ namespace rsx
 				}
 
 				vd1_s2::post(vd1_ticket::event::transfer_3089, d);
+
+				// vanillad1: X548.3 T2 (mode 3): B writes guest memory A could read next (command memory, a semaphore word): A's stop
+				// at each, the conservative form (s2_plan.md decision 5); given up only when the emulator stops
+				if (vd1_ev::t2()) [[unlikely]]
+				{
+					vd1_at::fence('T', false);
+				}
 			}
 		}
 	}

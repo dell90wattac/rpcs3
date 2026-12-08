@@ -3,6 +3,7 @@
 #include <util/types.hpp>
 #include "Utilities/mutex.h"
 #include "Emu/CPU/CPUThread.h"
+#include "Emu/RSX/vd1_athread.h" // vanillad1: X548.3 T2: mode 3's A thread acks a pause while it waits here
 
 namespace rsx
 {
@@ -71,6 +72,18 @@ namespace rsx
 
 				if (!mutex_.try_lock()) [[ unlikely ]]
 				{
+					// vanillad1: X548.3 T2 (mode 3): A (the FIFO reader, not a cpu thread: self is null) waits as the RSX thread
+					// does here: acking a pause (sys_rsx's iomap holds this lock while it waits for the pause, q2's identity trap)
+					if (!self && vd1_at::is_a())
+					{
+						while (!mutex_.try_lock())
+						{
+							vd1_at::a_wait_step(vd1_at::wait_resv);
+						}
+
+						continue;
+					}
+
 					if (self)
 					{
 						added_wait |= !self->state.test_and_set(cpu_flag::wait);

@@ -61,6 +61,9 @@
 #include "Emu/RSX/vd1_build.h"
 #include "Emu/RSX/vd1_halves.h"
 #include "Emu/RSX/vd1_stream.h" // vanillad1: X548.3 T2 step 0: B's counters, read around A's timed posts on one thread
+#include "Emu/RSX/vd1_athread.h" // vanillad1: X548.3 T2: mode 3's A thread (is_a, the fence)
+#include "Emu/RSX/Common/bitfield.hpp" // vanillad1: X548.3 T2: A's graphics-state flags (bitmask_t)
+#include "Emu/RSX/Core/RSXDriverState.h" // vanillad1: X548.3 T2: pipeline_state
 #include "util/types.hpp"
 #include "util/tsc.hpp"
 
@@ -88,6 +91,7 @@ namespace rsx::vd1_ticket
 		selfjump, position, full_copy, acquire, missed,
 		fb_options, flip_command, // vanillad1: X548.3 T1
 		draw_flag, // vanillad1: X548.3 T2 cut
+		fence, // vanillad1: X548.3 T2 (mode 3): A's stop, a record B runs in order (vd1_athread.h fence)
 		count
 	};
 
@@ -99,6 +103,7 @@ namespace rsx::vd1_ticket
 		"selfjump", "position", "full_copy", "acquire", "missed",
 		"fb_options", "flip_command",
 		"draw_flag",
+		"fence",
 	};
 	static_assert(std::size(event_names) == static_cast<usz>(event::count));
 	static_assert(static_cast<u32>(event::count) <= 32);
@@ -109,9 +114,15 @@ namespace rsx::vd1_ev
 	using vd1_ticket::event;
 
 	inline constexpr u32 mode_t1 = 2; // SP80's value for T1
+	inline constexpr u32 mode_t2 = 3; // vanillad1: X548.3 T2: SP80's value for the two threads (4: the same with the late-read check)
 
 	// Mode 2 is on (one load and compare; constant false with VD1_NOSPLIT, where g_mode is the constant 0)
-	inline bool t1() { return vd1_halves::g_mode == mode_t1; }
+	// vanillad1: X548.3 T2: the posting side, modes 2, 3 and 4 (A's handlers post events; the A-side sites test this). A site that
+	// must tell one thread from two tests t2().
+	inline bool t1() { return vd1_halves::g_mode >= mode_t1; }
+
+	// vanillad1: X548.3 T2: A runs on its own thread (modes 3 and 4; vd1_athread.h). The mode changes only while A is parked.
+	inline bool t2() { return vd1_halves::g_mode >= mode_t2; }
 
 	// The kinds whose ticket carries the draw clause (begin: the fresh clause reset() left; the rest: the whole clause)
 	inline constexpr bool carries_clause(event k)
@@ -295,6 +306,14 @@ namespace rsx::vd1_ev
 		u32 in_draw;     // A: the value A gives in_begin_end there (0 the empty END, 1 the invalid BEGIN)
 	};
 
+	struct fence_t       // vanillad1: X548.3 T2 (mode 3). vd1_athread.cpp fence: A waits until B has run this record (and so
+	{                    // every event before it); B (RSXFIFO.cpp exec_fence) flushes the label batch if asked, then stores seq
+		u32 seq_lo;      // A: the fence's number (A's count, never reset)
+		u32 seq_hi;
+		u32 flags;       // A: position_label = B flushes its open label batch first (the acquire's stop)
+		u32 why;         // A: the stop's letter (vd1_athread.h fence)
+	};
+
 	// ---- the A-side carry: A's own deferred state, carried by the next ticket (any kind) in mode 2 ----
 	// GET: A records its position where stock published GET (sync_get, a jump, an empty packet, the 2-s break, a FIFO reset's
 	// set_get); B publishes it at the next ticket, before the ticket's event. The texture dirty marks: the handlers' test
@@ -307,12 +326,35 @@ namespace rsx::vd1_ev
 		u32 tex_changed; // A: fragment units (bits 0-15) written with a new value (latch != arg): dirty for sure
 		u32 tex_same;    // A: fragment units written with the value they held: dirty only if volatile on B (is_volatile_TIU)
 		u32 vtex;        // A: vertex texture units (bits 0-3) written: always dirty; B adds its vertex-program state mark
+		u32 gs_set;      // vanillad1: X548.3 T2 (mode 3): graphics-state bits A's handlers set since the last carry (g_a_gs)
+		u32 gs_clear;    // vanillad1: X548.3 T2 (mode 3): bits they cleared (g_a_gs_clear); B: clear, then set, before the event
 	};
 	inline constexpr u32 carry_get = 1, carry_tex = 2;
+	inline constexpr u32 carry_gs = 4; // vanillad1: X548.3 T2
 
 	inline carry_t g_carry{}; // A writes; the ticket builder copies it and clears it
 
 	inline bool carry_due() { return g_carry.flags != 0; }
+
+	// vanillad1: X548.3 T2 (mode 3): the thread's graphics-state flags (m_graphics_state) are B's: B reads and clears them at its
+	// draws while A runs ahead. A's handlers write theirs here instead (VD1_GS below), and the next post that takes the texture
+	// marks (a ticket, or a record with no marks pending: take_carry_now) carries them; B clears then sets them before that
+	// post's event (apply_carry). Every flag a handler sets reaches B at the same stream position as in stock: before every B
+	// draw after its word, after every B draw before it. A's own tests of a flag (the two compare skips, nv4097.cpp) read the
+	// bits A set since the last carry: a bit set there is set on B at this word too, so skipping the compare is exact; a bit not
+	// set there may still be set on B, and A then compares and sets it if the data changed (the same flag after: idempotent).
+	inline rsx::bitmask_t<rsx::pipeline_state> g_a_gs; // A only
+	inline u32 g_a_gs_clear = 0;                       // A only
+
+	// The graphics-state flags a handler on A writes: A's own above in mode 3, else the thread's (one load and test there)
+	inline bool a_gs_here() { return t2() && vd1_at::is_a(); }
+
+	// A clears a flag (set_surface_dirty_bit's rtt_config_contested, mode 3)
+	inline void a_gs_clear(u32 bits)
+	{
+		g_a_gs.clear(bits);
+		g_a_gs_clear |= bits;
+	}
 
 	// vanillad1: X548.3 T2 cut: a GET is waiting for B (A's stops post a record for it; the texture marks alone never do)
 	inline bool get_due() { return (g_carry.flags & carry_get) != 0; }
@@ -322,6 +364,9 @@ namespace rsx::vd1_ev
 	{
 		u32 get = 0;              // the last GET A published or asked B to publish (q2 trap :225: A's own position, not ctrl->get)
 		bool label_maybe = false; // a label event was posted since A's last label-flush marker: B may have a batch open
+		// vanillad1: X548.3 T2 (mode 3): A appended to the draw processor's push buffers since its last drawn END post (the first
+		// append of a clause fences: B has cleared them at that END and reads them only at the next; nv4097.cpp, common.cpp)
+		bool push_used = false;
 		// vanillad1: X548.3 T2 cut (t1_review.md finding 6): the watched self-jump A last posted (RSXFIFO.cpp): A posts it at a
 		// watch's first spin and when the compared word changes, not at every spin (sj_ea 0 = none posted for this watch)
 		u32 sj_ea = 0;
@@ -332,8 +377,9 @@ namespace rsx::vd1_ev
 
 	// vanillad1: X548.3 T2 step 0 (s2t_brief.md "T2, the threads": builder A's timers): A's posting split into the payload
 	// build, the carry and the post's own work. A's own counters, written by A only and printed by A (RSXFIFO.cpp: the line
-	// "STREAM 10s: ... A's posting", A's own 10-s window, checked every 256th FIFO run in mode 2). A post made while B runs
-	// (vd1_halves::g_in_b: B's own posts, stop_get's and recover_fifo's) is not A's and is not counted.
+	// "STREAM 10s: ... A's posting", A's own 10-s window, checked every 256th FIFO run in modes 2-4). A post made while B runs
+	// (vd1_halves::g_in_b: B's own posts, stop_get's and recover_fifo's) is not A's and is not counted. vanillad1: X548.3 T2: in
+	// modes 3-4 A is its own thread (a_posting: vd1_at::is_a; g_in_b is B's then).
 	//   the payload build: a posting handler's own time (one handler call in 16 timed, the whole time of the posts inside it
 	//                      taken out; scaled by the handler calls that posted)
 	//   the carry:         take_carry inside A's timed posts (a_publish is one store: counted only)
@@ -364,6 +410,9 @@ namespace rsx::vd1_ev
 	};
 	inline a_timers_t g_at{};
 
+	// vanillad1: X548.3 T2: a post is A's: mode 2 outside B (one thread), modes 3-4 on A's thread
+	inline bool a_posting() { return t2() ? vd1_at::is_a() : vd1_halves::g_in_b == 0; }
+
 	// A publishes its position (mode 2): recorded for the next ticket's carry and for A's own self-jump test
 	inline void a_publish(u32 get)
 	{
@@ -377,6 +426,8 @@ namespace rsx::vd1_ev
 	inline void enter_t1(u32 published_get)
 	{
 		g_carry = {};
+		g_a_gs.clear(); // vanillad1: X548.3 T2
+		g_a_gs_clear = 0;
 		g_a = {};
 		g_a.get = published_get;
 		g_a.label_maybe = true; // B may hold a batch from the mode before
@@ -385,6 +436,8 @@ namespace rsx::vd1_ev
 	inline void leave_t1()
 	{
 		g_carry = {};
+		g_a_gs.clear(); // vanillad1: X548.3 T2 (A moved them into g_carry when it parked; B applied that before this)
+		g_a_gs_clear = 0;
 		g_a.label_maybe = false;
 		g_a.sj_ea = 0; // vanillad1: X548.3 T2 cut
 	}
@@ -403,9 +456,10 @@ namespace rsx::vd1_ev
 	// Not here (read, and left as tickets): acquire (the wait after it runs B's local tasks through on_semaphore_acquire_wait
 	// with no sync of its own: the acquire's ticket is what brings B's file up to date first), selfjump (the sdsm retire may
 	// flush the command queue), the labels (release_GCM_label, sync()), the rest (they read registers).
+	//   fence:     vanillad1: X548.3 T2: the label flush (as position) and a store; it orders, it reads nothing
 	inline constexpr bool reads_regs(event k)
 	{
-		return !(k == event::position || k == event::draw_flag);
+		return !(k == event::position || k == event::draw_flag || k == event::fence);
 	}
 
 	// A post's form: a ticket, or (false) a record. pending = vd1_halves::g_pending (marks since the last ticket).
@@ -415,18 +469,40 @@ namespace rsx::vd1_ev
 	}
 
 	// The carry a post takes; what it takes is cleared from g_carry (flags 0 in the result = no carry section)
+	// vanillad1: X548.3 T2 (mode 3): A's graphics-state bits into g_carry, after any already there (those first, then A's newer
+	// ones: a bit A cleared since drops from the older set). A, before a post takes the carry, and when A parks for the switch
+	// (B's switch out applies a leftover carry). Mode 2: two loads (nothing is ever accumulated there).
+	inline void a_gs_to_carry()
+	{
+		const u32 set = g_a_gs.load(), clr = g_a_gs_clear;
+		if (!(set | clr)) [[likely]]
+		{
+			return;
+		}
+
+		g_carry.gs_set = (g_carry.gs_set & ~clr) | set;
+		g_carry.gs_clear |= clr;
+		g_carry.flags |= carry_gs;
+		g_a_gs.clear();
+		g_a_gs_clear = 0;
+	}
+
 	inline carry_t take_carry_now(bool ticket, bool pending)
 	{
-		carry_t c = g_carry;
 		if (ticket || !pending)
 		{
+			a_gs_to_carry(); // vanillad1: X548.3 T2: the graphics-state bits ride as the texture marks do
+			const carry_t c = g_carry;
 			g_carry = {};
 			return c;
 		}
 
-		// A record with marks pending: GET only (the texture marks wait for the ticket that brings B's sampler state)
+		// A record with marks pending: GET only (the texture marks wait for the ticket that brings B's sampler state; T2: the
+		// graphics-state bits too, they stay with A until then)
+		carry_t c = g_carry;
 		c.flags &= carry_get;
 		c.tex_changed = c.tex_same = c.vtex = 0;
+		c.gs_set = c.gs_clear = 0;
 		g_carry.flags &= ~carry_get;
 		return c;
 	}
@@ -434,7 +510,7 @@ namespace rsx::vd1_ev
 	// vanillad1: X548.3 T2 step 0: take_carry_now, timed inside A's timed post (g_at.timing; not while B runs)
 	inline carry_t take_carry(bool ticket, bool pending)
 	{
-		if (!g_at.timing || vd1_halves::g_in_b) [[likely]]
+		if (!g_at.timing || !a_posting()) [[likely]]
 		{
 			return take_carry_now(ticket, pending);
 		}
@@ -489,6 +565,7 @@ namespace rsx::vd1_ev
 	void exec_selfjump(context* ctx, const selfjump_t& p);           // RSXFIFO.cpp
 	void exec_position(context* ctx, const position_t& p);           // RSXFIFO.cpp
 	void exec_draw_flag(context* ctx, const draw_flag_t& p);         // NV47/HW/nv4097.cpp (vanillad1: X548.3 T2 cut)
+	void exec_fence(context* ctx, const fence_t& p);                 // RSXFIFO.cpp (vanillad1: X548.3 T2)
 
 	// vanillad1: X548.3 T2 cut: the largest payload section in words (NV308A's struct and its most words; every other payload
 	// is smaller): a fixed buffer of this size takes any payload off the ring
@@ -554,6 +631,7 @@ namespace rsx::vd1_ev
 		case event::fb_options: exec_fb_options(ctx, read_payload<fb_options_t>(payload, words)); return true;
 		case event::flip_command: exec_flip_command(ctx, read_payload<flip_command_t>(payload, words)); return true;
 		case event::draw_flag: exec_draw_flag(ctx, read_payload<draw_flag_t>(payload, words)); return true; // vanillad1: X548.3 T2 cut
+		case event::fence: exec_fence(ctx, read_payload<fence_t>(payload, words)); return true; // vanillad1: X548.3 T2
 		default: return false;
 		}
 	}
@@ -576,7 +654,7 @@ namespace rsx::vd1_s2
 		// vanillad1: X548.3 T2 step 0: A's posts counted, one in 16 timed (every one inside a timed handler call); B's own
 		// posts (made while B runs) go straight through
 		auto& at = vd1_ev::g_at;
-		if (vd1_halves::g_in_b) [[unlikely]]
+		if (!vd1_ev::a_posting()) [[unlikely]]
 		{
 			post_raw(kind, &p, static_cast<u32>(sizeof(P)), tail, tail_words);
 			return;
@@ -619,3 +697,8 @@ namespace rsx::vd1_s2
 		at.tsc_post_own += d - std::min(d, b + carry);
 	}
 }
+
+// vanillad1: X548.3 T2 (mode 3): the graphics-state flags a handler writes or tests: A's own (vd1_ev::g_a_gs, carried to B in
+// stream order) on A's thread in mode 3, else the thread's member as before (one load and test of the mode). Write-only uses:
+// VD1_GS(ctx) |= bits / .set(bits); A's tests: & / .test; a clear: vd1_ev::a_gs_clear in mode 3 (nv4097.cpp).
+#define VD1_GS(ctx) (::rsx::vd1_ev::a_gs_here() ? ::rsx::vd1_ev::g_a_gs : (ctx)->rsxthr->m_graphics_state)

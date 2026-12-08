@@ -174,6 +174,21 @@ namespace rsx
 				// every ticket before this one when A reads the word)
 				vd1_s2::post(vd1_ticket::event::acquire, vd1_ev::acquire_t{ addr });
 
+				// vanillad1: X548.3 T2 (mode 3): the sync request is A's own here (A notes the rollback address at its loop top;
+				// B's exec_acquire leaves it in mode 3), then A's stop: a fence, so B has run every event before this one (the
+				// acquire's own two acts, the label flush before it, GET) when A reads the word (q2 s2)
+				const bool vd1_t2 = vd1_ev::t2();
+				if (vd1_t2) [[unlikely]]
+				{
+					RSX(ctx)->sync_point_request.release(true);
+					if (!vd1_at::fence('Q', false))
+					{
+						vd1_at::g_again = true; // the emulator stops: the word again after a restore, as stock's cpu_flag::again
+						vd1_at::g_stops.again++;
+						return;
+					}
+				}
+
 				const auto& sema = vm::_ref<RsxSemaphore>(addr);
 				const auto& atomic_sema = vm::_ref<atomic_t<RsxSemaphore>>(addr);
 
@@ -201,7 +216,18 @@ namespace rsx
 
 				while (sema != arg)
 				{
-					if (RSX(ctx)->test_stopped())
+					if (vd1_t2) [[unlikely]]
+					{
+						// vanillad1: X548.3 T2 (mode 3): A's own wait step (A is not the cpu thread): a pause or the emulator's pause
+						// parks A here (B acks for both); the emulator stopping gives the word up, again after a restore
+						if (!vd1_at::a_wait_step(vd1_at::wait_sema))
+						{
+							vd1_at::g_again = true;
+							vd1_at::g_stops.again++;
+							return;
+						}
+					}
+					else if (RSX(ctx)->test_stopped())
 					{
 						RSX(ctx)->state += cpu_flag::again;
 						return;
@@ -229,15 +255,19 @@ namespace rsx
 						}
 					}
 
-					if (RSX(ctx)->external_interrupt_lock ||
-						(RSX(ctx)->state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause)
+					if (!vd1_t2 && (RSX(ctx)->external_interrupt_lock ||
+						(RSX(ctx)->state & (cpu_flag::dbg_global_pause + cpu_flag::exit)) == cpu_flag::dbg_global_pause))
 					{
 						RSX(ctx)->cpu_wait({});
 						continue;
 					}
 
-					// T1: B's local tasks (flush requests, async flips) still run here, on the one thread (T2: B serves them itself)
-					RSX(ctx)->on_semaphore_acquire_wait();
+					// T1: B's local tasks (flush requests, async flips) still run here, on the one thread (T2: B serves them itself;
+					// mode 3 skips this)
+					if (!vd1_t2)
+					{
+						RSX(ctx)->on_semaphore_acquire_wait();
+					}
 
 					// Wait until the value changes or until 100us pass.
 					utils::spin_on_cacheline_once(atomic_sema, sema, 100);
@@ -263,6 +293,10 @@ namespace rsx
 				// We allow last gcm's registers reset to occur in case of a crash
 				const bool is_flip_sema = (offset == 0x10 && ctxt == CELL_GCM_CONTEXT_DMA_SEMAPHORE_R);
 				const u32 request = is_flip_sema ? 0u : vd1_ev::label_request_sync; // B: sync_point_request.release(true)
+				if (request && vd1_ev::t2()) [[unlikely]]
+				{
+					RSX(ctx)->sync_point_request.release(true); // vanillad1: X548.3 T2 (mode 3): A's own, at stock's place (B's exec leaves it)
+				}
 
 				const u32 addr = get_address(offset, ctxt);
 
@@ -294,7 +328,7 @@ namespace rsx
 	// label as the stock handler writes it (nv47_sync.hpp; FlushDMA / FlushPipe by kind)
 	void vd1_ev::exec_label(context* ctx, event kind, const label_t& p)
 	{
-		if (p.flags & label_request_sync)
+		if ((p.flags & label_request_sync) && !t2()) // vanillad1: X548.3 T2: mode 3's request is A's own (the handler)
 		{
 			RSX(ctx)->sync_point_request.release(true);
 		}
@@ -337,7 +371,10 @@ namespace rsx
 
 	void vd1_ev::exec_acquire(context* ctx, const acquire_t& /*p*/)
 	{
-		RSX(ctx)->sync_point_request.release(true);
+		if (!t2()) // vanillad1: X548.3 T2: mode 3's request is A's own (the handler)
+		{
+			RSX(ctx)->sync_point_request.release(true);
+		}
 
 		// Syncronization point, may be associated with memory changes without actually changing addresses
 		RSX(ctx)->m_graphics_state |= rsx::pipeline_state::fragment_program_needs_rehash;

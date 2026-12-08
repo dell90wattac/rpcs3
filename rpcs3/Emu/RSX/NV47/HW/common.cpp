@@ -33,6 +33,7 @@ namespace rsx
 				// NOTE: Push buffers still behave like register writes.
 				// You do not need to specify each attribute for each vertex, the register is referenced instead.
 				// This is classic OpenGL 1.x behavior as I remember.
+				vd1_push_gate(); // vanillad1: X548.3 T2 (mode 3): the push buffers are B's too
 				RSX(ctx)->GRAPH_frontend().append_to_push_buffer(attrib_index, count, channel_select, vtype, value);
 			}
 
@@ -115,6 +116,21 @@ namespace rsx
 			c.vtex |= 1u << index;
 			c.flags |= vd1_ev::carry_tex;
 		}
+
+		void vd1_push_gate()
+		{
+			if (!vd1_ev::a_gs_here()) [[likely]]
+			{
+				return;
+			}
+
+			vd1_at::g_stops.push_appends++;
+			if (!vd1_ev::g_a.push_used)
+			{
+				vd1_ev::g_a.push_used = true;
+				vd1_at::fence('U', false); // given up only when the emulator stops (A leaves at its loop then)
+			}
+		}
 	}
 
 	// vanillad1: X548.3 T1 (mode 2, vd1_events.h): B takes A's carry at a ticket, before the ticket's event: GET as A published
@@ -156,6 +172,18 @@ namespace rsx
 					rthr->m_graphics_state |= rsx::pipeline_state::vertex_program_state_dirty;
 				}
 			}
+		}
+
+		// vanillad1: X548.3 T2 (mode 3): the graphics-state bits A's handlers wrote since the last carry (vd1_events.h g_a_gs):
+		// the clears, then the sets, as A made them (a bit A set after clearing it is in both: set wins, as in stock's order)
+		if (c.flags & carry_gs)
+		{
+			if (c.gs_clear)
+			{
+				rthr->m_graphics_state.clear(c.gs_clear);
+			}
+
+			rthr->m_graphics_state |= c.gs_set;
 		}
 	}
 }
