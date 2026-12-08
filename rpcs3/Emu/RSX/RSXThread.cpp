@@ -4805,7 +4805,7 @@ namespace rsx
 		// vanillad1: X548.3 T1: the flattener is A's (the FIFO reader's): inside mode 2's executor (exec_queue_event, exec_flip_command)
 		// its evaluation is handed to A, which runs it once the executor is done, before the posting handler goes on
 		// (vd1_s2::run_a_tail; nothing between reads the flattener). Elsewhere (and in modes 0 / 1) inline as stock.
-		const bool vd1_defer = vd1_s2::defer_a_part() && is_current_thread();
+		const bool vd1_defer = is_current_thread() && vd1_s2::defer_a_part(); // t1_review.md finding 2: the RSX thread first (g_exec_depth is its own)
 		const auto vd1_a_part = [](void* self, u32 draws, bool forced_end)
 		{
 			thread* const t = static_cast<thread*>(self);
