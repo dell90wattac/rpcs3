@@ -30,7 +30,13 @@
 //   behind     B was behind, but no write of its own in between lies over the differing words (another thread, or a B write
 //              outside the stream or outside the log).
 // The gate: 0 differences of any class for words / span / cache / look-ahead / RET look; for the pointers, "early" must be 0 (A
-// passed on a value B was about to change) and "clean" / "behind" are the game's own (it may change the word any time).
+// passed on a value B was about to change). vanillad1: X548.3 T2 review E1: the acquire's "behind" gates too: A read while B
+// had not run everything before, and the word differs at stock's moment with no LOGGED write of B's over it; a stream write the
+// log does not know (a hook's, a kind not logged) would look exactly like that, so only "clean" (B had run everything before
+// A's read: no stream write could still be due) is the game's own for the acquire. A game change to a semaphore between A's
+// read and stock's moment while B is behind needs a writer that does not wait on the RSX: rare, and read one by one in the
+// first-differences list. The self-jump header keeps "clean" / "behind" as the game's own (the game rewrites that word at
+// GET without waiting for the RSX, by design).
 // Self-test (VD1_ERTEST=N, off by default; read at each switch into mode 4): A spoils its copy of the first word of every Nth
 // record (numbered as closed, dropped ones counted), a read A made "before" a write that changed it: B must report exactly
 // those (seen = forced, missed 0, differences off the spacing 0).
@@ -53,6 +59,8 @@ namespace rsx::vd1_er
 	enum : u8 { s_words, s_span, s_cache, s_peek, s_ret, s_selfjump, s_acquire, s_count };
 	inline constexpr const char* site_names[s_count] = { "words", "span", "cache", "look-ahead", "RET look", "self-jump header", "acquire" };
 	inline constexpr bool is_pointer(u32 site) { return site >= s_selfjump; }
+	// vanillad1: X548.3 T2 review E1: a difference of this class at this site counts in the gate (cls: 0 early, 1 clean, 2 behind)
+	inline constexpr bool gated(u32 site, u32 cls) { return !is_pointer(site) || cls == 0 || (site == s_acquire && cls == 2); }
 
 	struct rec_t
 	{
