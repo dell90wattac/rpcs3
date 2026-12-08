@@ -32,6 +32,7 @@
 #include <bit>
 #include <cstring>
 #include <iterator>
+#include <type_traits>
 
 namespace rsx::vd1_ticket
 {
@@ -71,6 +72,13 @@ namespace rsx::vd1_ticket
 		u32 missed_line[4]{};
 		u32 missed_reg[4]{};
 		u32 missed_n = 0;
+
+		// vanillad1: X548.3 T1 (mode 2): back-half reads on the RSX thread outside B (outside the executor and B's own work:
+		// vd1_halves::g_in_b), i.e. command-side code still calling the back half directly (vd1_halves::outside_b)
+		u64 outside = 0;
+		const char* outside_file[4]{};
+		u32 outside_line[4]{};
+		u32 outside_n = 0;
 	};
 
 	struct shadow_t
@@ -100,6 +108,8 @@ namespace rsx::vd1_ticket
 	}
 	inline u64 g_missed_total = 0; // vanillad1: X548.3 S2.1: missed syncs since boot (never reset)
 	inline std::atomic<u64> g_missed_foreign{ 0 }; // vanillad1: X548.3 S2.1: missed syncs on other threads (not repaired)
+	inline u64 g_outside_total = 0; // vanillad1: X548.3 T1: mode 2's back-half reads outside B since boot (never reset)
+	inline std::atomic<u64> g_outside_foreign{ 0 }; // vanillad1: X548.3 T1: mode 2's back-half reads on other threads
 
 	inline u32 check_mode() { return vd1::live(vd1::lf::SP66); }
 	inline u32 count_mode() { return vd1::live(vd1::lf::SP67); }
@@ -251,10 +261,21 @@ namespace rsx::vd1_ticket
 		if (const u64 foreign = g_missed_foreign.exchange(0); vd1_halves::g_mode || c.missed || foreign)
 		{
 			auto f = [&](u32 i) { return c.missed_file[i] ? c.missed_file[i] : "-"; };
-			rsx_log.notice("vanillad1: TICKET 10s: SP80 mode %u; missed syncs %llu (mode 1 repaired, mode 0 SP66's net named only; on other threads, not repaired, %llu; since boot %llu); "
+			rsx_log.notice("vanillad1: TICKET 10s: SP80 mode %u; missed syncs %llu (modes 1 and 2 repaired, mode 0 SP66's net named only; on other threads, not repaired, %llu; since boot %llu); "
 				"first at %s:%u (reg 0x%x), %s:%u (0x%x), %s:%u (0x%x), %s:%u (0x%x)",
 				vd1_halves::g_mode, c.missed, foreign, g_missed_total, f(0), c.missed_line[0], c.missed_reg[0], f(1), c.missed_line[1],
 				c.missed_reg[1], f(2), c.missed_line[2], c.missed_reg[2], f(3), c.missed_line[3], c.missed_reg[3]);
+		}
+
+		// vanillad1: X548.3 T1: mode 2's second net: back-half reads on the RSX thread outside B (0 = every back-half call of the
+		// command side goes through the executor)
+		if (const u64 foreign = g_outside_foreign.exchange(0); vd1_halves::g_mode == 2 || c.outside || foreign)
+		{
+			auto f = [&](u32 i) { return c.outside_file[i] ? c.outside_file[i] : "-"; };
+			rsx_log.notice("vanillad1: TICKET 10s: SP80 mode %u; back-half reads outside the executor %llu (since boot %llu; on other threads %llu); first at %s:%u, %s:%u, "
+				"%s:%u, %s:%u",
+				vd1_halves::g_mode, c.outside, g_outside_total, foreign, f(0), c.outside_line[0], f(1), c.outside_line[1], f(2), c.outside_line[2],
+				f(3), c.outside_line[3]);
 		}
 
 		const u64 t = c.t_last;
@@ -371,16 +392,45 @@ namespace rsx::vd1_ticket
 	// begin ticket's clause is the fresh one reset() left (flag 4: two words, draw_clause::vd1_pack_fresh: the primitive and
 	// the two flags reset() keeps; B runs the same reset()); the whole clause only rides the end, abort and full-copy tickets
 	// (or a begin whose clause is not fresh, never seen: vd1_fresh() decides).
+	// vanillad1: X548.3 T1 (mode 2, SP80=2): two optional sections after the clause, each named by a header flag (so a mode 1
+	// ticket is word for word what it was): the A-side carry (flag 8: vd1_ev::carry_t, 5 words) and the event's payload (flag 16:
+	// the payload struct's words, then the tail words; its length = the ticket's end minus its start). Flag 32: an event of B's
+	// own (abort_draw from recover_fifo) the executor runs from the ticket (vd1_s2::exec_b).
 	inline constexpr u32 hdr_words = 8;
 	inline constexpr u32 vinfo_words = static_cast<u32>((sizeof(register_vertex_data_info) + 3) / 4);
 	inline constexpr u32 prog_words = max_vertex_program_instructions * 4;
 	inline constexpr u32 flag_full = 1, flag_clause = 2, flag_fresh = 4;
+	inline constexpr u32 flag_carry = 8, flag_payload = 16, flag_b = 32; // vanillad1: X548.3 T1
+	inline constexpr u32 carry_words = static_cast<u32>(sizeof(vd1_ev::carry_t) / 4);
+	static_assert(sizeof(vd1_ev::carry_t) % 4 == 0 && std::is_trivially_copyable_v<vd1_ev::carry_t>);
+
+	// vanillad1: X548.3 T1: what a mode 2 ticket carries besides the marks and the clause (null = nothing: mode 1's ticket)
+	struct extra_t
+	{
+		const vd1_ev::carry_t* carry = nullptr; // A's carry (vd1_ev::g_carry copied when carry_due())
+		const void* payload = nullptr;          // the event's payload struct (null: no payload section)
+		u32 payload_words = 0;                  // its size in words
+		const u32* tail = nullptr;              // words after the struct (NV308A's FIFO words)
+		u32 tail_words = 0;
+		bool b_case = false;                    // an event of B's own for the executor (flag_b)
+	};
 
 	struct shape_t
 	{
 		u32 regs = 0, slots = 0, prog_lo = 0, prog_n = 0, vinfo_mask = 0, vinfo = 0, clause = 0, total = 0;
 		bool full = false;
 		bool fresh = false; // the clause section is the begin's two words
+		u32 payload = 0;    // vanillad1: X548.3 T1: the payload section's words (struct + tail)
+		bool carry = false; // vanillad1: X548.3 T1: the carry section is there
+	};
+
+	// vanillad1: X548.3 T1: a taken ticket's mode 2 sections (pointers into the ticket; null when absent)
+	struct parts_t
+	{
+		const u32* carry = nullptr;
+		const u32* payload = nullptr;
+		u32 payload_words = 0;
+		u32 flags = 0;
 	};
 
 	// vanillad1: X548.3 s2c: the measure pass folded into build (one pass). Every count is known before a word is written (the
@@ -391,8 +441,9 @@ namespace rsx::vd1_ticket
 	// what it wrote (the counters' numbers). stamps (null = none, else 6 words): the TSC after the sizing, after the
 	// reservation, after the registers, the constants, the program and vertex info, and the clause (vd1_split.h times one
 	// ticket in 16 by parts).
+	// vanillad1: X548.3 T1: x (null in mode 1) adds the carry and the payload sections; stamps[5] then also covers them.
 	template <typename Reserve>
-	inline shape_t build(Reserve&& reserve, const rsx_state& live, bool with_clause, event kind, u64* stamps = nullptr)
+	inline shape_t build(Reserve&& reserve, const rsx_state& live, bool with_clause, event kind, u64* stamps = nullptr, const extra_t* x = nullptr)
 	{
 		const auto& m = g_marks;
 		shape_t s{};
@@ -422,13 +473,33 @@ namespace rsx::vd1_ticket
 			s.clause = s.fresh ? draw_clause::vd1_fresh_words : live.current_draw_clause.vd1_pack_words();
 			s.total += s.clause;
 		}
+		u32 xflags = 0; // vanillad1: X548.3 T1: mode 2's sections
+		if (x)
+		{
+			if (x->carry)
+			{
+				s.carry = true;
+				s.total += carry_words;
+				xflags |= flag_carry;
+			}
+			if (x->payload)
+			{
+				s.payload = x->payload_words + x->tail_words;
+				s.total += s.payload;
+				xflags |= flag_payload;
+			}
+			if (x->b_case)
+			{
+				xflags |= flag_b;
+			}
+		}
 		if (stamps) stamps[0] = utils::get_tsc();
 
 		u32* const out = reserve(s.total);
 		if (stamps) stamps[1] = utils::get_tsc();
 
 		out[0] = s.total;
-		out[1] = static_cast<u32>(kind) | (((s.full ? flag_full : 0u) | (s.clause ? flag_clause : 0u) | (s.fresh ? flag_fresh : 0u)) << 16);
+		out[1] = static_cast<u32>(kind) | (((s.full ? flag_full : 0u) | (s.clause ? flag_clause : 0u) | (s.fresh ? flag_fresh : 0u) | xflags) << 16);
 		out[2] = s.regs;
 		out[3] = s.slots;
 		out[4] = s.prog_lo;
@@ -490,14 +561,35 @@ namespace rsx::vd1_ticket
 		{
 			p = s.fresh ? live.current_draw_clause.vd1_pack_fresh(p) : live.current_draw_clause.vd1_pack(p);
 		}
+		if (xflags) // vanillad1: X548.3 T1: the carry, then the payload struct and its tail
+		{
+			if (s.carry)
+			{
+				std::memcpy(p, x->carry, carry_words * 4);
+				p += carry_words;
+			}
+			if (s.payload)
+			{
+				if (x->payload_words)
+				{
+					std::memcpy(p, x->payload, x->payload_words * 4);
+					p += x->payload_words;
+				}
+				if (x->tail_words)
+				{
+					std::memcpy(p, x->tail, x->tail_words * 4);
+					p += x->tail_words;
+				}
+			}
+		}
 		if (stamps) stamps[5] = utils::get_tsc();
 
 		ensure(p == out + s.total);
 		return s;
 	}
 
-	// B: a ticket's values into B's file (never the live file)
-	inline void apply(const u32* t, rsx_state& dst)
+	// B: a ticket's values into B's file (never the live file); vanillad1: X548.3 T1: returns mode 2's sections
+	inline parts_t apply_ex(const u32* t, rsx_state& dst)
 	{
 		const u32 flags = t[1] >> 16;
 		const u32 n_regs = t[2], n_slots = t[3], prog_lo = t[4], prog_n = t[5], vinfo_mask = t[6];
@@ -544,6 +636,27 @@ namespace rsx::vd1_ticket
 			p = (flags & flag_fresh) ? dst.current_draw_clause.vd1_unpack_fresh(p) : dst.current_draw_clause.vd1_unpack(p);
 		}
 
+		parts_t r{};
+		r.flags = flags;
+		if (flags & flag_carry) [[unlikely]] // vanillad1: X548.3 T1: mode 2's sections (never in mode 1)
+		{
+			r.carry = p;
+			p += carry_words;
+		}
+		if (flags & flag_payload) [[unlikely]]
+		{
+			r.payload = p;
+			r.payload_words = static_cast<u32>((t + t[0]) - p);
+			p += r.payload_words;
+		}
+
 		ensure(p == t + t[0]);
+		return r;
+	}
+
+	// B: a ticket's values into B's file (mode 1)
+	inline void apply(const u32* t, rsx_state& dst)
+	{
+		apply_ex(t, dst);
 	}
 }
