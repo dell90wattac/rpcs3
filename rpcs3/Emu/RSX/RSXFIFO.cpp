@@ -1865,6 +1865,9 @@ namespace rsx
 		const bool vd1_tcdrop = vd1::live(vd1::lf::SP58) != 0;    // vanillad1: X535 the constant uploads dropped
 		// vanillad1: X548.3 S1 the draw ticket; S2.1: the split's mode 1 (bit 2) needs the marks too; s2b: and the net's bool
 		vd1_s2::on_fifo_run();
+		// vanillad1: X548.3 T1: mode 2, read once a run (the mode only changes at the flip, a quiet point outside any FIFO run):
+		// the per-command label-flush test below tests this local first
+		const bool vd1_t1_run = vd1_ev::t1();
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -2467,7 +2470,7 @@ namespace rsx
 			// vanillad1: X548.3 T1 (mode 2; the flag is set only there): the same flush at stock's place (before SP42 / SP58 and the
 			// decode), decided by A's maybe flag and the batch's settings, B testing its own open flag. Before the word's decode:
 			// the marker's ticket carries the earlier words only and the global holds no more (B's file equals it after)
-			if (vd1_ev::g_a.label_maybe && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
+			if (vd1_t1_run && vd1_ev::g_a.label_maybe && (reg == NV406E_SEMAPHORE_ACQUIRE || (m_vd1_label_n == 1 &&
 				reg != NV4097_SET_SEMAPHORE_OFFSET && reg != NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE && reg != NV4097_TEXTURE_READ_SEMAPHORE_RELEASE) ||
 				((m_vd1_label_safe & 2) && reg == NV406E_SET_REFERENCE))) [[unlikely]]
 			{
