@@ -1266,11 +1266,26 @@ namespace rsx
 		u32 idle_n = 0;
 		bool switch_asked = false;
 
+		// vanillad1: X548.3 T2 review finding 4: B never leaves its loop with A running. When the thread stops (the emulator's
+		// stop, or cpu_flag::ret from sys_rsx_context_free, which is_stopped() and so A's give-up do not include) or the context
+		// is gone after a pause: A is told to exit and joined (vd1_b_shutdown: A may sit quiet in a_pause under the freeing
+		// thread's pause, which only ends after this thread leaves, so A cannot be asked to park and waited for), whatever A
+		// still posted is thrown away (stock reads no further command once ret is seen), then the split goes to mode 0, so
+		// on_task's loop (and a later on_task after a new context) runs inline with no second FIFO reader.
+		const auto vd1_leave = [&]()
+		{
+			vd1_b_shutdown();
+			vd1_s2::b_take_some(1u << 16); // discard is still set: posts A made after vd1_b_shutdown's last take
+			vd1_s2::g_switch_want = vd1_s2::no_switch;
+			vd1_s2::switch_mode(0, ctrl ? +ctrl->get : 0u);
+		};
+
 		while (vd1_halves::threaded())
 		{
 			if (test_stopped())
 			{
-				return; // on_exit: vd1_b_shutdown
+				vd1_leave();
+				return;
 			}
 
 			if (external_interrupt_lock) [[unlikely]]
@@ -1279,7 +1294,8 @@ namespace rsx
 				{
 					if (!rsx_thread_running)
 					{
-						return;
+						vd1_leave();
+						return; // on_task returns as stock does after this pause
 					}
 					continue;
 				}
@@ -1853,6 +1869,13 @@ namespace rsx
 					if (vd1_halves::threaded()) [[unlikely]]
 					{
 						vd1_b_run();
+
+						// vanillad1: X548.3 T2 review finding 4: B left after a pause with the context gone (A joined, mode 0): as
+						// stock's return after its pause above
+						if (!rsx_thread_running)
+						{
+							return;
+						}
 						continue;
 					}
 				}
