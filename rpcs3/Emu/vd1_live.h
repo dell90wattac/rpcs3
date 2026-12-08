@@ -38,6 +38,8 @@ namespace vd1
 	// vanillad1: X548.3 S2 (appended; X549's p42-x549 takes SP70-SP79, X548 SP80 and up): SP80 = the split's mode (0 inline, the
 	// default: B reads the global, no ticket; 1 copy on one thread: tickets built, carried through the stream, applied to B's own
 	// copy, B reads its copy), EXPWB = the exposure pages' write-back out of the exclusive cache lock (1 use, 2 check)
+	// vanillad1: X548.3 s2c: EXPWB removed in s2c (it gained nothing; the code stays on the branch p41-x548-expwb): a reserved
+	// slot, read by nothing, kept so the flags after it and tools/live.py keep their places
 
 	enum class lf : u32
 	{

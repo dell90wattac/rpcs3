@@ -13,13 +13,11 @@
 #include "surface_utils.h" // vanillad1: RCB range (P13): vd1_rcb_covers
 #include "vd1_texrepl.h" // vanillad1: X515.1 texture replacement
 #include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: RSXWAIT (the readback's address, the cache's lock)
-#include "util/asm.hpp" // vanillad1: X548.3 S2 EXPWB: utils::pause
 
 #include <unordered_map>
 #include <array> // vanillad1: X527.15 SP5
 #include <atomic> // vanillad1: X301 counters
 #include <cstdlib> // vanillad1: WCB only range (P5)
-#include <thread> // vanillad1: X548.3 S2 EXPWB: the upgrade's yield
 #include <utility>
 #include <vector>
 
@@ -215,8 +213,8 @@ namespace rsx
 	}
 
 	// vanillad1: X548.3 S2 census split: a game thread's fault books its own exclusive holds of the cache lock and the parts of
-	// them, thread-local (VKGSRender.cpp on_access_violation sets tl_on for a non-RSX thread with RSXWAIT SP62=1 or EXPWB on,
-	// and folds the numbers into the "RSXWAIT 10s holders" line and EXPWB's). With tl_on false a part costs one thread-local
+	// them, thread-local (VKGSRender.cpp on_access_violation sets tl_on for a non-RSX thread with RSXWAIT SP62=1, and folds
+	// the numbers into the "RSXWAIT 10s holders" line). With tl_on false a part costs one thread-local
 	// test. Parts nest (classify holds a write-back and an unprotect when it flushes itself): each books its own time only.
 	namespace vd1_xc
 	{
@@ -226,7 +224,6 @@ namespace rsx
 			p_writeback,      // flush_set: a transfer recorded (and submitted), imp_flush's event wait, the copy to guest memory
 			p_unprotect,      // unprotect_set without its page protection calls: the ranges, the sections discarded
 			p_protect,        // unprotect_set's page protection calls (mm_protect) under the exclusive lock
-			p_shared_protect, // EXPWB: the same calls under the reader lock (not part of the exclusive hold)
 			p_count
 		};
 
@@ -266,8 +263,8 @@ namespace rsx
 
 			explicit part_scope(u32 kind) : k(kind)
 			{
-				// vanillad1: X548.3 s2b: the global gate first (SP62=1 or EXPWB on): off, no thread-local test
-				if (rsx::vd1_wait::g_xc_on.load(std::memory_order_relaxed) && tl_on) [[unlikely]]
+				// vanillad1: X548.3 s2b: the global gate first (s2c: SP62=1, RSXWAIT's bool): off, no thread-local test
+				if (rsx::vd1_wait::rsxwait_on() && tl_on) [[unlikely]]
 				{
 					t0 = utils::get_tsc();
 					saved = tl_inner;
@@ -1057,8 +1054,7 @@ namespace rsx
 		// vanillad1: X548.3 build W: the lock notes its exclusive holder for RSXWAIT's census (SP62=1 only; shared holders not)
 		// vanillad1: X548.3 s2c: SP62=1 read through the global set at the flip (rsxwait_on: one plain load a lock, was a live read)
 		// vanillad1: X548.3 S2 census split: with SP62=1 a game thread's fault also times its own exclusive hold (vd1_xc held /
-		// released, thread-local, only while its tl_on is set); EXPWB turns its hold into a reader lock and back (vd1_downgrade,
-		// vd1_try_upgrade: no other writer can run in between, see vd1_expwb_flush_all)
+		// released, thread-local, only while its tl_on is set)
 		struct vd1_census_mutex // shared_mutex is final: held, not derived
 		{
 			shared_mutex m;
@@ -1069,12 +1065,6 @@ namespace rsx
 			bool try_lock_shared() { return m.try_lock_shared(); }
 			void unlock_shared() { m.unlock_shared(); }
 			operator shared_mutex&() { return m; } // reader_lock (shared: not noted)
-
-			// The exclusive hold becomes a reader lock at once (writers already queued stay queued; new readers get in while
-			// none is queued)
-			void vd1_downgrade() { if (rsx::vd1_wait::holder_noted()) [[unlikely]] { vd1_xc::released(); rsx::vd1_wait::clear_holder(); } m.lock_downgrade(); }
-			// The reader lock becomes the exclusive one only if this is the last reader: no queued writer gets in first
-			bool vd1_try_upgrade() { if (!m.try_lock_upgrade()) return false; if (rsx::vd1_wait::rsxwait_on()) [[unlikely]] { rsx::vd1_wait::note_holder(); vd1_xc::held(); } return true; }
 		};
 		vd1_census_mutex m_cache_mutex;
 
@@ -1408,24 +1398,26 @@ namespace rsx
 			}
 		}
 
-		// vanillad1: X548.3 S2 EXPWB: unprotect_set's two halves as members, so vd1_expwb_flush_all can make the page protection
-		// calls under the reader lock and the discards under the exclusive one; unprotect_set runs both as before, in the same order
-		static void vd1_protect_ranges(address_range_vector32& _set, utils::protection _prot)
+		// NOTE: It is *very* important that data contains exclusions for *all* sections that overlap sections_to_unprotect/flush
+		//       Otherwise the page protections will end up incorrect and things will break!
+		void unprotect_set(thrashed_set& data)
 		{
-			//u32 count = 0;
-			for (auto &range : _set)
-			{
-				if (range.valid())
-				{
-					rsx::memory_protect(range, _prot);
-					//count++;
-				}
-			}
-			//rsx_log.error("Set protection of %d blocks to 0x%x", count, static_cast<u32>(prot));
-		}
+			const vd1_xc::part_scope vd1_xps(vd1_xc::p_unprotect); // vanillad1: X548.3 S2 census split
 
-		void vd1_unprotect_discard(thrashed_set& data)
-		{
+			auto protect_ranges = [](address_range_vector32& _set, utils::protection _prot)
+			{
+				//u32 count = 0;
+				for (auto &range : _set)
+				{
+					if (range.valid())
+					{
+						rsx::memory_protect(range, _prot);
+						//count++;
+					}
+				}
+				//rsx_log.error("Set protection of %d blocks to 0x%x", count, static_cast<u32>(prot));
+			};
+
 			auto discard_set = [](std::vector<section_storage_type*>& _set)
 			{
 				for (auto* section : _set)
@@ -1435,23 +1427,6 @@ namespace rsx
 					section->discard(/*set_dirty*/ false);
 				}
 			};
-
-			discard_set(data.sections_to_unprotect);
-			discard_set(data.sections_to_flush);
-
-#ifdef TEXTURE_CACHE_DEBUG
-			// Check that the cache looks sane
-			data.check_post_sanity();
-#endif // TEXTURE_CACHE_DEBUG
-		}
-
-		// NOTE: It is *very* important that data contains exclusions for *all* sections that overlap sections_to_unprotect/flush
-		//       Otherwise the page protections will end up incorrect and things will break!
-		// vanillad1: X548.3 S2 EXPWB: with vd1_rw / vd1_ro given, the ranges are only computed and handed out (nothing protected,
-		// nothing discarded): the caller runs vd1_protect_ranges (rw, then ro) and vd1_unprotect_discard itself
-		void unprotect_set(thrashed_set& data, address_range_vector32* vd1_rw = nullptr, address_range_vector32* vd1_ro = nullptr)
-		{
-			const vd1_xc::part_scope vd1_xps(vd1_xc::p_unprotect); // vanillad1: X548.3 S2 census split
 
 			// Sanity checks
 			AUDIT(data.fault_range.is_page_range());
@@ -1535,21 +1510,19 @@ namespace rsx
 			}
 			AUDIT(!ranges_to_protect_ro.overlaps(ranges_to_unprotect));
 
-			if (vd1_rw) [[unlikely]] // vanillad1: X548.3 S2 EXPWB: the ranges only
-			{
-				*vd1_rw = std::move(ranges_to_unprotect);
-				*vd1_ro = std::move(ranges_to_protect_ro);
-				return;
-			}
-
 			// Unprotect and discard
 			{
 				const vd1_xc::part_scope vd1_xpp(vd1_xc::p_protect); // vanillad1: X548.3 S2 census split
-				vd1_protect_ranges(ranges_to_unprotect, utils::protection::rw);
-				vd1_protect_ranges(ranges_to_protect_ro, utils::protection::ro);
+				protect_ranges(ranges_to_unprotect, utils::protection::rw);
+				protect_ranges(ranges_to_protect_ro, utils::protection::ro);
 			}
+			discard_set(data.sections_to_unprotect);
+			discard_set(data.sections_to_flush);
 
-			vd1_unprotect_discard(data);
+#ifdef TEXTURE_CACHE_DEBUG
+			// Check that the cache looks sane
+			data.check_post_sanity();
+#endif // TEXTURE_CACHE_DEBUG
 		}
 
 		// Return a set containing all sections that should be flushed/unprotected/reprotected
@@ -2799,14 +2772,6 @@ namespace rsx
 		{
 			vd1_wait_cache_mutex(true);
 			std::lock_guard lock(m_cache_mutex);
-			return vd1_flush_all_locked(cmd, data, on_data_transfer_completed, std::forward<Args>(extras)...);
-		}
-
-		// vanillad1: X548.3 S2 EXPWB: flush_all's body, under the exclusive lock its caller holds (flush_all; EXPWB's fallback and
-		// check mode run the same code)
-		template <typename ...Args>
-		bool vd1_flush_all_locked(commandbuffer_type& cmd, thrashed_set& data, std::function<void()>& on_data_transfer_completed, Args&&... extras)
-		{
 			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(data.cause)); // vanillad1: X527.15 SP24
 
 			AUDIT(data.cause.deferred_flush());
@@ -2832,146 +2797,6 @@ namespace rsx
 			}
 
 			return true;
-		}
-
-		// vanillad1: X548.3 S2 EXPWB (live; VKGSRender::on_access_violation: a game thread's fault on the stock path, after its
-		// flush request was served). With TCWAIT the job threads still hold the lock 16-23 ms a second in flush_all after their
-		// copies are done: the write-back (0x200 bytes for the exposure targets) and unprotect_set, whose page protection calls
-		// (mm_protect: VirtualProtect, the deferred queue) are system calls. 1 = when the cache is as the fault read it and every
-		// section to flush is synchronized, needs no new transfer and its copy is done (ready), flush_all is split in three:
-		//   A, exclusive: flush_set as stock (no transfer is recorded, so the callback releases the RSX thread at once, as in
-		//     stock); the write-back to guest memory and the render targets' memory tags (on_flush) are done here, before any
-		//     page opens, as in stock; unprotect_set's ranges computed.
-		//   B, the reader lock (the hold downgraded in place: no writer gets in between): the page protection calls. Readers
-		//     (the RSX thread's texture lookups, other faults' first look, TCWAIT's looks) run meanwhile; no section changes (any
-		//     change needs the exclusive lock, and no reader writes a section or a page's protection).
-		//   C, exclusive again, by try_lock_upgrade only: it succeeds only for the last reader, ahead of any queued writer, so no
-		//     writer ever sees these sections locked over pages already open; the sections discarded (unprotect_set's end).
-		// The write-back is not moved out of A: its bookkeeping (on_flush: the predictor's map, the memory tag) needs the
-		// exclusive lock and must come before the pages open; the copy itself is 0x200 bytes (or none with passthrough DMA).
-		// Anything else runs flush_all's body under the same exclusive lock (the fallback; why in out.why). apply = false (2,
-		// check mode): flush_all's body always, timed, and whether 1 would have taken the fault.
-		enum vd1_expwb_why : u32 { ew_taken, ew_retag, ew_empty, ew_transfer, ew_notdone, ew_count };
-
-		struct vd1_expwb_out
-		{
-			u32 why = ew_count; // ew_taken: taken (check mode: would be); else why not
-			u64 x_ticks = 0;    // the exclusive hold (EXPWB: A + C; stock: flush_all's body, the check included)
-			u64 p_ticks = 0;    // the page protection calls (EXPWB: B, under the reader lock; stock: inside the exclusive hold)
-			u64 u_ticks = 0;    // EXPWB: B's end to C's start (the other readers leaving)
-		};
-
-		template <typename Ready>
-		u32 vd1_expwb_check(thrashed_set& data, Ready& ready)
-		{
-			if (m_cache_update_tag.load() != data.cache_tag)
-			{
-				return ew_retag; // flush_all re-classifies (and may record a transfer): stock
-			}
-
-			if (data.sections_to_flush.empty())
-			{
-				return ew_empty;
-			}
-
-			const auto ROP_timestamp = rsx::get_current_renderer()->ROP_sync_timestamp;
-
-			for (auto* surface : data.sections_to_flush)
-			{
-				// flush_set's own test for a transfer (it needs the GPU and the RSX thread parked): stock
-				if (!surface->is_synchronized() ||
-					(surface->get_memory_read_flags() == memory_read_flags::flush_always && ROP_timestamp > surface->get_sync_timestamp()))
-				{
-					return ew_transfer;
-				}
-
-				if (!ready(*surface))
-				{
-					return ew_notdone; // imp_flush would wait for the GPU here: stock (TCWAIT waits before the lock)
-				}
-			}
-
-			return ew_taken;
-		}
-
-		template <typename Ready, typename ...Args>
-		void vd1_expwb_flush_all(commandbuffer_type& cmd, thrashed_set& data, std::function<void()>& on_data_transfer_completed, bool apply,
-			vd1_expwb_out& out, Ready&& ready, Args&&... extras)
-		{
-			struct guard_t // unlocks what is held if anything below throws
-			{
-				vd1_census_mutex& m;
-				u32 held = 2; // 2 exclusive, 1 reader
-				~guard_t() { if (held == 2) m.unlock(); else if (held == 1) m.unlock_shared(); }
-			};
-
-			vd1_wait_cache_mutex(true);
-			m_cache_mutex.lock();
-			guard_t guard{ m_cache_mutex };
-
-			const u64 t0 = utils::get_tsc();
-			out.why = vd1_expwb_check(data, ready);
-
-			if (!apply || out.why != ew_taken)
-			{
-				// Stock: flush_all's body under this lock; its page protection calls timed by unprotect_set (vd1_xc, tl_on set
-				// by the caller)
-				const u64 p0 = vd1_xc::tl_part[vd1_xc::p_protect];
-				vd1_flush_all_locked(cmd, data, on_data_transfer_completed, std::forward<Args>(extras)...);
-				out.x_ticks = utils::get_tsc() - t0;
-				out.p_ticks = vd1_xc::tl_part[vd1_xc::p_protect] - p0;
-				return;
-			}
-
-			const vd1_vx_cause_scope vd1_vx_scope(vd1_vx_cause_of(data.cause)); // vanillad1: X527.15 SP24 (as flush_all)
-
-			AUDIT(data.cause.deferred_flush());
-			AUDIT(!data.flushed);
-
-			// A (exclusive): flush_all's step 1 as stock, step 2's ranges
-			flush_set(cmd, data, on_data_transfer_completed, std::forward<Args>(extras)...);
-
-			address_range_vector32 vd1_rw, vd1_ro;
-			unprotect_set(data, &vd1_rw, &vd1_ro);
-
-			const u64 t1 = utils::get_tsc();
-			out.x_ticks = t1 - t0;
-
-			// B (reader): the pages open, rw first, then ro, as unprotect_set
-			m_cache_mutex.vd1_downgrade();
-			guard.held = 1;
-			{
-				const vd1_xc::part_scope vd1_xps(vd1_xc::p_shared_protect);
-				vd1_protect_ranges(vd1_rw, utils::protection::rw);
-				vd1_protect_ranges(vd1_ro, utils::protection::ro);
-			}
-
-			const u64 t2 = utils::get_tsc();
-			out.p_ticks = t2 - t1;
-
-			// C (exclusive, once the other readers have left; never the blocking upgrade, which may queue behind a writer)
-			for (u32 i = 0; !m_cache_mutex.vd1_try_upgrade(); i++)
-			{
-				if (i < 256)
-				{
-					utils::pause();
-				}
-				else
-				{
-					std::this_thread::yield();
-				}
-			}
-
-			guard.held = 2;
-			const u64 t3 = utils::get_tsc();
-			out.u_ticks = t3 - t2;
-
-			{
-				const vd1_xc::part_scope vd1_xps(vd1_xc::p_unprotect);
-				vd1_unprotect_discard(data);
-			}
-
-			out.x_ticks += utils::get_tsc() - t3;
 		}
 
 		// vanillad1: fault fast path (X300.3): flush_all without the RSX thread (VANILLAD1_FAULT_FAST). Taken only when the

@@ -347,15 +347,11 @@ namespace rsx::vd1_wait
 #endif
 	}
 
-	// vanillad1: X548.3 s2b: the census split's gate (texture_cache.h vd1_xc::part_scope; VKGSRender.cpp's fault): a game
-	// thread's fault books its parts only with SP62=1 (the census) or EXPWB on (its timing). Set at each flip on the RSX thread
-	// (refresh_xc, thread::flip), so the texture cache's hot functions test this one global and nothing thread-local while
-	// it is off. Atomic only for the other threads' reads (a relaxed load is a plain load).
-	inline std::atomic<bool> g_xc_on{ false };
-
 	// vanillad1: X548.3 s2c: RSXWAIT on (SP62=1), as of the last flip (refresh_xc). Every per-lock or per-wait cost beyond
 	// FRAME's own clock reads tests this one global (the texture cache lock's pre-wait and holder note, book()'s RSXWAIT part),
 	// so with SP62=0 a cache lock costs one plain load. Atomic only for the other threads' reads (relaxed = a plain load).
+	// It is also the census split's gate (texture_cache.h vd1_xc::part_scope; VKGSRender.cpp's fault): s2b's g_xc_on was
+	// SP62=1 or EXPWB on; with EXPWB removed (s2c; it stays on p41-x548-expwb) the two were the same bool, so g_xc_on is gone.
 	inline std::atomic<bool> g_w_on{ false };
 
 	inline bool rsxwait_on()
@@ -369,9 +365,7 @@ namespace rsx::vd1_wait
 
 	inline void refresh_xc()
 	{
-		const bool w = mode() == 1; // vanillad1: X548.3 s2c: SP62 read once a flip, here
-		g_w_on.store(w, std::memory_order_relaxed);
-		g_xc_on.store(w || vd1::live(vd1::lf::EXPWB) != 0, std::memory_order_relaxed);
+		g_w_on.store(mode() == 1, std::memory_order_relaxed); // vanillad1: X548.3 s2c: SP62 read once a flip, here (EXPWB's read gone)
 	}
 
 	inline u64 clk()

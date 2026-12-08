@@ -3932,7 +3932,7 @@ namespace rsx
 	{
 		if (vd1_ticket::g_on) [[unlikely]] vd1_ticket::on_event(rsx::method_registers, vd1_ticket::event::flip); // vanillad1: X548.3 S1
 		vd1_s2::on_flip(in_begin_end); // vanillad1: X548.3 S2.1: SP80's switch (a live read a flip) and mode 1's flip work
-		rsx::vd1_wait::refresh_xc(); // vanillad1: X548.3 s2b: the census split's gate (SP62=1 or EXPWB), two live reads a flip
+		rsx::vd1_wait::refresh_xc(); // vanillad1: X548.3 s2b: the census split's gate; s2c: RSXWAIT's bool (SP62=1), one live read a flip
 
 		m_eng_interrupt_mask.clear(rsx::display_interrupt);
 
