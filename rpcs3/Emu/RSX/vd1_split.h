@@ -558,7 +558,10 @@ namespace rsx::vd1_s2
 		auto& ring = vd1_stream::g_ring;
 		const u64 t0 = utils::get_tsc();
 
-		const vd1_ev::carry_t carry = vd1_ev::take_carry(false, pending);
+		// t2cut_review.md finding 1: a held (folded) record takes no carry. GET stays in g_carry, so A's idle marker and stop_get
+		// (get_due()) still see it, and it rides the next post or stop, which drains this record first (the same order)
+		const bool fold = x.payload && b_folds(kind, x.payload, x.payload_words * 4);
+		const vd1_ev::carry_t carry = fold ? vd1_ev::carry_t{} : vd1_ev::take_carry(false, pending);
 		const bool with_carry = carry.flags != 0;
 		const u32 pw = x.payload_words + x.tail_words;
 		const u32 total = vd1_ev::rec_hdr_words + (with_carry ? vd1_ticket::carry_words : 0u) + (x.payload ? pw : 0u);
@@ -597,7 +600,6 @@ namespace rsx::vd1_s2
 		ring.commit();
 		sc.high_water = std::max<u64>(sc.high_water, ring.used());
 
-		const bool fold = x.payload && b_folds(kind, x.payload, x.payload_words * 4);
 		sc.records++;
 		sc.rec_words += total;
 		sc.rec_by_kind[static_cast<u32>(kind)]++;
