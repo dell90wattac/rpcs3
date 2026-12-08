@@ -42,6 +42,7 @@
 #include "vd1_halves.h" // vanillad1: X548.3 S1 G2: rsx::back_regs()
 #include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80), its sync points and the stream
 #include "vd1_lateread.h" // vanillad1: X548.3 T2: the late-read check (SP80=4)
+#include "vd1_earlyread.h" // vanillad1: X548.3 T2 early-read: the early-read check's B side (SP80=4)
 
 namespace rsx::nv308a // vanillad1: X548.3 NV308A 10s (NV47/HW/nv308a.cpp)
 {
@@ -1491,11 +1492,21 @@ namespace rsx
 			"events B ran in between lie over every differing part of the slot (16 parts by bytes read; ranges differ: its whole span, or an "
 			"indexed draw's vertex array after its own index slot)", vd1_lr_budget(),
 			vd1_lr::g_q.test_n ? fmt::format("on: every %u hashed events spoiled on purpose (VD1_LRTEST)", vd1_lr::g_q.test_n) : std::string("off"));
+
+		// vanillad1: X548.3 T2 early-read (vd1_earlyread.h): its queue and counters new, its self-test read (A parked or not started)
+		vd1_er::reset(vd1_er::test_knob());
+		rsx_log.notice("vanillad1: EARLYREAD: mode 4 on: A's reads of guest memory (packet words, handler spans, the cache refill, the "
+			"look-ahead, the RET look; pointers: the self-jump header, the acquire's word) compared by B at their stream position; self-test %s",
+			vd1_er::g_a.test_n ? fmt::format("on: every %u records spoiled on purpose (VD1_ERTEST)", vd1_er::g_a.test_n) : std::string("off"));
 	}
 
 	// A, at the post (the stock moment of the back half): the event's guest reads hashed into the queue's next entry for B
 	void vd1_s2::lr_note_a(vd1_ticket::event kind, const void* payload, u32 words)
 	{
+		// vanillad1: X548.3 T2 early-read (vd1_earlyread.h): every post in mode 4 comes here first: A's open record (its reads at
+		// the position this post ends) goes to B's queue before the post can be run
+		vd1_er::a_close();
+
 		const u32 ki = vd1_lr::kind_index(kind);
 		if (ki == vd1_lr::k_count)
 		{
@@ -1776,8 +1787,201 @@ namespace rsx
 
 	// B's 10-s line (log_10s, on B): A's counters since the last line (A writes them on its thread: at worst a field a step
 	// behind), B's own, by kind; nothing outside mode 4 once both are quiet
+	// ---- vanillad1: X548.3 T2 early-read (s2t_brief.md "T2's next pieces" (d); vd1_earlyread.h): B's side ----
+
+	// One difference named (the first three since mode 4, and the first 16 as warnings)
+	static std::string vd1_er_name(const vd1_er::first_t& f)
+	{
+		static constexpr const char* cls_names[3] = { "early: B's own write in between lies over it", "clean: B had run everything before (another thread, or B's work outside the stream)",
+			"behind: no write of B's own in between lies over it" };
+		return fmt::format("%s 0x%08x (word %u of %u at 0x%08x): A 0x%08x, B 0x%08x; %s%s; A read at stream position %llu with B at %llu (%llu words behind), "
+			"B compared it there with A at %llu (%llu words on); record %llu%s", vd1_er::site_names[std::min<u32>(f.site, vd1_er::s_count - 1)], f.ea,
+			(f.ea - f.rec_ea) / 4, u32{f.n}, f.rec_ea, f.a_val, f.b_val, f.forced ? "the self-test's" : cls_names[std::min<u32>(f.cls, 2)],
+			f.w_pos ? fmt::format(" (%s at stream position %llu)", vd1_ticket::event_names[std::min<u32>(f.w_kind, static_cast<u32>(vd1_ticket::event::count) - 1)],
+			f.w_pos) : std::string(), f.key, f.b_at_a, f.key - f.b_at_a, f.a_head, f.a_head - f.key, f.a_seq, f.forced ? " (spoiled on purpose)" : "");
+	}
+
+	// B at stream position pos (b_take_some: before the entry that starts there, and when the batch ends): every record A made of
+	// its reads at pos is compared with guest memory now. Records below pos arrived after B had passed them (late, not compared)
+	void vd1_s2::er_check_b(u64 pos)
+	{
+		auto& q = vd1_er::g_q;
+		u64 r = q.r.load(std::memory_order_relaxed);
+		const u64 w = q.w.load(std::memory_order_acquire);
+		if (r == w || !q.data) [[likely]]
+		{
+			return;
+		}
+
+		auto& c = vd1_er::g_cb;
+		const u64 t0 = utils::get_tsc();
+		thread_local vd1_lr::cover_t cover;
+		for (; r != w; ++r)
+		{
+			const vd1_er::rec_t& x = q.data[r % vd1_er::queue_size];
+			if (x.key > pos)
+			{
+				break;
+			}
+			if (x.key < pos)
+			{
+				c.late++;
+				continue;
+			}
+
+			const u32 site = std::min<u32>(x.site, vd1_er::s_count - 1);
+			c.compared[site]++;
+			const u32 bytes = u32{x.n} * 4;
+			if (!x.n || !vm::check_addr(x.ea, 0, bytes))
+			{
+				c.unmapped++;
+				continue;
+			}
+
+			const u8* const p = vm::get_super_ptr<u8>(x.ea);
+			u32 diff = 0, first_i = umax, b_val = 0;
+			for (u32 i = 0; i < x.n; ++i)
+			{
+				const u32 v = vd1_er::be_word(p + i * 4);
+				if (v != x.v[i])
+				{
+					diff |= 1u << i;
+					if (first_i == umax)
+					{
+						first_i = i;
+						b_val = v;
+					}
+				}
+			}
+
+			if (!diff)
+			{
+				c.forced_missed += x.forced;
+				continue;
+			}
+
+			// The class (the self-test's spoiled ones only counted as seen): B caught up at A's read = not B's; else B's own
+			// when the writes of the events B ran in between ([b_at_a, key), by their named ranges) lie over every differing word
+			u8 cls = 1;
+			const vd1_lr::b_write_t* wr = nullptr;
+			if (x.b_at_a < x.key)
+			{
+				cover.build(x.b_at_a, x.key);
+				bool all = true;
+				for (u32 i = 0; i < x.n && all; ++i)
+				{
+					all = !((diff >> i) & 1) || cover.covers(u64{x.ea} + i * 4, u64{x.ea} + i * 4 + 4);
+				}
+				cls = all ? 0 : 2;
+				if (all)
+				{
+					wr = vd1_lr::b_write_over(x.b_at_a, x.key, u64{x.ea} + first_i * 4, u64{x.ea} + first_i * 4 + 4);
+				}
+				else if (!cover.known && !x.forced)
+				{
+					c.wlog_short++;
+				}
+			}
+
+			if (x.forced)
+			{
+				c.forced_seen++;
+			}
+			else
+			{
+				(cls == 0 ? c.early : cls == 1 ? c.clean : c.behind)[site]++;
+				c.off_spacing += vd1_er::g_a.test_n != 0;
+			}
+
+			const vd1_er::first_t f{ x.key, x.b_at_a, vd1_stream::g_ring.head.load(std::memory_order_acquire), x.a_seq, wr ? wr->pos : 0,
+				static_cast<u32>(x.ea + first_i * 4), x.ea, x.v[first_i], b_val, wr ? wr->kind : 0u, static_cast<u8>(site), x.n, cls, x.forced };
+			if (vd1_er::g_first_n < std::size(vd1_er::g_first))
+			{
+				vd1_er::g_first[vd1_er::g_first_n++] = f;
+			}
+			static u32 s_logged = 0;
+			if (s_logged++ < 16)
+			{
+				rsx_log.warning("vanillad1: X548.3 T2: early read differs: %s", vd1_er_name(f));
+			}
+		}
+		q.r.store(r, std::memory_order_release);
+		c.tsc += utils::get_tsc() - t0;
+	}
+
+	// The EARLYREAD 10s line (B, from lr_log: log_10s): A's counters since the last line, B's own, by site; nothing outside mode
+	// 4 once both are quiet
+	static void vd1_er_log(f64 secs)
+	{
+		using vd1_er::a_ctr_t;
+		constexpr usz nw = sizeof(a_ctr_t) / sizeof(u64);
+		static_assert(sizeof(a_ctr_t) % sizeof(u64) == 0 && std::is_trivially_copyable_v<a_ctr_t>);
+		u64 cur[nw], last[nw], diff[nw];
+		std::memcpy(cur, &vd1_er::g_ca, sizeof(cur));
+		std::memcpy(last, &vd1_er::g_ca_last, sizeof(last));
+		for (usz i = 0; i < nw; ++i)
+		{
+			diff[i] = cur[i] - last[i];
+		}
+		std::memcpy(&vd1_er::g_ca_last, cur, sizeof(cur));
+		a_ctr_t a;
+		std::memcpy(&a, diff, sizeof(diff));
+		const vd1_er::b_ctr_t bc = vd1_er::g_cb;
+		vd1_er::g_cb = {};
+
+		u64 activity = a.dropped + bc.late + bc.unmapped;
+		for (u32 s = 0; s < vd1_er::s_count; ++s)
+		{
+			activity += a.recs[s] + bc.compared[s];
+		}
+		if (vd1_halves::g_mode != vd1_halves::mode_lateread && !activity)
+		{
+			return;
+		}
+
+		u64 gate = 0, pointers = 0;
+		std::string sites;
+		for (u32 s = 0; s < vd1_er::s_count; ++s)
+		{
+			const u64 d = bc.early[s] + bc.clean[s] + bc.behind[s];
+			if (vd1_er::is_pointer(s))
+			{
+				gate += bc.early[s];
+				pointers += bc.clean[s] + bc.behind[s];
+			}
+			else
+			{
+				gate += d;
+			}
+			if (a.recs[s] || bc.compared[s])
+			{
+				fmt::append(sites, "; %s%s: A recorded %llu (%llu words), B compared %llu: different %llu (early %llu, clean %llu, behind %llu)",
+					vd1_er::site_names[s], vd1_er::is_pointer(s) ? " (a pointer)" : "", a.recs[s], a.words[s], bc.compared[s], d, bc.early[s],
+					bc.clean[s], bc.behind[s]);
+			}
+		}
+
+		const u32 test_n = vd1_er::g_a.test_n;
+		const std::string test = test_n ? fmt::format("every %u: forced %llu, seen %llu, missed %llu, differences off the spacing %llu", test_n, a.forced,
+			bc.forced_seen, bc.forced_missed, bc.off_spacing) : std::string("off");
+
+		std::string first;
+		for (u32 i = 0; i < vd1_er::g_first_n; ++i)
+		{
+			fmt::append(first, " [%u] %s;", i + 1, vd1_er_name(vd1_er::g_first[i]));
+		}
+
+		rsx_log.notice("vanillad1: EARLYREAD 10s: SP80 mode %u; the gate (every difference of the words, spans, cache, look-ahead and RET look; the "
+			"pointers' early ones) %llu; the pointers' other differences (the game's own) %llu; self-test %s%s; dropped %llu, not mapped at A %llu; late "
+			"%llu, not mapped at B %llu; B's write log too short %llu; B %.2f ms a second; the first differences since mode 4:%s",
+			vd1_halves::g_mode, gate, pointers, test, sites.empty() ? std::string("; nothing recorded") : sites, a.dropped, a.unmapped, bc.late, bc.unmapped,
+			bc.wlog_short, static_cast<f64>(bc.tsc) * 1000. / static_cast<f64>(utils::get_tsc_freq()) / secs, first.empty() ? std::string(" none") : first);
+	}
+
 	void vd1_s2::lr_log(f64 secs)
 	{
+		vd1_er_log(secs); // vanillad1: X548.3 T2 early-read: its own line, beside this one
+
 		using vd1_lr::a_ctr_t;
 		constexpr usz nw = sizeof(a_ctr_t) / sizeof(u64);
 		u64 cur[nw], last[nw], diff[nw];

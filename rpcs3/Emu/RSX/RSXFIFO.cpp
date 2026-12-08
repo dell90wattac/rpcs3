@@ -22,6 +22,7 @@
 #include <vector>
 #include "vd1_ticket.h" // vanillad1: X548.3 S1
 #include "vd1_split.h" // vanillad1: X548.3 S2.1 / S2.2: the split's mode (SP80) and its sync points
+#include "vd1_earlyread.h" // vanillad1: X548.3 T2 early-read: A's reads copied for B (SP80=4)
 
 using spu_rdata_t = std::byte[128];
 
@@ -47,6 +48,35 @@ namespace rsx
 					vd1_at::lz_flush_posted(); // vanillad1: X548.3 T2 lazy: a label-flush marker
 				}
 			}
+		}
+	}
+
+	// vanillad1: X548.3 T2 early-read (vd1_earlyread.h; mode 4, else nothing): a header A read at io position io. A jump-to-self is
+	// the word the game rewrites at GET to let the RSX go on (a pointer: the game may change it after A's read); every other
+	// header is a packet's word
+	static void vd1_er_header(u32 ea, u32 cmd, u32 io)
+	{
+		if (!vd1_er::on())
+		{
+			return;
+		}
+
+		const bool self = ((cmd & RSX_METHOD_OLD_JUMP_CMD_MASK) == RSX_METHOD_OLD_JUMP_CMD && (cmd & RSX_METHOD_OLD_JUMP_OFFSET_MASK) == io) ||
+			((cmd & RSX_METHOD_NEW_JUMP_CMD_MASK) == RSX_METHOD_NEW_JUMP_CMD && (cmd & RSX_METHOD_NEW_JUMP_OFFSET_MASK) == io);
+		vd1_er::a_word(ea, cmd, self ? vd1_er::s_selfjump : vd1_er::s_words);
+	}
+
+	// vanillad1: X548.3 T2 (modes 3-4, Fast mode): the word run_FIFO just dispatched (its value as A read it) at io position io: the
+	// lazy fences' early-read net ('w', moved here from read_unsafe so that no mode is tested per word there: run_FIFO tests its
+	// own local) and the early-read check's copy (er: mode 4). The address as read_unsafe's m_args_ptr: the packet's first
+	// argument plus the words since (vd1_er::a_packet, set by read() and the chains)
+	static void vd1_t2_word(u32 io, u32 value, bool er)
+	{
+		const u32 ea = vd1_er::a_arg_ea(io);
+		vd1_at::lz_net(ea, 4, 'w');
+		if (er)
+		{
+			vd1_er::a_word(ea, value, vd1_er::s_words);
 		}
 	}
 
@@ -461,6 +491,20 @@ namespace rsx
 						i = (i - 1) % 8;
 					}
 				}
+
+				// vanillad1: X548.3 T2 early-read (vd1_earlyread.h; mode 4): the refill is A's read of these words (served from the cache
+				// later): A's snapshot copied, at the position of the refill. Only from the word asked for up to put (the line's words
+				// before it are consumed, GET may have passed them; past put the game has not written yet); put behind it (the ring
+				// wrapped): that word only
+				if (vd1_ev::t2() && vd1_er::on()) [[unlikely]]
+				{
+					const u32 from = addr - m_cache_addr;
+					const u32 to = put > addr ? std::min<u32>(put - m_cache_addr, m_cache_size) : from + 4;
+					if (to > from && to <= m_cache_size)
+					{
+						vd1_er::a_bytes(addr1 + from, reinterpret_cast<const u8*>(&m_cache[0][0]) + from, to - from, vd1_er::s_cache);
+					}
+				}
 			}
 
 			const auto ret = read_from_ptr_unsafe<be_t<u32>>(+m_cache[0], addr - m_cache_addr);
@@ -524,6 +568,10 @@ namespace rsx
 			if (vd1_ev::t2()) [[unlikely]]
 			{
 				vd1_at::lz_net(from, size, 'a'); // vanillad1: X548.3 T2 lazy: the early-read net (a handler's span of the packet)
+				if (vd1_er::on())
+				{
+					vd1_er::a_span(from, size, vd1_er::s_span); // vanillad1: X548.3 T2 early-read: the handler reads it right after
+				}
 			}
 
 			for (u32 remaining = size, addr = m_internal_get, ptr = from; remaining > 0;)
@@ -579,10 +627,8 @@ namespace rsx
 					}
 
 					m_args_ptr += 4;
-					if (vd1_ev::t2()) [[unlikely]]
-					{
-						vd1_at::lz_net(m_args_ptr, 4, 'w'); // vanillad1: X548.3 T2 lazy: the early-read net (the decision was the packet's)
-					}
+					// vanillad1: X548.3 T2 review (s2t_brief.md (d)): the lazy net's word check that stood here (a mode load every word)
+					// is run_FIFO's now, on its run's local (vd1_t2_word)
 					arg = vm::read32(m_args_ptr);
 				}
 
@@ -746,9 +792,13 @@ namespace rsx
 					if (vd1_ev::t2()) [[unlikely]]
 					{
 						vd1_at::lz_check(addr, 4, 'F'); // vanillad1: X548.3 T2 lazy: a pending B write over the header waits for B
+						m_cmd = vm::read32(addr);
+						vd1_er_header(addr, m_cmd, m_internal_get); // vanillad1: X548.3 T2 early-read (mode 4)
 					}
-
-					m_cmd = vm::read32(addr);
+					else
+					{
+						m_cmd = vm::read32(addr);
+					}
 				}
 				else
 				{
@@ -855,6 +905,7 @@ namespace rsx
 			{
 				vd1_at::lz_check(m_args_ptr, 4 * count, 'F');
 				vd1_at::lz_packet(m_args_ptr, 4 * count);
+				vd1_er::a_packet(m_args_ptr, m_internal_get); // vanillad1: X548.3 T2: the words' addresses for run_FIFO's word check
 			}
 
 			data.set(m_cmd & 0xfffc, vm::read32(m_args_ptr));
@@ -924,6 +975,10 @@ namespace rsx
 				if (commit)
 				{
 					vd1_at::lz_packet(args, 4 * count);
+					// vanillad1: X548.3 T2 early-read (mode 4): the header A read above, taken now (nothing posted in between); the words'
+					// addresses for run_FIFO's word check
+					vd1_er_header(addr, cmd, m_internal_get);
+					vd1_er::a_packet(args, m_internal_get + 4);
 				}
 			}
 
@@ -1021,6 +1076,10 @@ namespace rsx
 				if (commit)
 				{
 					vd1_at::lz_packet(args, 4 * count);
+					// vanillad1: X548.3 T2 early-read (mode 4): the header A read above, taken now (nothing posted in between); the words'
+					// addresses for run_FIFO's word check
+					vd1_er_header(addr, cmd, m_internal_get);
+					vd1_er::a_packet(args, m_internal_get + 4);
 				}
 			}
 
@@ -2174,6 +2233,8 @@ namespace rsx
 		const bool vd1_t1_run = vd1_ev::t1();
 		// vanillad1: X548.3 T2: mode 3, this run is on A (the RSX thread's instruments, X548.1's idle waits, are B's then)
 		const bool vd1_t2_run = vd1_t1_run && vd1_ev::t2();
+		// vanillad1: X548.3 T2 early-read (vd1_earlyread.h): mode 4, this run on A (mode 0: the short-circuit above, no load)
+		const bool vd1_er_run = vd1_t2_run && vd1_er::on();
 
 		// vanillad1: live switch B7 (X302): 0 = the config's accuracy, 1 = Fast, 2 = Atomic. Only with no packet open (the fast
 		// read needs the args pointer read() set); the fetch cache is dropped, and each SPU lock decides on its own.
@@ -2186,6 +2247,10 @@ namespace rsx
 			fifo_ctrl->invalidate_cache();
 			s_vd1_fifo_live = want;
 		}
+
+		// vanillad1: X548.3 T2 (modes 3-4, Fast mode, after B7 above): run_FIFO's own word check (vd1_t2_word: the lazy net, the
+		// early-read copy), decided once a run: the net is set only at A's run take, the mode only at a switch
+		const bool vd1_word_hook = vd1_t2_run && !g_cfg.core.rsx_fifo_accuracy && (vd1_at::g_lz_net || vd1_er_run);
 
 		FIFO::register_pair command;
 		fifo_ctrl->read(command);
@@ -2248,6 +2313,10 @@ namespace rsx
 				}
 
 				const u32 head = vm::read32(head_addr);
+				if (vd1_er_run) [[unlikely]]
+				{
+					vd1_er::a_word(head_addr, head, vd1_er::s_peek); // vanillad1: X548.3 T2 early-read: the look-ahead's reads
+				}
 				if (head & RSX_METHOD_NON_METHOD_CMD_MASK)
 				{
 					return fail(4, head, addr, packets); // a jump, call, return or nop: not a plain draw block
@@ -2295,6 +2364,10 @@ namespace rsx
 					}
 
 					const u32 word = vm::read32(word_addr);
+					if (vd1_er_run) [[unlikely]]
+					{
+						vd1_er::a_word(word_addr, word, vd1_er::s_peek); // vanillad1: X548.3 T2 early-read
+					}
 					const u32 start = word & 0xffffff;
 					const u32 length = (word >> 24) + 1;
 					if (!have)
@@ -2482,6 +2555,10 @@ namespace rsx
 						}
 
 						const u32 cmd0 = vm::read32(addr);
+						if (vd1_er_run) [[unlikely]]
+						{
+							vd1_er::a_word(addr, cmd0, vd1_er::s_ret); // vanillad1: X548.3 T2 early-read: the RET's look
+						}
 
 						// Check for missing step flags, in case the user is single-stepping in the debugger
 						if ((cmd0 & RSX_METHOD_CALL_CMD_MASK) == RSX_METHOD_CALL_CMD && cpu_flag::dbg_step - state)
@@ -2673,6 +2750,13 @@ namespace rsx
 
 		do
 		{
+			// vanillad1: X548.3 T2 (modes 3-4, Fast mode): the word just dispatched (read(), read_unsafe or a chain): the lazy net and the
+			// early-read copy, on this run's local (no mode load per word)
+			if (vd1_word_hook) [[unlikely]]
+			{
+				vd1_t2_word(fifo_ctrl->get_pos(), command.value, vd1_er_run);
+			}
+
 			if (capture_current_frame) [[unlikely]]
 			{
 				const u32 reg = (command.reg & 0xfffc) >> 2;

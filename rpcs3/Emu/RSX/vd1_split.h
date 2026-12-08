@@ -133,6 +133,9 @@ namespace rsx::vd1_s2
 	void lr_note_a(event kind, const void* payload, u32 words);
 	void lr_check_b(event kind, const u32* payload, u32 words);
 	void lr_log(f64 secs); // vanillad1: X548.3 T2 late-read: the LATEREAD 10s line (B, from log_10s)
+	// vanillad1: X548.3 T2 early-read (vd1_earlyread.h; t2early_builder.md): B at stream position pos (before the entry that starts
+	// there, or idle after the last): A's records of its reads at pos compared with guest memory now (stock's moment); B, mode 4
+	void er_check_b(u64 pos);
 
 	// vanillad1: X548.3 T2 (modes 3-4): B at A's fence (execute, before the fence's back half lets A go on): A waits there and
 	// posts nothing, so the global is still; SP66 on: B's file against it (when A sent its marks: post_raw makes the fence a
@@ -541,6 +544,7 @@ namespace rsx::vd1_s2
 		u32 n = 0;
 		const u64 t0 = utils::get_tsc();
 		const u64 exec0 = sc.tsc_exec;
+		const bool er = vd1_halves::g_mode == vd1_halves::mode_lateread; // vanillad1: X548.3 T2 early-read: one load a call
 		while (n < max)
 		{
 			const u32* t = ring.peek();
@@ -562,6 +566,14 @@ namespace rsx::vd1_s2
 				continue;
 			}
 
+			// vanillad1: X548.3 T2 early-read (mode 4): B stands at this entry's start (everything before it has run: stock's moment for
+			// A's reads at this position), before its carry publishes a later GET; A's records of those reads are in the queue (A closes
+			// a record before each post, and this entry's commit came after)
+			if (er) [[unlikely]]
+			{
+				er_check_b(g_thr.retired.load(std::memory_order_relaxed));
+			}
+
 			if (vd1_ticket::is_record(t))
 			{
 				take_rec(t);
@@ -573,6 +585,13 @@ namespace rsx::vd1_s2
 			g_thr.retired.store(ring.tail.load(std::memory_order_relaxed), std::memory_order_release);
 			run_flip_tail();
 			n++;
+		}
+
+		// vanillad1: X548.3 T2 early-read (mode 4): caught up or the batch done: A's records at B's position, read with nothing after
+		// them posted yet
+		if (er && !g_thr.discard.load(std::memory_order_relaxed)) [[unlikely]]
+		{
+			er_check_b(g_thr.retired.load(std::memory_order_relaxed));
 		}
 
 		if (n)

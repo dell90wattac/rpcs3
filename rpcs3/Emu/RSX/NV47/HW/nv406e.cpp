@@ -5,6 +5,7 @@
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/vd1_rsxwait.h" // vanillad1: X548.1 instruments: the semaphore wait (FRAME / RSXWAIT)
 #include "Emu/RSX/vd1_split.h" // vanillad1: X548.3 S2.1: the sync points (vd1_s2::sync: one branch with SP80=0)
+#include "Emu/RSX/vd1_earlyread.h" // vanillad1: X548.3 T2 early-read: the word the acquire passed on (SP80=4)
 #include "Emu/system_config.h"
 
 #include "context_accessors.define.h"
@@ -203,6 +204,13 @@ namespace rsx
 
 				if (sema == arg)
 				{
+					// vanillad1: X548.3 T2 early-read (vd1_earlyread.h; mode 4): A passes on this read: the value it waited for, at this
+					// stream position (after the acquire's own event and A's stop, if any), for B to read again there
+					if (vd1_t2 && vd1_er::on()) [[unlikely]]
+					{
+						vd1_er::a_word(addr, arg, vd1_er::s_acquire);
+					}
+
 					// Flip semaphore doesnt need wake-up delay
 					if (addr != RSX(ctx)->label_addr + 0x10)
 					{
@@ -219,6 +227,7 @@ namespace rsx
 
 				u64 start = get_system_time();
 				u64 last_check_val = start;
+				bool vd1_timed_out = false;
 
 				// vanillad1: X548.1 instruments: the wait for the semaphore's value, by its address
 				rsx::vd1_wait::scope vd1_ws(rsx::vd1_wait::k_semaphore, 0, rsx::vd1_wait::m_spin, addr);
@@ -260,6 +269,7 @@ namespace rsx
 						{
 							// If longer than driver timeout force exit
 							rsx_log.error("nv406e::semaphore_acquire has timed out. semaphore_address=0x%X", addr);
+							vd1_timed_out = true; // vanillad1: X548.3 T2 early-read: not passed on a value
 							break;
 						}
 					}
@@ -280,6 +290,12 @@ namespace rsx
 
 					// Wait until the value changes or until 100us pass.
 					utils::spin_on_cacheline_once(atomic_sema, sema, 100);
+				}
+
+				// vanillad1: X548.3 T2 early-read (mode 4): the spin's last read passed on the value (the loop left on sema == arg)
+				if (vd1_t2 && !vd1_timed_out && vd1_er::on()) [[unlikely]]
+				{
+					vd1_er::a_word(addr, arg, vd1_er::s_acquire);
 				}
 
 				RSX(ctx)->fifo_wake_delay();
