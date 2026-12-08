@@ -104,9 +104,18 @@ namespace
 		// Destiny 01.00 (re/notes/X548.1/pacer.py, re/notes/X527/vblank_handler.md)
 		constexpr u32 state_p = 0x018daa7c;    // -> the pacer's state: +0 scaled base, +8 raw base, +0x10 the last frame's start
 		                                       //    (scaled us), +0x28 f32 the time scale (now = [0] + (raw - [1]) / scale)
-		constexpr u32 config_p = 0x018daa74;   // -> the pacer's config: +0x28 the period (scaled us)
+		// vanillad1: X548.3 (f) 3: the period from rsx::vd1_wait::pacer_period() (the field the pacer loads: +0x08 at the disc's 30)
 		constexpr u32 id_built_p = 0x019334dc; // u16: the newest frame id gcm_frame_flip handed out (label 0x43's high half)
 		constexpr u32 id_flip_p = 0x019334de;  // u16: the id of the frame the vblank handler asked to flip (stable until the flip is done)
+
+		// vanillad1: X548.3 (f) 3: only rendered starts get an ordinal. frame_time_fill 0x0029c750 publishes each start's record in a
+		// double buffer (00290000.c 8663-8681): slot k at 0x018e6b3c + k x 0x24, written at k = cur ^ 1, then sync, then cur
+		// (u32 0x018e6b84) flips; the game reads the current one as 0x018e6b3c + cur x 0x24. Slot +0x1f = (record +0x40 == 0), "this
+		// start is rendered" (re/notes/X548.1/deep_re_skip.md), its last byte written; +0x20 the frame record's handle, written first.
+		// The record ("Fiber Frame Time Info", 0x48 bytes) = *0x018daac8 + (handle & 0x1fff) x *0x018daacc, +0 = the start
+		// (time_control_frame_start 0x0029d6f4, 00290000.c 9293-9297), the value the pacer also stores at state +0x10.
+		constexpr u32 pub_p = 0x018e6b3c, pub_cur_p = 0x018e6b84, pub_stride = 0x24, pub_rendered = 0x1f, pub_handle = 0x20;
+		constexpr u32 pool_base_p = 0x018daac8, pool_stride_p = 0x018daacc;
 
 		constexpr s64 ring = 64;
 		constexpr s64 s64_max = std::numeric_limits<s64>::max();
@@ -114,16 +123,16 @@ namespace
 		struct pairing_t
 		{
 			bool init = false;
-			s64 last_start = 0;     // the newest start seen (scaled guest us)
-			s64 ord = 0;            // its ordinal (one a start; a gap of n periods counts n)
-			s64 starts[ring]{};     // ordinal % ring -> start
+			s64 last_start = 0;     // the newest start seen in the published records, rendered or not (scaled guest us)
+			s64 ord = 0;            // the newest rendered start's ordinal (X548.3 (f) 3: one a rendered start; a tick-only start none)
+			s64 starts[ring]{};     // ordinal % ring -> rendered start
 			u16 built16 = 0;
 			s64 built = 0;          // the newest id, unwrapped
 			s64 gmin_cur = s64_max; // the least of ordinal(newest start) - newest id in this bucket (= o0 when the newest is built)
 			s64 gmin_prev = s64_max;
 			u64 bucket_us = 0;      // 250-ms buckets: o0 = the least of two
 			s64 o0_last = s64_max;
-			s64 period = 16683;     // the pacer's period as last read (config +0x28)
+			s64 period = 16683;     // the pacer's period as last read (X548.3 (f) 3: the field it loads, read at each flip)
 			double host_per_sc = 1.; // host us a scaled guest us, from the last clock map (review H6)
 		};
 
@@ -182,6 +191,10 @@ namespace
 			u64 call_max = 0;
 			u32 newer[4]{};         // the own start was the newest start / 1 / 2 / 3+ older
 			u32 o0_moves = 0;
+			u32 tick_only = 0;      // X548.3 (f) 3: starts seen whose record is not rendered (a tick-only sub-frame): no ordinal
+			u32 rendered = 0;       //   rendered starts given an ordinal
+			u32 both_new = 0;       //   samples that found both published records new: more starts may have gone unseen (not filled)
+			u32 torn = 0;           //   samples dropped: the current record flipped while read, or a record unreadable
 			u32 n = 0;              // start -> present samples
 			u32 hist[512]{};        // start -> present in 0.1-ms bins (the last bin: 51.1 ms and on)
 			u64 sp_max = 0;
@@ -247,14 +260,16 @@ namespace
 			rsx_log.notice("vanillad1: PRESENT 10s: SP81=%u: held %u (mean %llu / max %llu wait us), late %u (past L), start->present p50 %.1f / p90 %.1f / max %.1f ms; "
 				"own start->RSX flip p50 %.1f / p90 %.1f / max %.1f ms (own start after the flip %u), newest start->RSX flip p50 %.1f / p90 %.1f / max %.1f ms; "
 				"present intervals %u: within 1 / 2.1 ms of %.3f ms %.1f / %.1f %%, p99 %.1f ms; "
-				"worker present call mean %llu / max %llu us (%u); held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u",
+				"worker present call mean %llu / max %llu us (%u); held cut short by the next flip %u, no worker: not held %u, unpaired %u, own start = the newest / 1 / 2 / 3+ older %u / %u / %u / %u, o0 moved %u, flips %u; "
+				"starts (by their records): rendered %u, tick-only (no ordinal) %u, both records new at a sample (starts maybe unseen) %u, samples dropped (a record flipped or unreadable) %u",
 				L, s.held, s.held ? s.wait_sum / s.held : 0ull, s.wait_max, s.late,
 				percentile_ms(s.hist, s.n, 0.5), percentile_ms(s.hist, s.n, 0.9), s.sp_max / 1000.,
 				percentile_ms(s.own_flip.bins, s.own_flip.n, 0.5), percentile_ms(s.own_flip.bins, s.own_flip.n, 0.9), s.own_flip.max / 1000., s.own_after_flip,
 				percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.5), percentile_ms(s.newest_flip.bins, s.newest_flip.n, 0.9), s.newest_flip.max / 1000.,
 				s.iv_n, s_pair.period * s_pair.host_per_sc / 1000., s.iv_n ? 100. * s.iv_1ms / s.iv_n : 0., s.iv_n ? 100. * s.iv_2ms / s.iv_n : 0.,
 				percentile_ms(s.iv_hist, s.iv_n, 0.99),
-				s.call_n ? s.call_sum / s.call_n : 0ull, s.call_max, s.call_n, s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips);
+				s.call_n ? s.call_sum / s.call_n : 0ull, s.call_max, s.call_n, s.cut, s.no_worker, s.unpaired, s.newer[0], s.newer[1], s.newer[2], s.newer[3], s.o0_moves, s.flips,
+				s.rendered, s.tick_only, s.both_new, s.torn);
 
 			const u64 last_present = s.last_present;
 			s = {};
@@ -262,25 +277,63 @@ namespace
 			s.last_present = last_present;
 		}
 
-		// One sample of the newest start and the newest id (the RSX thread: its submits and its flips). False: not readable yet
+		// One sample of the newest starts and the newest id (the RSX thread: its submits and its flips). False: not readable yet, or
+		// the published records changed while read (nothing is changed then).
+		// X548.3 (f) 3: the starts come from the two published records, not from state +0x10: each new one gets an ordinal only when
+		// its record says rendered, so a tick-only start (a two-tick frame's first pass: no frame graph, no id) does not move o0.
+		// Both records new = two starts since the last sample (a tick-only start and its rendered sub-frame at once, or a long gap):
+		// more may have gone unseen; they are not filled on the grid (at a slow place a start late past 1.5 periods is one start).
 		bool sample(u64 now)
 		{
-			if (!vm::check_addr(state_p, vm::page_readable, 4) || !vm::check_addr(id_built_p, vm::page_readable, 4))
-			{
-				return false;
-			}
-
-			const u32 st = vm::read32(state_p);
-			if (!st || !vm::check_addr(st, vm::page_readable, 0x30))
+			if (!vm::check_addr(id_built_p, vm::page_readable, 4) || !vm::check_addr(pub_p, vm::page_readable, pub_stride * 2) ||
+				!vm::check_addr(pub_cur_p, vm::page_readable, 4) || !vm::check_addr(pool_base_p, vm::page_readable, 8))
 			{
 				return false;
 			}
 
 			auto& p = s_pair;
-			const s64 start = static_cast<s64>(static_cast<u64>(vm::read64(st + 0x10)));
-			const u16 b16 = vm::read16(id_built_p);
+			auto& s = s_stats;
+			const u16 b16 = vm::read16(id_built_p); // before the records: no id is counted before its start
+			std::atomic_thread_fence(std::memory_order_acquire);
 
-			if (p.init && start < p.last_start)
+			const u32 pool = vm::read32(pool_base_p), stride = vm::read32(pool_stride_p);
+			const u32 cur = vm::read32(pub_cur_p) & 1u;
+			std::atomic_thread_fence(std::memory_order_acquire);
+
+			// One published record: its rendered byte first, then its handle (the game writes the handle first, the byte last), so a
+			// record being rewritten reads either whole old, or with a new handle (its start newer than the current record's: dropped)
+			struct rec_t { bool ok = false; bool rendered = false; s64 start = 0; };
+			const auto read_rec = [&](u32 k)
+			{
+				rec_t r{};
+				const u32 slot = pub_p + k * pub_stride;
+				r.rendered = vm::read8(slot + pub_rendered) != 0;
+				std::atomic_thread_fence(std::memory_order_acquire);
+				const u32 h = vm::read32(slot + pub_handle);
+				if (h == umax || stride < 8 || stride > 0x10000 || !pool)
+				{
+					return r;
+				}
+				const u32 rec = pool + (h & 0x1fffu) * stride;
+				if (!vm::check_addr(rec, vm::page_readable, 8))
+				{
+					return r;
+				}
+				r.start = static_cast<s64>(static_cast<u64>(vm::read64(rec)));
+				r.ok = true;
+				return r;
+			};
+
+			const rec_t newest = read_rec(cur);
+			const rec_t older = read_rec(cur ^ 1u);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if ((vm::read32(pub_cur_p) & 1u) != cur || !newest.ok)
+			{
+				s.torn++;
+				return false;
+			}
+
+			if (p.init && newest.start < p.last_start)
 			{
 				p.init = false; // the clock went back (a new session): start over
 			}
@@ -289,37 +342,37 @@ namespace
 			{
 				p = {};
 				p.init = true;
-				p.last_start = start;
-				p.starts[0] = start;
+				p.last_start = newest.start;
+				p.starts[0] = newest.start;
 				p.built16 = b16;
 				p.built = b16;
 				p.bucket_us = now;
 			}
 			else
 			{
-				if (start != p.last_start)
+				// The older record first, only when it is older than the newest (else it is being rewritten for the next start)
+				const bool older_new = older.ok && older.start < newest.start && older.start > p.last_start;
+				const bool newest_new = newest.start > p.last_start;
+				s.both_new += older_new && newest_new;
+				for (const rec_t* r : { older_new ? &older : nullptr, newest_new ? &newest : nullptr })
 				{
-					// A new start; a gap of n periods (starts between two samples) counts n, the missed ones placed on the grid
-					const s64 d = start - p.last_start;
-					s64 n = 1;
-					if (const u32 c = vm::check_addr(config_p, vm::page_readable, 4) ? static_cast<u32>(vm::read32(config_p)) : 0u;
-						c && vm::check_addr(c + 0x28, vm::page_readable, 8))
+					if (!r)
 					{
-						const s64 period = static_cast<s64>(static_cast<u64>(vm::read64(c + 0x28)));
-						if (period >= 1000 && period <= 200000)
-						{
-							n = std::clamp<s64>((d + period / 2) / period, 1, ring);
-							p.period = period;
-						}
+						continue;
 					}
 
-					for (s64 i = 1; i <= n; i++)
+					if (r->rendered)
 					{
 						p.ord++;
-						p.starts[p.ord % ring] = i == n ? start : p.last_start + d * i / n;
+						p.starts[p.ord % ring] = r->start;
+						s.rendered++;
+					}
+					else
+					{
+						s.tick_only++;
 					}
 
-					p.last_start = start;
+					p.last_start = r->start;
 				}
 
 				p.built += static_cast<u16>(b16 - p.built16);
@@ -351,6 +404,7 @@ namespace
 			}
 
 			auto& p = s_pair;
+			p.period = rsx::vd1_wait::pacer_period().us; // vanillad1: X548.3 (f) 3: the field the pacer loads (the intervals' mark)
 			const u16 f16 = vm::read16(id_flip_p);
 			const s64 flipped = p.built - static_cast<u16>(p.built16 - f16);
 			const s64 o0 = std::min(p.gmin_cur, p.gmin_prev);
@@ -372,7 +426,12 @@ namespace
 			const s64 own_start = p.starts[own % ring];
 
 			// The clock map at this moment: the game's own "now" (time_control_loop 0x0029e488), the bases re-read once if they move
-			const u32 st = vm::read32(state_p);
+			const u32 st = vm::check_addr(state_p, vm::page_readable, 4) ? static_cast<u32>(vm::read32(state_p)) : 0u;
+			if (!st || !vm::check_addr(st, vm::page_readable, 0x30)) // X548.3 (f) 3: the sampler no longer reads the state
+			{
+				s.unpaired++;
+				return out;
+			}
 			s64 base_sc = 0, base_raw = 0;
 			for (int i = 0; i < 2; i++)
 			{
