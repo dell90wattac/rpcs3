@@ -372,6 +372,7 @@ namespace rsx
 					return;
 				}
 
+				ensure(p.count <= vd1_ev::inline_308a_max_words); // vanillad1: X548.3 T2 cut: the payload's bound (vd1_ev::max_payload_words)
 				vd1_s2::post(vd1_ticket::event::inline_308a, p, fifo_span.data(), p.count);
 			}
 		}
