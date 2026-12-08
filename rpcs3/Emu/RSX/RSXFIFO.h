@@ -161,6 +161,10 @@ namespace rsx
 			u32 get_primitive() const { return deferred_primitive; }
 			bool is_enabled() const { return enabled; }
 			u32 get_collapsed() const { return num_collapsed; } // vanillad1: flatten repeat draws (P8)
+			// vanillad1: X548.3 T2 review R1: the state is final: off, and stock's evaluation keeps it off (unoptimizable: only a
+			// frame of <= 2000 draws moves the hint to load_low, which turns nothing on; not compatible: never again). SP40's DMERGE
+			// modes 1 / 3 / 4 force it on whatever this says: the caller tests vd1m_mode() too.
+			bool vd1_settled() const { return !enabled && (fifo_hint == load_unoptimizable || fifo_hint == application_not_compatible); }
 
 			void force_disable();
 			void evaluate_performance(u32 total_draw_count);

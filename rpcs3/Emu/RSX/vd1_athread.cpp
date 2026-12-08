@@ -29,6 +29,12 @@ namespace rsx
 		{
 			(t->*(&vd1_a_access::run_FIFO))();
 		}
+
+		// vanillad1: X548.3 T2 review R1: m_flattener is protected (A's object: A reads it on A)
+		static bool flattener_settled(const thread* t)
+		{
+			return (t->*(&vd1_a_access::m_flattener)).vd1_settled();
+		}
 	};
 }
 
@@ -295,11 +301,20 @@ namespace rsx::vd1_at
 
 	void frame_end_stop()
 	{
-		if (!is_a() || g_cfg.video.disable_FIFO_reordering)
+		if (!is_a() || !s_rsx || g_cfg.video.disable_FIFO_reordering)
 		{
 			return;
 		}
 
+		// vanillad1: X548.3 T2 review R1: no fence with the flattener settled (vd1_athread.h); read every frame end
+		const u32 dmerge = FIFO::vd1m_mode();
+		if (vd1_a_access::flattener_settled(s_rsx) && dmerge != 1 && dmerge != 3 && dmerge != 4) [[likely]]
+		{
+			g_stops.frame_skipped++;
+			return;
+		}
+
+		g_stops.frame_taken++;
 		if (fence('F', false)) // given up only when the emulator stops (the loop-top run or the switch out takes the job then)
 		{
 			run_a_jobs();

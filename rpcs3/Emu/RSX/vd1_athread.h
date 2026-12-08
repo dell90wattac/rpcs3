@@ -117,6 +117,11 @@ namespace rsx::vd1_at
 	// whose back half is the whole flip and hands A a part only when forced: the loop-top run takes that one):
 	// a fence ('F': B has run the event, so its job is queued), then run_a_jobs(), then A reads on. Nothing with FIFO
 	// reordering disabled (on_frame_end hands nothing over then) or off A.
+	// vanillad1: X548.3 T2 review R1 (the lead): the fence only while the flattener is live. Settled (off, its hint final:
+	// flattening_helper::vd1_settled, and SP40 not in a DMERGE mode 1 / 3 / 4 that forces it on) the evaluation changes nothing
+	// that matters wherever it runs (at most unoptimizable -> load_low, with the flattener off), so A posts and reads on, and
+	// the loop-top run takes the job. Tested at every frame end on A (the flattener is A's), so a flattener that comes alive
+	// again (a loading frame's load_low, SP40 set live) gets the fence at its next frame end.
 	void frame_end_stop();
 
 	// ---- A's own stops, counted (the A line, RSXFIFO.cpp vd1_a_posting_log in mode 3) ----
@@ -128,6 +133,8 @@ namespace rsx::vd1_at
 		u64 pauses = 0;        // A parked for a pause
 		u64 push_appends = 0;  // push-buffer appends (immediate mode, the draw processor is B's too: counted for the read)
 		u64 again = 0;         // a handler given up at a stop (the acquire): the word re-decoded, as stock's cpu_flag::again
+		u64 frame_taken = 0;   // vanillad1: X548.3 T2 review R1: frame_end_stop's fence 'F' taken (the flattener live)
+		u64 frame_skipped = 0; // ... and skipped (the flattener settled: its evaluation is a no-op wherever it runs)
 	};
 	inline stops_t g_stops{}; // A only
 
