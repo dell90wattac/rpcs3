@@ -30,7 +30,8 @@ namespace vd1
 	X(SP80) X(EXPWB) \
 	X(SP70) X(SP74) \
 	X(SP81) \
-	X(SP85) X(SP86)
+	X(SP85) X(SP86) \
+	X(SP87) X(SP88) X(SP89) X(SP90) X(SP91) X(SP92)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -57,6 +58,12 @@ namespace vd1
 	// made of (SPUThread.cpp vd1_jq sw_*, the line "JQSW 10s"; 1 count, 2 also the thread's CPU time on Linux; only with SP70=1
 	// and SP74=1); SP86 = the kept-out SPU's tell with nothing to take (SPUThread.cpp vd1_jq::kt_filter, "KOTELL 10s"; 1 hold it up
 	// to the wait's bound, 2 test only). 146 of the 160 flags used: SP85 and SP86 are 144 and 145 (0-based places in the block)
+	// vanillad1: X550 (appended; the Deck's rewrites, all default 0 = the code as before): SP87 = NSDSM, the shadow job (sdsm) in
+	// native code on the host (VK/vd1_sdsm_native.h: 1 use, 2 check against the SPUs), SP88 = its helper threads (0 = the
+	// graphics thread alone); boot-only words for the SPU recompiler, read when a program is compiled and part of the object
+	// cache's key: SP89 = SPUENT (the cheaper function entry), SP90 = SPUMASK (constant masks for stack-relative inserts),
+	// SP91 = SPUINL (small leaf functions compiled into their callers), SP92 = SPURET (returns kept off the dispatcher).
+	// 152 of the 160 flags used: SP87 to SP92 are 146 to 151
 
 	enum class lf : u32
 	{
