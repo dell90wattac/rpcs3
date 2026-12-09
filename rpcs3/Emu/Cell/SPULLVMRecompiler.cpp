@@ -1755,10 +1755,21 @@ public:
 		_spu->vd1_ls_written(lsa, size);
 	}
 
-	// One unlocked add of "value" (an i1 or an integer) on vd1::g_spu_x550_stats[index]: a diagnostic
+	// One add of "value" (an i1 or an integer) on vd1::g_spu_x550_stats[index]: a diagnostic. Unlocked for the plain
+	// counts (six SPU threads lose some of each other's adds, and of the RSX thread's reset: k1's lines read as running
+	// totals half the time). LOCKED for the two "must be 0" counts, [1] and [4]: an unlocked add of 0 by one thread
+	// could write back over another thread's add of 1, and a zero would prove less than it says. The RSX thread never
+	// resets those two (running totals).
 	void vd1_x550_count(u32 index, llvm::Value* value)
 	{
 		const auto ptr = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[index])), get_type<u64*>());
+
+		if (index == 1 || index == 4)
+		{
+			m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Add, ptr, m_ir->CreateZExt(value, get_type<u64>()), llvm::MaybeAlign{8}, llvm::AtomicOrdering::SequentiallyConsistent);
+			return;
+		}
+
 		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), ptr), m_ir->CreateZExt(value, get_type<u64>())), ptr);
 	}
 
@@ -1788,10 +1799,8 @@ public:
 		{
 			const auto sp = eval(get_scalar(get_vr(op.ra))).value;
 			const auto bad = m_ir->CreateZExt(m_ir->CreateICmpNE(m_ir->CreateAnd(sp, m_ir->getInt32(0xf)), m_ir->getInt32(0)), get_type<u64>());
-			const auto p0 = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[0])), get_type<u64*>());
-			const auto p1 = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[1])), get_type<u64*>());
-			m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), p0), m_ir->getInt64(1)), p0);
-			m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), p1), bad), p1);
+			vd1_x550_count(0, m_ir->getInt64(1));
+			vd1_x550_count(1, bad); // locked: must be 0
 			return false;
 		}
 

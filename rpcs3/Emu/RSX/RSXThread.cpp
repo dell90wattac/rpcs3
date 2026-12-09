@@ -4002,15 +4002,15 @@ namespace rsx
 				}
 
 				// vanillad1 (X550 R1): the SPU recompiler's check counters (SP90=2: the insertion masks on $sp)
-				if (const u64 masks = std::exchange(vd1::g_spu_x550_stats[0], 0), unal = std::exchange(vd1::g_spu_x550_stats[1], 0); masks | unal)
+				if (const u64 masks = std::exchange(vd1::g_spu_x550_stats[0], 0), unal = vd1::g_spu_x550_stats[1]; masks | unal) // [1]: a running total, never reset
 				{
-					rsx_log.notice("vanillad1: x550 spu 10s: SPUMASK check: masks on $sp %u, $sp not a multiple of 16 %u", masks, unal);
+					rsx_log.notice("vanillad1: x550 spu 10s: SPUMASK check: masks on $sp %u, $sp not a multiple of 16 %u (a running total)", masks, unal);
 				}
 
 				// vanillad1 (X550 R1a): the entry memo's check (SP89=2): "wrong" must stay 0
-				if (const u64 ent = std::exchange(vd1::g_spu_x550_stats[2], 0), hit = std::exchange(vd1::g_spu_x550_stats[3], 0), wrong = std::exchange(vd1::g_spu_x550_stats[4], 0); ent | hit | wrong)
+				if (const u64 ent = std::exchange(vd1::g_spu_x550_stats[2], 0), hit = std::exchange(vd1::g_spu_x550_stats[3], 0), wrong = vd1::g_spu_x550_stats[4]; ent | hit | wrong) // [4]: a running total, never reset
 				{
-					rsx_log.notice("vanillad1: x550 spu 10s: SPUENT check: entries with a memo %u, memo said unchanged %u, of those the real check failed %u", ent, hit, wrong);
+					rsx_log.notice("vanillad1: x550 spu 10s: SPUENT check: entries with a memo %u, memo said unchanged %u, of those the real check failed %u (a running total)", ent, hit, wrong);
 				}
 			}
 		}
