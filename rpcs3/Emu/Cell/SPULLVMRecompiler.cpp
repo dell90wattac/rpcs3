@@ -118,6 +118,9 @@ static bool vd1_spu_mirror_stats()
 //          tests it), and a program over 64 bytes remembers its passed code check in the thread (spu_thread::vd1_ent_memo,
 //          SPUThread.h) and skips it while no emulator write touched its cells. 1 = use. 2 = check: the real check always
 //          runs, and vd1::g_spu_x550_stats counts the entries, the memo's "unchanged" and those the real check refused.
+//   SP91 = SPUGEN, two bits of code generation: 1 = no vzeroupper in the SPU programs (the member m_jit below), 2 = an
+//          integer insert at a variable index is a compare and a select, not a trip through the stack
+//          (vd1_select_inserts below), 3 = both. SP92 = SPURET is reserved and unused.
 //   SP90 = SPUMASK: 1 = an insertion mask (cbd / chd / cwd / cdd and the x forms) whose base register is $sp is a constant:
 //          the stack pointer is a multiple of 16 (stock code does this only in Giga's own functions). 2 = check: the stock
 //          code, and vd1::g_spu_x550_stats counts the masks made and those where $sp was not a multiple of 16 (must be 0).
@@ -134,20 +137,70 @@ static const vd1_x550_words& vd1_x550()
 	static const vd1_x550_words s_w = []() -> vd1_x550_words
 	{
 		const vd1_x550_words w{vd1::live(vd1::lf::SP89), vd1::live(vd1::lf::SP90), vd1::live(vd1::lf::SP91), vd1::live(vd1::lf::SP92)};
-		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUVZU (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
+		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUGEN (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
 		vd1::g_x550_ent = w.ent != 0; // the local store's writers count from here on (spu_thread::vd1_ls_written)
 		return w;
 	}();
 	return s_w;
 }
 
+// vanillad1 (X550, SP91 = SPUGEN bit 1): every integer insertelement with a variable index in f becomes a compare and a
+// select: (splat(index) == {0, 1, .. n-1}) ? splat(element) : vector. Without AVX-512, LLVM's x86 backend lowers such an
+// insert through the stack (the vector stored, the element stored into it at the index, all 16 bytes loaded back): a
+// store-forwarding stall each time. The SPU has no scalar store, so compiled SPU code is full of them (cwd / chd / cbd /
+// cdd make the mask, shufb inserts through it): 386 such places carried 22 % of the hot chunks' samples on the Deck
+// (order 002's profile). Called after the function's passes, so the DSL's matchers still saw the insert. An index out
+// of range is poison for insertelement, so the truncated compare may answer anything there (every index here is masked).
+static u32 vd1_select_inserts(llvm::Function& f)
+{
+	std::vector<llvm::InsertElementInst*> list;
+
+	for (auto& bb : f)
+	{
+		for (auto& i : bb)
+		{
+			if (const auto ie = llvm::dyn_cast<llvm::InsertElementInst>(&i); ie && !llvm::isa<llvm::Constant>(ie->getOperand(2)))
+			{
+				if (const auto vt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType()); vt && vt->getElementType()->isIntegerTy())
+				{
+					list.push_back(ie);
+				}
+			}
+		}
+	}
+
+	for (const auto ie : list)
+	{
+		const auto vt = llvm::cast<llvm::FixedVectorType>(ie->getType());
+		const auto et = vt->getElementType();
+		const u32 n = vt->getNumElements();
+
+		llvm::IRBuilder<> ir(ie);
+		std::vector<llvm::Constant*> iota;
+
+		for (u32 k = 0; k < n; k++)
+		{
+			iota.push_back(llvm::ConstantInt::get(et, k));
+		}
+
+		const auto index = ir.CreateZExtOrTrunc(ie->getOperand(2), et);
+		const auto here = ir.CreateICmpEQ(ir.CreateVectorSplat(n, index), llvm::ConstantVector::get(iota));
+		const auto sel = ir.CreateSelect(here, ir.CreateVectorSplat(n, ie->getOperand(1)), ie->getOperand(0));
+		ie->replaceAllUsesWith(sel);
+		ie->eraseFromParent();
+	}
+
+	return static_cast<u32>(list.size());
+}
+
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
 	// JIT Instance
-	// vanillad1 (X550): SP91 = SPUVZU, a boot word: 1 = the SPU programs are compiled without LLVM's vzeroupper (jit_compiler
-	// flag 0x4). On the Deck (Zen 2) a quarter to a half of a hot entry function's samples sat on the jump right after the
-	// vzeroupper LLVM puts before the tail call into the chunk (order 002's profile). The gateways keep their own.
-	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), vd1_x550().inl == 1 ? 0x4u : 0u};
+	// vanillad1 (X550): SP91 = SPUGEN, a boot word of two bits. Bit 0 (1) = the SPU programs are compiled without LLVM's
+	// vzeroupper (jit_compiler flag 0x4). On the Deck (Zen 2) a quarter to a half of a hot entry function's samples sat on
+	// the jump right after the vzeroupper LLVM puts before the tail call into the chunk (order 002's profile). The gateways
+	// keep their own. Bit 1 (2) = variable inserts by compare and select (vd1_select_inserts above). 3 = both.
+	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), (vd1_x550().inl & 1) ? 0x4u : 0u};
 
 	// Interpreter table size power
 	const u8 m_interp_magn;
@@ -4192,6 +4245,29 @@ public:
 		{
 			const auto f = func.second.fn ? func.second.fn : func.second.chunk;
 			fpm.run(*f, fam);
+		}
+
+		// vanillad1 (X550, SP91 = SPUGEN bit 1): after the passes, so that what they removed is not rewritten
+		if (vd1_x550().inl & 2)
+		{
+			u32 vd1_n = 0;
+
+			for (auto& f : *m_module)
+			{
+				if (!f.isDeclaration())
+				{
+					vd1_n += vd1_select_inserts(f);
+				}
+			}
+
+			static atomic_t<u64> s_vd1_ins{0};
+			const u64 vd1_was = s_vd1_ins.fetch_add(vd1_n);
+
+			// One line at each power of two passed: a proof that the rewrite runs, and its size, in about 20 lines a boot
+			if (vd1_n && std::bit_width(vd1_was + vd1_n) != std::bit_width(vd1_was))
+			{
+				spu_log.notice("vanillad1: x550 spu: SPUGEN inserts by compare and select: %u so far", vd1_was + vd1_n);
+			}
 		}
 
 		if (m_test_state->use_empty())
