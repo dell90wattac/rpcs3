@@ -31,7 +31,8 @@ namespace vd1
 	X(SP70) X(SP74) \
 	X(SP81) \
 	X(SP85) X(SP86) \
-	X(SP87) X(SP88) X(SP89) X(SP90) X(SP91) X(SP92)
+	X(SP87) X(SP88) X(SP89) X(SP90) X(SP91) X(SP92) \
+	X(DLYPPU) X(DLYPPUT)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -63,7 +64,9 @@ namespace vd1
 	// graphics thread alone); boot-only words for the SPU recompiler (SPULLVMRecompiler.cpp vd1_x550), read once when the first program is
 	// compiled (the SPU objects are rebuilt at every boot): SP89 = SPUENT (the entry check remembered per thread: 1 use, 2 check), SP90 = SPUMASK (constant masks for stack-relative inserts),
 	// SP91 = SPUGEN (bits: 1 = SPU programs compiled without vzeroupper, 2 = variable inserts by compare and select), SP92 = SPURET (returns kept off the dispatcher).
-	// 152 of the 160 flags used: SP87 to SP92 are 146 to 151
+	// vanillad1: X550 (appended): DLYPPU = the game's own (PPU) threads run n % slower (lv2.cpp vd1_dlyppu: a busy-wait of n % of each
+	// stretch between two syscalls), DLYPPUT = only the thread 0x1000000 + k (0 = every one; set with DLYPPU=0 it only measures).
+	// 154 of the 160 flags used: SP87 to SP92 are 146 to 151, DLYPPU and DLYPPUT 152 and 153
 
 	enum class lf : u32
 	{
