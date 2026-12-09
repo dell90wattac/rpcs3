@@ -114,7 +114,10 @@ static bool vd1_spu_mirror_stats()
 // vanillad1 (X550 R1): the SPU recompiler's boot words (vd1_live.h SP89 to SP92). Read ONCE, at the first program compiled, from
 // the live block's boot values (VANILLAD1_LIVE_SET): a later live write changes nothing, so every program of a run is compiled
 // the same way. The SPU objects are not kept on disk (no llvm/ folder outside SPU Debug), so a boot word needs no cache key.
-//   SP89 = SPUENT: 1 = the entry function leaves the state test to the chunk it enters (every chunk's first block tests it).
+//   SP89 = SPUENT, the entry function: not 0 = it leaves the state test to the chunk it enters (every chunk's first block
+//          tests it), and a program over 64 bytes remembers its passed code check in the thread (spu_thread::vd1_ent_memo,
+//          SPUThread.h) and skips it while no emulator write touched its cells. 1 = use. 2 = check: the real check always
+//          runs, and vd1::g_spu_x550_stats counts the entries, the memo's "unchanged" and those the real check refused.
 //   SP90 = SPUMASK: 1 = an insertion mask (cbd / chd / cwd / cdd and the x forms) whose base register is $sp is a constant:
 //          the stack pointer is a multiple of 16 (stock code does this only in Giga's own functions). 2 = check: the stock
 //          code, and vd1::g_spu_x550_stats counts the masks made and those where $sp was not a multiple of 16 (must be 0).
@@ -123,12 +126,16 @@ struct vd1_x550_words
 	u32 ent, mask, inl, ret;
 };
 
+// vanillad1 (X550 R1a): a number per compiled program for the entry memo (never 0, never reused in a run)
+static atomic_t<u64> s_vd1_unit_id{0};
+
 static const vd1_x550_words& vd1_x550()
 {
 	static const vd1_x550_words s_w = []() -> vd1_x550_words
 	{
 		const vd1_x550_words w{vd1::live(vd1::lf::SP89), vd1::live(vd1::lf::SP90), vd1::live(vd1::lf::SP91), vd1::live(vd1::lf::SP92)};
 		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUINL (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
+		vd1::g_x550_ent = w.ent != 0; // the local store's writers count from here on (spu_thread::vd1_ls_written)
 		return w;
 	}();
 	return s_w;
@@ -1674,6 +1681,31 @@ public:
 		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), ptr), m_ir->getInt64(1)), ptr);
 	}
 
+	// vanillad1 (X550 R1a): the entry memo's helpers (called from compiled code)
+	static u64 vd1_esum_cells(spu_thread* _spu, u32 pc, u32 cells)
+	{
+		u64 sum = 0;
+
+		for (u32 i = 0, c = (pc & 0x3fffc) >> 12; i < cells; i++)
+		{
+			sum += _spu->vd1_ls_epoch1[(c + i) & 63];
+		}
+
+		return sum;
+	}
+
+	static void vd1_ls_written_c(spu_thread* _spu, u32 lsa, u32 size)
+	{
+		_spu->vd1_ls_written(lsa, size);
+	}
+
+	// One unlocked add of "value" (an i1 or an integer) on vd1::g_spu_x550_stats[index]: a diagnostic
+	void vd1_x550_count(u32 index, llvm::Value* value)
+	{
+		const auto ptr = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[index])), get_type<u64*>());
+		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), ptr), m_ir->CreateZExt(value, get_type<u64>())), ptr);
+	}
+
 	// vanillad1 (X550 R1c): may this insertion mask take $sp as a multiple of 16? Stock: only inside Giga's own functions.
 	// SP90=1: in every compiled program (not in the interpreter's handlers). SP90=2: no, and the mask is counted, with the
 	// cases where $sp's low four bits were not 0 (two unlocked adds a mask: a diagnostic, printed by the RSX thread).
@@ -1947,11 +1979,11 @@ public:
 		m_base_pc = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::pc));
 
 		// Emit state check
-		// vanillad1 (X550 R1a, SP89=1): not here. The chunk this function enters tests the state in its first block (every
+		// vanillad1 (X550 R1a, SP89 not 0): not here. The chunk this function enters tests the state in its first block (every
 		// chunk does when the block size is not Safe: "State check at the beginning of the chunk"), so this test is the first
 		// of two in a row; between them lie only the code check and the block counter. label_stop stays, unreached.
 		const auto pstate = spu_ptr(&spu_thread::state);
-		if (vd1_x550().ent == 1 && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+		if (vd1_x550().ent != 0 && g_cfg.core.spu_block_size != spu_block_size_type::safe)
 		{
 			m_ir->CreateBr(label_test);
 		}
@@ -1967,6 +1999,59 @@ public:
 		// Set block hash for profiling (if enabled)
 		if ((g_cfg.core.spu_prof || g_cfg.core.spu_debug) && g_cfg.core.spu_verification)
 			m_ir->CreateStore(m_ir->getInt64((m_hash_start & -65536)), spu_ptr(&spu_thread::block_hash));
+
+		// vanillad1 (X550 R1a): the entry check remembered (SPUThread.h vd1_ent_memo). A program over 64 bytes looks up
+		// {its id, the sum of the write counters of the cells it covers} in the thread's memo at its actual pc; a match means
+		// the code check below passed here before and no emulator write touched the program since. SP89=1: the check is
+		// skipped on a match. SP89=2: it always runs and the outcomes are counted. The cells: 256 bytes each for a program
+		// of up to 2 KiB, 4 KiB each above; one cell more than the size needs, because the actual pc's offset in a cell is
+		// not known here (the program is position independent). After a passed check the memo is (re)written.
+		const u32 vd1_ent = vd1_x550().ent;
+		const bool vd1_memo = vd1_ent != 0 && g_cfg.core.spu_verification && m_size > 64 && func.entry_point == func.lower_bound;
+		const u64 vd1_id = vd1_memo ? ++s_vd1_unit_id : 0;
+		const auto label_body2 = vd1_memo ? BasicBlock::Create(m_context, "", m_function) : label_body;
+		llvm::Value* vd1_hit = nullptr;
+		llvm::Value* vd1_esum = nullptr;
+		llvm::Value* vd1_slot = nullptr;
+
+		if (vd1_memo)
+		{
+			const bool fine = m_size <= 2048;
+			const u32 shift = fine ? 8 : 12;
+			const u32 mask = fine ? 1023 : 63;
+			const u32 cells = std::min<u32>(((m_size + (1u << shift) - 1) >> shift) + 1, mask + 1);
+			const u32 base = fine ? ::offset32(&spu_thread::vd1_ls_epoch0) : ::offset32(&spu_thread::vd1_ls_epoch1);
+			const auto pc64 = m_ir->CreateZExt(m_ir->CreateAnd(m_base_pc, m_ir->getInt32(0x3fffc)), get_type<u64>());
+
+			if (cells <= 9)
+			{
+				const auto first = m_ir->CreateLShr(pc64, shift);
+
+				for (u32 i = 0; i < cells; i++)
+				{
+					const auto idx = m_ir->CreateAnd(m_ir->CreateAdd(first, m_ir->getInt64(i)), m_ir->getInt64(mask));
+					const auto val = m_ir->CreateLoad(get_type<u64>(), _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(idx, 3), m_ir->getInt64(base))));
+					vd1_esum = vd1_esum ? m_ir->CreateAdd(vd1_esum, val) : val;
+				}
+			}
+			else
+			{
+				vd1_esum = call("spu_vd1_esum", &vd1_esum_cells, m_thread, m_base_pc, m_ir->getInt32(cells));
+			}
+
+			const auto slot = m_ir->CreateAnd(m_ir->CreateLShr(pc64, 2), m_ir->getInt64(4095));
+			vd1_slot = _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(slot, 4), m_ir->getInt64(::offset32(&spu_thread::vd1_ent_memo))));
+			const auto id_now = m_ir->CreateLoad(get_type<u64>(), vd1_slot);
+			const auto es_now = m_ir->CreateLoad(get_type<u64>(), _ptr(vd1_slot, 8));
+			vd1_hit = m_ir->CreateAnd(m_ir->CreateICmpEQ(id_now, m_ir->getInt64(vd1_id)), m_ir->CreateICmpEQ(es_now, vd1_esum));
+
+			if (vd1_ent == 1)
+			{
+				const auto label_check = BasicBlock::Create(m_context, "", m_function);
+				m_ir->CreateCondBr(vd1_hit, label_body2, label_check, m_md_likely);
+				m_ir->SetInsertPoint(label_check);
+			}
+		}
 
 		if (!g_cfg.core.spu_verification)
 		{
@@ -2622,6 +2707,22 @@ public:
 
 		// Increase block counter with statistics
 		m_ir->SetInsertPoint(label_body);
+
+		if (vd1_memo)
+		{
+			// vanillad1 (X550 R1a): the check passed: remember it, with the counters as read BEFORE the check
+			m_ir->CreateStore(m_ir->getInt64(vd1_id), vd1_slot);
+			m_ir->CreateStore(vd1_esum, _ptr(vd1_slot, 8));
+
+			if (vd1_ent != 1)
+			{
+				vd1_x550_count(2, m_ir->getInt64(1));
+				vd1_x550_count(3, vd1_hit);
+			}
+
+			m_ir->CreateBr(label_body2);
+			m_ir->SetInsertPoint(label_body2);
+		}
 		const auto pbcount = spu_ptr(&spu_thread::block_counter);
 		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
 
@@ -2653,6 +2754,12 @@ public:
 		m_ir->CreateRetVoid();
 
 		m_ir->SetInsertPoint(label_diff);
+
+		if (vd1_memo && vd1_ent != 1)
+		{
+			vd1_x550_count(2, m_ir->getInt64(1));
+			vd1_x550_count(4, vd1_hit); // vanillad1 (X550 R1a): the memo said "unchanged" and the code differs: must never count
+		}
 
 		if (g_cfg.core.spu_verification)
 		{
@@ -5715,6 +5822,12 @@ public:
 					call("spu_exec_mfc_cmd", &exec_mfc_cmd<false>, m_thread);
 					m_ir->CreateBr(next);
 					m_ir->SetInsertPoint(copy);
+
+					if ((cmd & MFC_GET_CMD) && vd1_x550().ent != 0)
+					{
+						// vanillad1 (X550 R1a): this GET writes the local store without do_dma_transfer: count its cells
+						call("spu_vd1_ls_written", &vd1_ls_written_c, m_thread, lsa.value, zext<u32>(size).eval(m_ir));
+					}
 
 					llvm::Type* vtype = get_type<u8[16]>();
 

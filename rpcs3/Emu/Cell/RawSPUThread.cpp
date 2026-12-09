@@ -156,7 +156,20 @@ bool spu_thread::read_reg(const u32 addr, u32& value)
 			if (cmd.size)
 			{
 				// Perform transfer immediately
+				// vanillad1 (X550 R1a): do_dma_transfer has no owner here; counted before and after (the caller is not this SPU)
+				const bool vd1_get = (cmd.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
+
+				if (vd1_get)
+				{
+					vd1_ls_written(cmd.lsa, cmd.size);
+				}
+
 				do_dma_transfer(nullptr, cmd, ls);
+
+				if (vd1_get)
+				{
+					vd1_ls_written(cmd.lsa, cmd.size);
+				}
 			}
 
 			if (cmd.cmd & MFC_START_MASK)

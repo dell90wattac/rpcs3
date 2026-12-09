@@ -1329,6 +1329,8 @@ void spu_thread::cpu_on_stop()
 
 void spu_thread::cpu_init()
 {
+	vd1_ent_memo.fill({}); // vanillad1 (X550 R1a): a (re)started thread remembers no entry check
+
 	std::memset(gpr.data(), 0, gpr.size() * sizeof(gpr[0]));
 	fpscr.Reset();
 
@@ -2089,6 +2091,23 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		return {dst, src};
 	}();
 
+	// vanillad1 (X550 R1a): a PUT into ANOTHER thread's local store is counted before the copy (below) and again when this
+	// function leaves, after the copy: the owner may read its counters between the two
+	struct vd1_wr_t
+	{
+		spu_thread* t = nullptr;
+		u32 lsa = 0;
+		u32 size = 0;
+
+		~vd1_wr_t()
+		{
+			if (t)
+			{
+				t->vd1_ls_written(lsa, size);
+			}
+		}
+	} vd1_wr;
+
 	// SPU Thread Group MMIO (LS and SNR) and RawSPU MMIO
 	if (_this && eal >= RAW_SPU_BASE_ADDR)
 	{
@@ -2111,9 +2130,18 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			}
 			else if ((eal - RAW_SPU_BASE_ADDR) % RAW_SPU_OFFSET + args.size - 1 < SPU_LS_SIZE) // LS access
 			{
+				if (!is_get)
+				{
+					// vanillad1 (X550 R1a): a PUT into a raw SPU's local store
+					vd1_wr.t = thread.get();
+					vd1_wr.lsa = (eal - RAW_SPU_BASE_ADDR) % RAW_SPU_OFFSET;
+					vd1_wr.size = args.size;
+					thread->vd1_ls_written(vd1_wr.lsa, args.size);
+				}
 			}
 			else if (u32 value; args.size == 4 && is_get && thread->read_reg(eal, value))
 			{
+				_this->vd1_ls_written(lsa, 4); // vanillad1 (X550 R1a)
 				_this->_ref<u32>(lsa) = value;
 				return;
 			}
@@ -2140,7 +2168,14 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				if (auto ptr = spu.ls + offset; is_get)
 					src = ptr;
 				else
+				{
 					dst = ptr;
+					// vanillad1 (X550 R1a): a PUT into another thread's local store
+					vd1_wr.t = &spu;
+					vd1_wr.lsa = offset;
+					vd1_wr.size = args.size;
+					spu.vd1_ls_written(offset, args.size);
+				}
 			}
 			else if (!is_get && args.size == 4 && (offset == SYS_SPU_THREAD_SNR1 || offset == SYS_SPU_THREAD_SNR2))
 			{
@@ -2162,6 +2197,11 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	if (_this)
 	{
 		_this->last_faddr = 0;
+
+		if (is_get)
+		{
+			_this->vd1_ls_written(lsa, args.size); // vanillad1 (X550 R1a): a GET lands in this thread's local store
+		}
 	}
 
 	// It is so rare that optimizations are not implemented (TODO)
@@ -3221,6 +3261,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 
 					u8* src = vm::_ptr<u8>(0);
 					u8* dst = this->ls + arg_lsa;
+					vd1_ls_written(arg_lsa, fetch_size * utils::align<u32>(s_size, 16)); // vanillad1 (X550 R1a): the list's batched GET
 
 					// Assume success, prepare the next elements
 					arg_lsa += fetch_size * utils::align<u32>(s_size, 16);
@@ -3500,6 +3541,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 		{
 			const u8* src = vm::_ptr<u8>(addr);
 			u8* dst = this->ls + arg_lsa + (addr & 0xf);
+			vd1_ls_written(arg_lsa + (addr & 0xf), size); // vanillad1 (X550 R1a): the list's inlined GET
 
 			switch (u32 _size = size)
 			{
@@ -7794,6 +7836,7 @@ namespace vd1_jq
 		}
 
 		// What the job's own yield leaves in the kernel context ("share the SPUs")
+		spu.vd1_ls_written(0x3e14, 4); // vanillad1 (X550 R1a)
 		spu._ref<u32>(0x3e14) = 1;
 
 		// The census (SP49) opened a job at the count's decrement: none runs
@@ -7859,6 +7902,8 @@ namespace vd1_jq
 				else
 				{
 					const u64 since = best->t_held;
+					spu.vd1_ls_written(l, 0x80); // vanillad1 (X550 R1a)
+					spu.vd1_ls_written(0x3e90, 4);
 					std::memcpy(spu._ptr<u8>(l), best->entry, 0x80);
 					spu._ref<u32>(0x3e90) = best->queue;
 					kind = best->kind;
@@ -9721,7 +9766,7 @@ bool spu_thread::process_mfc_cmd()
 			rtime = last_ftime;
 			raddr = last_faddr;
 			last_ftime = 0;
-			mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+			vd1_ls_written(ch_mfc_cmd.lsa & 0x3ff80, 128); /* vanillad1 (X550 R1a) */ mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
 
 			ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 			return true;
@@ -9750,7 +9795,7 @@ bool spu_thread::process_mfc_cmd()
 
 				if (this_time % 128 == 0 && cmp_rdata(rdata, data))
 				{
-					mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+					vd1_ls_written(ch_mfc_cmd.lsa & 0x3ff80, 128); /* vanillad1 (X550 R1a) */ mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
 					ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 
 					// Need to check twice for it to be accurate, the code is before and not after this check for:
@@ -10084,7 +10129,7 @@ bool spu_thread::process_mfc_cmd()
 
 		raddr = addr;
 		rtime = ntime;
-		mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+		vd1_ls_written(ch_mfc_cmd.lsa & 0x3ff80, 128); /* vanillad1 (X550 R1a) */ mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
 
 		ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 
@@ -12552,6 +12597,7 @@ void spu_thread::halt()
 void spu_thread::fast_call(u32 ls_addr)
 {
 	// LS:0x0: this is originally the entry point of the interrupt handler, but interrupts are not implemented
+	vd1_ls_written(0, 4); // vanillad1 (X550 R1a)
 	_ref<u32>(0) = 0x00000002; // STOP 2
 
 	auto old_pc = pc;

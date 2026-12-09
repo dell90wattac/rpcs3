@@ -61,7 +61,7 @@ namespace vd1
 	// vanillad1: X550 (appended; the Deck's rewrites, all default 0 = the code as before): SP87 = NSDSM, the shadow job (sdsm) in
 	// native code on the host (VK/vd1_sdsm_native.h: 1 use, 2 check against the SPUs), SP88 = its helper threads (0 = the
 	// graphics thread alone); boot-only words for the SPU recompiler (SPULLVMRecompiler.cpp vd1_x550), read once when the first program is
-	// compiled (the SPU objects are rebuilt at every boot): SP89 = SPUENT (the cheaper function entry), SP90 = SPUMASK (constant masks for stack-relative inserts),
+	// compiled (the SPU objects are rebuilt at every boot): SP89 = SPUENT (the entry check remembered per thread: 1 use, 2 check), SP90 = SPUMASK (constant masks for stack-relative inserts),
 	// SP91 = SPUINL (small leaf functions compiled into their callers), SP92 = SPURET (returns kept off the dispatcher).
 	// 152 of the 160 flags used: SP87 to SP92 are 146 to 151
 
@@ -93,8 +93,12 @@ namespace vd1
 
 	// vanillad1 (X550 R1): the SPU recompiler's check counters, added to by the LLVM code (unlocked: diagnostics), printed and
 	// emptied by the RSX thread every 10 s ("x550 spu 10s"): [0] insertion masks made on $sp under SP90=2, [1] those where
-	// $sp was not a multiple of 16; [2] to [7] are free for the next pieces
+	// $sp was not a multiple of 16; under SP89=2: [2] entries of programs that keep a memo, [3] those where the memo said
+	// "unchanged", [4] those where it said so and the real check failed (must be 0); [5] to [7] are free
 	extern u64 g_spu_x550_stats[8];
+
+	// vanillad1 (X550 R1a): SP89 was not 0 at the first SPU program compiled: spu_thread::vd1_ls_written counts (else it returns)
+	extern bool g_x550_ent;
 
 	// vanillad1 (X549 build 2): JQSW's sites (SP85; SPUThread.cpp vd1_swi and vd1_jq's sw_*). g_sw_on is this thread's flag, set at SPUOUT's marks
 	// only while SP85=1 (with SP70=1 and SP74=1), so a site costs one thread-local load and a predictable branch otherwise.

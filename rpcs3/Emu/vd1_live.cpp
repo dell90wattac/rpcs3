@@ -25,6 +25,7 @@ namespace vd1
 
 	u64 g_spu_mirror_stats[2]{}; // vanillad1 (X466.2): hits, misses
 	u64 g_spu_x550_stats[8]{}; // vanillad1 (X550 R1): the SPU recompiler's check counters (vd1_live.h)
+	bool g_x550_ent = false;   // vanillad1 (X550 R1a): the entry memo is in use (set once, before any program is compiled)
 
 	static const char* const s_names[]
 	{
