@@ -2016,34 +2016,34 @@ public:
 
 		if (vd1_memo)
 		{
-			const bool fine = m_size <= 2048;
-			const u32 shift = fine ? 8 : 12;
-			const u32 mask = fine ? 1023 : 63;
-			const u32 cells = std::min<u32>(((m_size + (1u << shift) - 1) >> shift) + 1, mask + 1);
-			const u32 base = fine ? ::offset32(&spu_thread::vd1_ls_epoch0) : ::offset32(&spu_thread::vd1_ls_epoch1);
-			const auto pc64 = m_ir->CreateZExt(m_ir->CreateAnd(m_base_pc, m_ir->getInt32(0x3fffc)), get_type<u64>());
+			const bool vd1_fine = m_size <= 2048;
+			const u32 vd1_shift = vd1_fine ? 8 : 12;
+			const u32 vd1_mask = vd1_fine ? 1023 : 63;
+			const u32 vd1_cells = std::min<u32>(((m_size + (1u << vd1_shift) - 1) >> vd1_shift) + 1, vd1_mask + 1);
+			const u32 vd1_base = vd1_fine ? ::offset32(&spu_thread::vd1_ls_epoch0) : ::offset32(&spu_thread::vd1_ls_epoch1);
+			const auto vd1_pc64 = m_ir->CreateZExt(m_ir->CreateAnd(m_base_pc, m_ir->getInt32(0x3fffc)), get_type<u64>());
 
-			if (cells <= 9)
+			if (vd1_cells <= 9)
 			{
-				const auto first = m_ir->CreateLShr(pc64, shift);
+				const auto vd1_first = m_ir->CreateLShr(vd1_pc64, vd1_shift);
 
-				for (u32 i = 0; i < cells; i++)
+				for (u32 i = 0; i < vd1_cells; i++)
 				{
-					const auto idx = m_ir->CreateAnd(m_ir->CreateAdd(first, m_ir->getInt64(i)), m_ir->getInt64(mask));
-					const auto val = m_ir->CreateLoad(get_type<u64>(), _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(idx, 3), m_ir->getInt64(base))));
-					vd1_esum = vd1_esum ? m_ir->CreateAdd(vd1_esum, val) : val;
+					const auto vd1_idx = m_ir->CreateAnd(m_ir->CreateAdd(vd1_first, m_ir->getInt64(i)), m_ir->getInt64(vd1_mask));
+					const auto vd1_val = m_ir->CreateLoad(get_type<u64>(), _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(vd1_idx, 3), m_ir->getInt64(vd1_base))));
+					vd1_esum = vd1_esum ? m_ir->CreateAdd(vd1_esum, vd1_val) : vd1_val;
 				}
 			}
 			else
 			{
-				vd1_esum = call("spu_vd1_esum", &vd1_esum_cells, m_thread, m_base_pc, m_ir->getInt32(cells));
+				vd1_esum = call("spu_vd1_esum", &vd1_esum_cells, m_thread, m_base_pc, m_ir->getInt32(vd1_cells));
 			}
 
-			const auto slot = m_ir->CreateAnd(m_ir->CreateLShr(pc64, 2), m_ir->getInt64(4095));
-			vd1_slot = _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(slot, 4), m_ir->getInt64(::offset32(&spu_thread::vd1_ent_memo))));
-			const auto id_now = m_ir->CreateLoad(get_type<u64>(), vd1_slot);
-			const auto es_now = m_ir->CreateLoad(get_type<u64>(), _ptr(vd1_slot, 8));
-			vd1_hit = m_ir->CreateAnd(m_ir->CreateICmpEQ(id_now, m_ir->getInt64(vd1_id)), m_ir->CreateICmpEQ(es_now, vd1_esum));
+			const auto vd1_slot_i = m_ir->CreateAnd(m_ir->CreateLShr(vd1_pc64, 2), m_ir->getInt64(4095));
+			vd1_slot = _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(vd1_slot_i, 4), m_ir->getInt64(::offset32(&spu_thread::vd1_ent_memo))));
+			const auto vd1_id_now = m_ir->CreateLoad(get_type<u64>(), vd1_slot);
+			const auto vd1_es_now = m_ir->CreateLoad(get_type<u64>(), _ptr(vd1_slot, 8));
+			vd1_hit = m_ir->CreateAnd(m_ir->CreateICmpEQ(vd1_id_now, m_ir->getInt64(vd1_id)), m_ir->CreateICmpEQ(vd1_es_now, vd1_esum));
 
 			if (vd1_ent == 1)
 			{
