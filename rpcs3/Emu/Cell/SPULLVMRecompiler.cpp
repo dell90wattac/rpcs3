@@ -2771,10 +2771,16 @@ public:
 		if (vd1_memo)
 		{
 			// vanillad1 (X550 R1a): the check passed: remember it, with the counters as read BEFORE the check
-			m_ir->CreateStore(m_ir->getInt64(vd1_id), vd1_slot);
-			m_ir->CreateStore(vd1_esum, _ptr(vd1_slot, u32{8}));
+			// SP89=3 and 4 split the check mode, to find what in it crashes the compile-stress test (SP89=2: 3 crashes in 4
+			// storms on j1 and j1b; SP89=1 0 in 4; SP90=2, hotter counters, 0 in 2): 3 = the check mode without its
+			// counters (the memo read and stored, the real check always run); 4 = its counters without the memo's stores.
+			if (vd1_ent != 4)
+			{
+				m_ir->CreateStore(m_ir->getInt64(vd1_id), vd1_slot);
+				m_ir->CreateStore(vd1_esum, _ptr(vd1_slot, u32{8}));
+			}
 
-			if (vd1_ent != 1)
+			if (vd1_ent == 2 || vd1_ent == 4)
 			{
 				vd1_x550_count(2, m_ir->getInt64(1));
 				vd1_x550_count(3, vd1_hit);
@@ -2815,7 +2821,7 @@ public:
 
 		m_ir->SetInsertPoint(label_diff);
 
-		if (vd1_memo && vd1_ent != 1)
+		if (vd1_memo && (vd1_ent == 2 || vd1_ent == 4))
 		{
 			vd1_x550_count(2, m_ir->getInt64(1));
 			vd1_x550_count(4, vd1_hit); // vanillad1 (X550 R1a): the memo said "unchanged" and the code differs: must never count
