@@ -134,7 +134,7 @@ static const vd1_x550_words& vd1_x550()
 	static const vd1_x550_words s_w = []() -> vd1_x550_words
 	{
 		const vd1_x550_words w{vd1::live(vd1::lf::SP89), vd1::live(vd1::lf::SP90), vd1::live(vd1::lf::SP91), vd1::live(vd1::lf::SP92)};
-		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUINL (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
+		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUVZU (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
 		vd1::g_x550_ent = w.ent != 0; // the local store's writers count from here on (spu_thread::vd1_ls_written)
 		return w;
 	}();
@@ -144,7 +144,10 @@ static const vd1_x550_words& vd1_x550()
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
 	// JIT Instance
-	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
+	// vanillad1 (X550): SP91 = SPUVZU, a boot word: 1 = the SPU programs are compiled without LLVM's vzeroupper (jit_compiler
+	// flag 0x4). On the Deck (Zen 2) a quarter to a half of a hot entry function's samples sat on the jump right after the
+	// vzeroupper LLVM puts before the tail call into the chunk (order 002's profile). The gateways keep their own.
+	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), vd1_x550().inl == 1 ? 0x4u : 0u};
 
 	// Interpreter table size power
 	const u8 m_interp_magn;

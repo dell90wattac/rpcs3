@@ -733,6 +733,16 @@ jit_compiler::jit_compiler(const std::unordered_map<std::string, u64>& _link, st
 
 	std::vector<std::string> attributes;
 
+#if defined(ARCH_X64)
+	// vanillad1 (X550, SP91 = SPUVZU): flags & 0x4 = this JIT's code is made without LLVM's vzeroupper insertion (the
+	// subtarget feature "vzeroupper" off). Only the SPU recompiler passes it, and only when its boot word says so.
+	if (flags & 0x4)
+	{
+		attributes.push_back("-vzeroupper");
+		jit_log.notice("vanillad1: x550 jit: built with -vzeroupper (flags 0x%x)", flags);
+	}
+#endif
+
 #if defined(ARCH_ARM64)
 	if (utils::has_sha3())
 		attributes.push_back("+sha3");

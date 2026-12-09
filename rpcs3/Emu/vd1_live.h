@@ -62,7 +62,7 @@ namespace vd1
 	// native code on the host (VK/vd1_sdsm_native.h: 1 use, 2 check against the SPUs), SP88 = its helper threads (0 = the
 	// graphics thread alone); boot-only words for the SPU recompiler (SPULLVMRecompiler.cpp vd1_x550), read once when the first program is
 	// compiled (the SPU objects are rebuilt at every boot): SP89 = SPUENT (the entry check remembered per thread: 1 use, 2 check), SP90 = SPUMASK (constant masks for stack-relative inserts),
-	// SP91 = SPUINL (small leaf functions compiled into their callers), SP92 = SPURET (returns kept off the dispatcher).
+	// SP91 = SPUVZU (1 = SPU programs compiled without vzeroupper; was reserved as SPUINL), SP92 = SPURET (returns kept off the dispatcher).
 	// 152 of the 160 flags used: SP87 to SP92 are 146 to 151
 
 	enum class lf : u32
