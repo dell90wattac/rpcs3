@@ -24,6 +24,7 @@ namespace vd1
 	constinit volatile u32* g_live = s_storage;
 
 	u64 g_spu_mirror_stats[2]{}; // vanillad1 (X466.2): hits, misses
+	u64 g_spu_x550_stats[8]{}; // vanillad1 (X550 R1): the SPU recompiler's check counters (vd1_live.h)
 
 	static const char* const s_names[]
 	{

@@ -4000,6 +4000,12 @@ namespace rsx
 				{
 					rsx_log.notice("vanillad1: spu mirror 10s hits=%u misses=%u", hits, misses);
 				}
+
+				// vanillad1 (X550 R1): the SPU recompiler's check counters (SP90=2: the insertion masks on $sp)
+				if (const u64 masks = std::exchange(vd1::g_spu_x550_stats[0], 0), unal = std::exchange(vd1::g_spu_x550_stats[1], 0); masks | unal)
+				{
+					rsx_log.notice("vanillad1: x550 spu 10s: SPUMASK check: masks on $sp %u, $sp not a multiple of 16 %u", masks, unal);
+				}
 			}
 		}
 

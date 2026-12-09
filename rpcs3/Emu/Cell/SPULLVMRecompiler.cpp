@@ -111,6 +111,29 @@ static bool vd1_spu_mirror_stats()
 	return s_on;
 }
 
+// vanillad1 (X550 R1): the SPU recompiler's boot words (vd1_live.h SP89 to SP92). Read ONCE, at the first program compiled, from
+// the live block's boot values (VANILLAD1_LIVE_SET): a later live write changes nothing, so every program of a run is compiled
+// the same way. The SPU objects are not kept on disk (no llvm/ folder outside SPU Debug), so a boot word needs no cache key.
+//   SP89 = SPUENT: 1 = the entry function leaves the state test to the chunk it enters (every chunk's first block tests it).
+//   SP90 = SPUMASK: 1 = an insertion mask (cbd / chd / cwd / cdd and the x forms) whose base register is $sp is a constant:
+//          the stack pointer is a multiple of 16 (stock code does this only in Giga's own functions). 2 = check: the stock
+//          code, and vd1::g_spu_x550_stats counts the masks made and those where $sp was not a multiple of 16 (must be 0).
+struct vd1_x550_words
+{
+	u32 ent, mask, inl, ret;
+};
+
+static const vd1_x550_words& vd1_x550()
+{
+	static const vd1_x550_words s_w = []() -> vd1_x550_words
+	{
+		const vd1_x550_words w{vd1::live(vd1::lf::SP89), vd1::live(vd1::lf::SP90), vd1::live(vd1::lf::SP91), vd1::live(vd1::lf::SP92)};
+		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUINL (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
+		return w;
+	}();
+	return s_w;
+}
+
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
 	// JIT Instance
@@ -1641,6 +1664,7 @@ public:
 		, m_interp_magn(interp_magn)
 	{
 		vd1_spu_mirror(); // vanillad1 (X466.2): read (and logged) before anything is compiled
+		vd1_x550(); // vanillad1 (X550 R1): the boot words, read (and logged) before anything is compiled
 	}
 
 	// vanillad1 (X466.2): one add on a counter of vd1::g_spu_mirror_stats (unlocked: a diagnostic)
@@ -1648,6 +1672,42 @@ public:
 	{
 		const auto ptr = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_mirror_stats[index])), get_type<u64*>());
 		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), ptr), m_ir->getInt64(1)), ptr);
+	}
+
+	// vanillad1 (X550 R1c): may this insertion mask take $sp as a multiple of 16? Stock: only inside Giga's own functions.
+	// SP90=1: in every compiled program (not in the interpreter's handlers). SP90=2: no, and the mask is counted, with the
+	// cases where $sp's low four bits were not 0 (two unlocked adds a mask: a diagnostic, printed by the RSX thread).
+	bool vd1_sp_aligned(spu_opcode_t op)
+	{
+		if (op.ra != s_reg_sp)
+		{
+			return false;
+		}
+
+		if (m_finfo && m_finfo->fn)
+		{
+			return true;
+		}
+
+		if (m_interp_magn)
+		{
+			return false;
+		}
+
+		const u32 mode = vd1_x550().mask;
+
+		if (mode == 2)
+		{
+			const auto sp = eval(get_scalar(get_vr(op.ra))).value;
+			const auto bad = m_ir->CreateZExt(m_ir->CreateICmpNE(m_ir->CreateAnd(sp, m_ir->getInt32(0xf)), m_ir->getInt32(0)), get_type<u64>());
+			const auto p0 = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[0])), get_type<u64*>());
+			const auto p1 = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[1])), get_type<u64*>());
+			m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), p0), m_ir->getInt64(1)), p0);
+			m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), p1), bad), p1);
+			return false;
+		}
+
+		return mode == 1;
 	}
 
 	// vanillad1 (X466.2): the interpreter (spu_fast) side of VANILLAD1_SPU_MIRROR=1 / 3: drop the entry at the current sp
@@ -1887,8 +1947,18 @@ public:
 		m_base_pc = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::pc));
 
 		// Emit state check
+		// vanillad1 (X550 R1a, SP89=1): not here. The chunk this function enters tests the state in its first block (every
+		// chunk does when the block size is not Safe: "State check at the beginning of the chunk"), so this test is the first
+		// of two in a row; between them lie only the code check and the block counter. label_stop stays, unreached.
 		const auto pstate = spu_ptr(&spu_thread::state);
-		m_ir->CreateCondBr(m_ir->CreateICmpNE(spu_context_attr(m_ir->CreateLoad(get_type<u32>(), pstate)), m_ir->getInt32(0)), label_stop, label_test, m_md_unlikely);
+		if (vd1_x550().ent == 1 && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+		{
+			m_ir->CreateBr(label_test);
+		}
+		else
+		{
+			m_ir->CreateCondBr(m_ir->CreateICmpNE(spu_context_attr(m_ir->CreateLoad(get_type<u32>(), pstate)), m_ir->getInt32(0)), label_stop, label_test, m_md_unlikely);
+		}
 
 		// Emit code check
 		u32 check_iterations = 0;
@@ -6727,7 +6797,7 @@ public:
 
 	void CBX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// Optimization with aligned stack assumption. Strange because SPU code could use CBD instead, but encountered in wild.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~get_scalar(get_vr(op.rb)) & 0xf));
@@ -6740,7 +6810,7 @@ public:
 
 	void CHX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~get_scalar(get_vr(op.rb)) >> 1 & 0x7));
@@ -6753,7 +6823,7 @@ public:
 
 	void CWX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~get_scalar(get_vr(op.rb)) >> 2 & 0x3));
@@ -6766,7 +6836,7 @@ public:
 
 	void CDX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~get_scalar(get_vr(op.rb)) >> 3 & 0x1));
@@ -6963,7 +7033,7 @@ public:
 
 	void CBD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// Known constant with aligned stack assumption (optimization).
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~get_imm<u32>(op.i7) & 0xf));
@@ -6976,7 +7046,7 @@ public:
 
 	void CHD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~get_imm<u32>(op.i7) >> 1 & 0x7));
@@ -6989,7 +7059,7 @@ public:
 
 	void CWD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~get_imm<u32>(op.i7) >> 2 & 0x3));
@@ -7002,7 +7072,7 @@ public:
 
 	void CDD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~get_imm<u32>(op.i7) >> 3 & 0x1));
