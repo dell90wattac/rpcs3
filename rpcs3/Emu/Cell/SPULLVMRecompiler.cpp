@@ -2042,7 +2042,7 @@ public:
 			const auto vd1_slot_i = m_ir->CreateAnd(m_ir->CreateLShr(vd1_pc64, 2), m_ir->getInt64(4095));
 			vd1_slot = _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(vd1_slot_i, 4), m_ir->getInt64(::offset32(&spu_thread::vd1_ent_memo))));
 			const auto vd1_id_now = m_ir->CreateLoad(get_type<u64>(), vd1_slot);
-			const auto vd1_es_now = m_ir->CreateLoad(get_type<u64>(), _ptr(vd1_slot, 8));
+			const auto vd1_es_now = m_ir->CreateLoad(get_type<u64>(), _ptr(vd1_slot, u32{8}));
 			vd1_hit = m_ir->CreateAnd(m_ir->CreateICmpEQ(vd1_id_now, m_ir->getInt64(vd1_id)), m_ir->CreateICmpEQ(vd1_es_now, vd1_esum));
 
 			if (vd1_ent == 1)
@@ -2712,7 +2712,7 @@ public:
 		{
 			// vanillad1 (X550 R1a): the check passed: remember it, with the counters as read BEFORE the check
 			m_ir->CreateStore(m_ir->getInt64(vd1_id), vd1_slot);
-			m_ir->CreateStore(vd1_esum, _ptr(vd1_slot, 8));
+			m_ir->CreateStore(vd1_esum, _ptr(vd1_slot, u32{8}));
 
 			if (vd1_ent != 1)
 			{
