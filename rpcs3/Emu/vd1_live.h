@@ -92,7 +92,7 @@ namespace vd1
 	}
 
 	// vanillad1 (X466.2): the SPU return shortcut's lookups, counted by the LLVM code under VANILLAD1_SPU_MIRROR_STATS=1
-	extern u64 g_spu_mirror_stats[2]; // hits, misses
+	extern u64 g_spu_mirror_stats[8]; // hits, misses; the rest fills its cache line
 
 	// vanillad1 (X550 R1): the SPU recompiler's check counters, added to by the LLVM code (unlocked: diagnostics), printed and
 	// emptied by the RSX thread every 10 s ("x550 spu 10s"): [0] insertion masks made on $sp under SP90=2, [1] those where
