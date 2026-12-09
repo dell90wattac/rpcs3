@@ -517,6 +517,7 @@ VKGSRender::VKGSRender(utils::serial* ar) noexcept : GSRender(ar)
 	{ // vanillad1: sdsm on the GPU (X301.2): VANILLAD1_GPU_SDSM set = the label and self-jump hooks call the backend
 		const char* env = std::getenv("VANILLAD1_GPU_SDSM");
 		m_vd1_sdsm_on = env && *env && std::strcmp(env, "0") != 0 && std::strcmp(env, "off") != 0;
+		vd1_nsdsm_boot(); // vanillad1 (X550 R2): live SP87 set at boot arms the same two hooks; the boot line
 	}
 
 	//Occlusion
@@ -6838,7 +6839,39 @@ void VKGSRender::vd1_gpu_light_ready(u32 ea)
 // first two mismatches dumped to <config>/vd1_sdsm_<n>.bin (re/notes/X301.2/sdsmdump.py); 1 / on = the swap.
 // Live switch SDSMSPU (vd1_live.h, tools/live.py): 1 = mode 1 leaves each frame to the SPUs (the A/B on one boot).
 // <config>/vd1_gpu_sdsm.glsl replaces the built-in shader with no rebuild. A frame that fails a check stays on the SPUs.
+//
+// vanillad1 (X550 R2): the shadow job in native code (vd1_sdsm_native.h), the third form: the same job on host threads,
+// so no SPU touches the depth picture and this thread waits for nothing. Live SP87: 0 = off (the code above and below as
+// it was), 1 = native, 2 = check (the SPUs do the frame, native code runs on a copy and every output word is compared at
+// the release). Live SP88 = helper threads (0 = this thread does all of it at the self-jump; 1 to 4). The hooks are the
+// card's two; they are armed at boot (SP87 non-zero in VANILLAD1_LIVE_SET, or VANILLAD1_GPU_SDSM set). The card's modes
+// that record its pass (probe, shadow, check, 1) keep the frame when both are set; with none or stats, SP87 takes it.
+// - The label (vd1_nsdsm_label): the card's refusals; the six SPU instances retired the card's way (vd1_sd_retire_spus);
+//   the depth copy brought into guest memory by the stock CPU-read flush on this thread (SDPRE's call: afterwards its
+//   section is discarded and its pages open, bar the pages it shares with its neighbours); the frame published as tiles.
+// - The work: helpers and, at the self-jump, this thread take tiles. The linear depth goes in place through the always-open
+//   view (vm::g_sudo_addr): no fault, no texture cache lock. half_a / half_b / quarter go to host buffers.
+// - The self-jump (vd1_nsdsm_finish): the last tiles, the card's finaliser, then the guest writes in the card's order and
+//   by the card's guarded write (vd1_sd_guest_write: a cached section over a small surface, a result or a subroutine
+//   faults on this thread and is invalidated as if an SPU had written it); the wait block's 128 zero bytes last.
+// - What a fault would have told about the linear depth is told here: the samplers are marked for a new lookup, the
+//   temporary copies of the surface are dropped, and the depth surface's RCB record is cleared so its next consuming
+//   read reloads it from guest memory (the SPUs' own path relies on the record's hash having changed).
 #include "vd1_sdsm_final.h"
+#include "vd1_sdsm_native.h"
+#include "util/sysinfo.hpp"
+
+// One frame of the native job and its pool (VKGSRender.h holds it by pointer; made at the first native frame)
+struct VKGSRender::vd1_nsd_t
+{
+	vd1_nsdsm::pool_t pool;
+	u32 state = 0;               // 0 none, 1 a native frame in flight (finished at the self-jump), 2 a check frame (the SPUs' job)
+	u32 z_ea = 0, w = 0, h = 0;
+	std::array<u8, 0x2b0> P{};   // the slot as it was at the label
+	std::vector<u8> ha, hb, q;   // the small surfaces, guest order: written to the guest at the finish
+	std::vector<u8> in, lin;     // check: the depth at the label, the native linear depth
+	u32 check_n = 0;
+};
 
 namespace vk
 {
@@ -7007,19 +7040,89 @@ namespace
 		rsx::mm_flush(ranges);
 		std::memcpy(dst, src, len);
 	}
+
+	// vanillad1 (X550 R2): the six SPU instances retired, one way for the card's pass and the native job: they find no tile
+	// (the counter at the last one) and no finaliser's claim, and exit (the label has not landed yet). False = an instance
+	// already took a tile: nothing is written, the frame stays the SPUs'.
+	bool vd1_sd_retire_spus(u32 tile_ea, u32 claim_ea, u32 w, u32 h)
+	{
+		{
+			rsx::reservation_lock<true> lock(tile_ea, 4);
+			auto& tile = *vm::get_super_ptr<be_t<u32>>(tile_ea);
+			if (tile != 0xffffffffu)
+			{
+				return false;
+			}
+			tile = (w / 32u) * (h / 24u) - 1u;
+			rsx::thread::vd1_hook_note_write(tile_ea, 4); // vanillad1: X548.3 T2 review I2
+		}
+		{
+			rsx::reservation_lock<true> lock(claim_ea, 4);
+			*vm::get_super_ptr<be_t<u32>>(claim_ea) = 0u;
+			rsx::thread::vd1_hook_note_write(claim_ea, 4); // vanillad1: X548.3 T2 review I2
+		}
+		return true;
+	}
+
+	// vanillad1 (X550 R2): the native job's counters, one line every 10 s while SP87 is on
+	struct vd1_nsd_counters
+	{
+		u32 frames = 0, ran = 0, late = 0, guard = 0;
+		u32 d_card = 0, d_slot = 0, d_unfilled = 0, d_abort = 0, d_taken = 0, d_shape = 0;
+		u64 label_us = 0, finish_us = 0, finish_max = 0, wait_spins = 0;
+		u32 checks = 0, check_late = 0, sweeps = 0, sweep_guard = 0;
+		u64 dz = 0, dha = 0, dhb = 0, dq = 0, dbox = 0, dres = 0, dsub = 0;   // differing words per output (check)
+		u32 uz = 0, uhb = 0, ubox = 0, ures = 0, usub = 0;                     // the largest difference in the last place
+		u64 last_ms = 0;
+	} s_vd1_nsd;
+
+	void vd1_nsd_tick(vd1_nsdsm::pool_t* pool)
+	{
+		const u64 now = get_system_time() / 1000;
+		auto& n = s_vd1_nsd;
+		if (!n.last_ms)
+		{
+			n.last_ms = now;
+			return;
+		}
+		if (now - n.last_ms < 10000)
+		{
+			return;
+		}
+		const u32 t_rsx = pool ? pool->tiles_owner.exchange(0) : 0u, t_helper = pool ? pool->tiles_helper.exchange(0) : 0u;
+		const u32 did = std::max<u32>(n.ran + n.checks, 1);
+		rsx_log.notice("vanillad1: nsdsm 10s: frames=%u ran=%u declined=%u (card=%u slot=%u unfilled=%u abort=%u taken=%u shape=%u) helpers=%u tiles rsx=%u helper=%u "
+			"us label=%.1f us selfjump=%.1f check: frames=%u diff words z=%llu ha=%llu hb=%llu q=%llu box=%llu res=%llu sub=%llu; "
+			"largest last-place difference z=%u hb=%u box=%u res=%u sub=%u; late=%u (check %u) guard=%u selfjump max=%llu us, waited on helpers %llu spins; "
+			"check sweeps=%u guarded inner pages=%u",
+			n.frames, n.ran, n.d_card + n.d_slot + n.d_unfilled + n.d_abort + n.d_taken + n.d_shape,
+			n.d_card, n.d_slot, n.d_unfilled, n.d_abort, n.d_taken, n.d_shape,
+			std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers), t_rsx, t_helper,
+			static_cast<double>(n.label_us) / did, static_cast<double>(n.finish_us) / did,
+			n.checks, n.dz, n.dha, n.dhb, n.dq, n.dbox, n.dres, n.dsub, n.uz, n.uhb, n.ubox, n.ures, n.usub,
+			n.late, n.check_late, n.guard, n.finish_max, n.wait_spins, n.sweeps, n.sweep_guard);
+		n = {};
+		n.last_ms = now;
+	}
 }
 
 void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 {
 	const vd1_sd_mode mode = vd1_sd_get_mode();
-	if (mode == sd_off || ea != vd1_sd_be32(vd1_sd_ctx + 0x81c))
+	// vanillad1 (X550 R2): live SP87 (the native job), and a native frame still in flight whatever the switch says now
+	const u32 nsd_mode = vd1::live(vd1::lf::SP87);
+	const bool nsd_pending = m_vd1_nsd && m_vd1_nsd->state;
+	if ((mode == sd_off && !nsd_mode && !nsd_pending) || ea != vd1_sd_be32(vd1_sd_ctx + 0x81c))
 	{
 		return;
 	}
 
 	auto& c = s_vd1_sd;
 	c.labels++;
-	vd1_sd_tick(int_flip_index);
+	if (mode != sd_off) // vanillad1 (X550 R2): the card's line only with a card mode (the hooks may be armed by SP87 alone)
+	{
+		vd1_sd_tick(int_flip_index);
+	}
 
 	// A frame whose self-jump never came (no cascades): finish it first, so its block and outputs are never left behind
 	if (m_vd1_sd.state == 1)
@@ -7028,6 +7131,18 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 		vd1_sdsm_retire(true);
 	}
 	m_vd1_sd.state = 0;
+	if (nsd_pending) [[unlikely]] // vanillad1 (X550 R2): the same for a native frame; a check frame is dropped
+	{
+		if (m_vd1_nsd->state == 1)
+		{
+			vd1_nsdsm_finish(true);
+		}
+		else
+		{
+			s_vd1_nsd.check_late++;
+		}
+		m_vd1_nsd->state = 0;
+	}
 
 	// The slot: the one this label starts (P[0] = this sync word, P[4] = the sequence written)
 	u32 P = 0;
@@ -7043,6 +7158,11 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	if (!P)
 	{
 		c.slot++;
+		if (nsd_mode) [[unlikely]] // vanillad1 (X550 R2)
+		{
+			s_vd1_nsd.frames++;
+			s_vd1_nsd.d_slot++;
+		}
 		return;
 	}
 
@@ -7052,6 +7172,17 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	m_vd1_sd.wait_ea = wait_ea;   // the stats time the SPUs' frames too
 	m_vd1_sdsm_wait_ea = wait_ea; // vanillad1: X548.1 instruments: FRAME / RSXWAIT book the FIFO's spin there as sdsm's
 	m_vd1_sd.state = 2;
+
+	// vanillad1 (X550 R2): the native job takes the frame (SP87=1: nothing below applies, no SPU reads the depth copy) or
+	// shadows it (SP87=2: the SPUs' frame goes on below as it would without the switch)
+	if (nsd_mode && vd1_nsdsm_label(P, nsd_mode)) [[unlikely]]
+	{
+		return;
+	}
+	if (mode == sd_off) // the hooks armed by SP87 alone: a frame native code left is the SPUs', as with the hooks off
+	{
+		return;
+	}
 
 	// vanillad1: X527 SDPRE (live, with the SPUs doing the job: VANILLAD1_GPU_SDSM=stats): the six SPU instances read the depth
 	// copy (z_ea) the moment this word lands, while its GPU copy and readback still sit in this thread's command buffer, so
@@ -7183,24 +7314,11 @@ void VKGSRender::vd1_sdsm_label(u32 ea, u32 value)
 	const bool swap = (mode == sd_on);
 
 	// The swap: the six SPU instances find no tile and no finaliser's claim, and exit (the label has not landed yet)
-	if (swap)
+	// vanillad1 (X550 R2): the same statements, now in vd1_sd_retire_spus (the native job retires them the same way)
+	if (swap && !vd1_sd_retire_spus(tile_ea, claim_ea, w, h))
 	{
-		{
-			rsx::reservation_lock<true> lock(tile_ea, 4);
-			auto& tile = *vm::get_super_ptr<be_t<u32>>(tile_ea);
-			if (tile != 0xffffffffu)
-			{
-				c.taken++;
-				return;
-			}
-			tile = (w / 32u) * (h / 24u) - 1u;
-			vd1_hook_note_write(tile_ea, 4); // vanillad1: X548.3 T2 review I2
-		}
-		{
-			rsx::reservation_lock<true> lock(claim_ea, 4);
-			*vm::get_super_ptr<be_t<u32>>(claim_ea) = 0u;
-			vd1_hook_note_write(claim_ea, 4); // vanillad1: X548.3 T2 review I2
-		}
+		c.taken++;
+		return;
 	}
 
 	// The work buffer (words): input, linear depth, half_a, half_b, quarter, bounds (12), constants (8), P (172)
@@ -7405,7 +7523,10 @@ bool VKGSRender::vd1_hook_writes(u32 ea, u32 value, vd1_hook_writes_t& out) cons
 		return true;
 	}
 
-	if (!m_vd1_sdsm_on || vd1_sd_get_mode() == sd_off || ea != vd1_sd_be32(vd1_sd_ctx + 0x81c))
+	// vanillad1 (X550 R2): the native job's label writes too (the depth copy's write-back, the counters, a late frame's
+	// outputs): with SP87 on, or a native frame in flight, sdsm's label is as unknowable as with a card mode
+	const bool vd1_nsd = vd1::live(vd1::lf::SP87) || (m_vd1_nsd && m_vd1_nsd->state);
+	if (!m_vd1_sdsm_on || (vd1_sd_get_mode() == sd_off && !vd1_nsd) || ea != vd1_sd_be32(vd1_sd_ctx + 0x81c))
 	{
 		return true;
 	}
@@ -7429,6 +7550,21 @@ void VKGSRender::vd1_sdsm_selfjump(u32 ea, bool spinning)
 		m_vd1_sd_spin_t0 = now;
 	}
 	m_vd1_sd_spin_last = now;
+
+	// vanillad1 (X550 R2): a native frame is finished here (this thread takes the tiles that are left, writes the results
+	// and zeroes the block: it goes on at once); a check frame is compared when the SPUs release the block
+	if (m_vd1_nsd && m_vd1_nsd->state) [[unlikely]]
+	{
+		if (m_vd1_nsd->state == 1 && spinning)
+		{
+			vd1_nsdsm_finish(false);
+			spinning = false;
+		}
+		else if (m_vd1_nsd->state == 2 && !spinning)
+		{
+			vd1_nsdsm_check();
+		}
+	}
 
 	if (pd.state == 1 && pd.mode == sd_on && spinning)
 	{
@@ -7609,4 +7745,344 @@ void VKGSRender::vd1_sdsm_retire(bool late)
 		}
 	}
 	m_vd1_sd_readback->unmap();
+}
+
+// vanillad1 (X550 R2): the shadow job in native code (the comment above "vd1_sdsm_final.h"; vd1_sdsm_native.h) ----------
+
+// The constructor's call: live SP87 non-zero at boot arms the label and self-jump hooks (the card's flag); the boot line
+void VKGSRender::vd1_nsdsm_boot()
+{
+	const u32 mode = vd1::live(vd1::lf::SP87);
+	const u32 helpers = std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers);
+	const bool avx2 = utils::has_avx2() && utils::has_fma3();
+	const vd1_sd_mode card = vd1_sd_get_mode();
+	if (mode)
+	{
+		m_vd1_sdsm_on = true;
+	}
+	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
+		mode, helpers, avx2 ? 1u : 0u, avx2 ? "AVX2 + FMA" : "scalar: the same words, slowly",
+		m_vd1_sdsm_on ? "armed" : "not armed: SP87 set later does nothing on this boot",
+		card > sd_stats ? "; VANILLAD1_GPU_SDSM's pass keeps the frame while it is set" : "");
+}
+
+// The label, SP87 on. True = native code took the frame (SP87=1): the SPU instances are retired, the depth copy is in
+// guest memory and the tiles are published. False = the frame is the SPUs': declined, or a check frame (SP87=2: the copy
+// is in guest memory all the same, and native code works on a snapshot of it taken here, before the label lands and so
+// before an instance can start).
+bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
+{
+	auto& n = s_vd1_nsd;
+	n.frames++;
+	vd1_nsd_tick(m_vd1_nsd ? &m_vd1_nsd->pool : nullptr);
+
+	if (vd1_sd_get_mode() > sd_stats)
+	{
+		n.d_card++;   // the card's pass is recorded on this frame (probe, shadow, check, 1): it keeps the frame
+		return false;
+	}
+
+	const u32 z_ea = vd1_sd_be32(P + 0x08), w = vd1_sd_be32(P + 0x260), h = vd1_sd_be32(P + 0x264);
+	const u32 tile_ea = vd1_sd_be32(P + 0x248), abort_ea = vd1_sd_be32(P + 0x24c), claim_ea = vd1_sd_be32(P + 0x254);
+	const u32 wait_ea = vd1_sd_be32(P + 0x25c);
+
+	// The card's refusals
+	if (!vd1_nsdsm::size_ok(w, h) || !wait_ea || !tile_ea || !claim_ea ||
+		vd1_sd_be32(tile_ea) != 0xffffffffu || vd1_sd_be32(claim_ea) != 0xffffffffu)
+	{
+		n.d_unfilled++;
+		return false;
+	}
+	if (abort_ea && vd1_sd_be32(abort_ea) != 0)
+	{
+		n.d_abort++;
+		return false;
+	}
+
+	// Native code's own: every output has an address (the SPU job skips work without half_a or quarter: that form is not
+	// written here), the "light sample" records pass is off (its enable byte has no writer at retail; not written here),
+	// and the depth and the three surfaces are mapped
+	const u32 npx = w * h;
+	bool shape = z_ea && vd1_sd_be32(P + 0x268) && vd1_sd_be32(P + 0x26c) && vd1_sd_be32(P + 0x270) && vd1_sd_be32(P + 0x258) &&
+		!*vm::get_super_ptr<u8>(P + 0x290);
+	for (u32 i = 0; i < 3; i++)
+	{
+		shape = shape && vd1_sd_be32(P + 0x0c + 4 * i) && vd1_sd_be32(P + 0x18 + 4 * i);
+	}
+	shape = shape && vm::check_addr(z_ea, vm::page_readable | vm::page_writable, npx * 4) &&
+		vm::check_addr(vd1_sd_be32(P + 0x268), vm::page_readable | vm::page_writable, npx) &&
+		vm::check_addr(vd1_sd_be32(P + 0x26c), vm::page_readable | vm::page_writable, npx) &&
+		vm::check_addr(vd1_sd_be32(P + 0x270), vm::page_readable | vm::page_writable, npx / 4);
+	if (!shape)
+	{
+		n.d_shape++;
+		return false;
+	}
+
+	const u64 t0 = get_system_time();
+	const bool use = nmode == 1;
+
+	// The six SPU instances retired exactly as the card's path retires them (the label has not landed: none has started)
+	if (use && !vd1_sd_retire_spus(tile_ea, claim_ea, w, h))
+	{
+		n.d_taken++;
+		return false;
+	}
+
+	if (!m_vd1_nsd)
+	{
+		m_vd1_nsd = decltype(m_vd1_nsd)(new vd1_nsd_t(), +[](vd1_nsd_t* p) { delete p; });
+		m_vd1_nsd->pool.fn = vd1_nsdsm::pick_tile(utils::has_avx2() && utils::has_fma3());
+		m_vd1_nsd->pool.on_helper_start = +[](u32 index) { thread_base::set_name(fmt::format("vd1 nsdsm %u", index)); };
+	}
+	auto& s = *m_vd1_nsd;
+
+	// The depth copy into guest memory: the stock CPU-read flush of its section on this thread, the call SDPRE makes and
+	// the path an SPU's first read takes (the command buffer submitted, the copy waited for, the write-back, the section
+	// discarded and its pages opened). Afterwards guest memory holds the picture and no later flush of that section can
+	// write over what the tiles put there.
+	on_access_violation(z_ea, false);
+
+	// The inner pages of the depth copy (every byte of them is depth) must be open now: a section still locked there would
+	// have made an SPU's write fault, and a flushable one could later write over the linear depth. Three of them are looked
+	// at every frame; one found locked gets the write fault an SPU would have raised, and is counted (guard= in the line).
+	// A check frame sweeps all of them every 64th time and counts (the proof that the three stand for all).
+	const u32 pg_first = (z_ea & ~0xfffu) + 0x1000u, pg_last = ((z_ea + npx * 4u - 1u) & ~0xfffu) - 0x1000u;
+	if (use && pg_last >= pg_first)
+	{
+		for (const u32 page : { pg_first, pg_first + (((pg_last - pg_first) / 2u) & ~0xfffu), pg_last })
+		{
+			if (m_texture_cache.vd1_page_locked(page))
+			{
+				n.guard++;
+				on_access_violation(page, true);
+			}
+		}
+	}
+	else if (!use && pg_last >= pg_first && (s.check_n++ % 64u) == 0)
+	{
+		n.sweeps++;
+		for (u32 page = pg_first; page <= pg_last; page += 0x1000u)
+		{
+			n.sweep_guard += m_texture_cache.vd1_page_locked(page) ? 1u : 0u;
+		}
+	}
+
+	// The frame: no helper is inside the last one when begin() returns
+	vd1_nsdsm::frame_t& f = s.pool.begin();
+	std::memcpy(s.P.data(), vm::get_super_ptr<u8>(P), 0x2b0);
+	vd1_nsdsm::frame_setup(f, s.P.data(), w, h);
+	s.ha.resize(npx);
+	s.hb.resize(npx);
+	s.q.resize(npx / 4);
+	if (use)
+	{
+		// in place, through the always-open view: no fault, no texture cache lock
+		f.src = vm::get_super_ptr<u8>(z_ea);
+		f.lin = vm::get_super_ptr<u8>(z_ea);
+	}
+	else
+	{
+		s.in.resize(npx * 4);
+		s.lin.resize(npx * 4);
+		std::memcpy(s.in.data(), vm::get_super_ptr<u8>(z_ea), npx * 4);
+		f.src = s.in.data();
+		f.lin = s.lin.data();
+	}
+	f.ha = s.ha.data();
+	f.hb = s.hb.data();
+	f.q = s.q.data();
+	s.z_ea = z_ea;
+	s.w = w;
+	s.h = h;
+	s.state = use ? 1 : 2;
+	s.pool.publish(std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers));
+
+	n.label_us += get_system_time() - t0;
+	n.ran += use ? 1 : 0;
+	return use;
+}
+
+namespace
+{
+	// The guest-order images of what the job's last instance writes: the reduce block, the results, the subroutines
+	struct vd1_nsd_out
+	{
+		u8 red[48], res[3][16], sub[3][76];
+		vd1_sdsm::final_t fin;
+
+		vd1_nsd_out(const u8* P, const f32 bounds[3][4])
+			: fin(vd1_sdsm::finalise(P, bounds))
+		{
+			for (u32 i = 0; i < 12; i++) vd1_sdsm::put_be32(red + i * 4, std::bit_cast<u32>(bounds[i / 4][i % 4]));
+			for (u32 i = 0; i < 3; i++)
+			{
+				for (u32 k = 0; k < 4; k++) vd1_sdsm::put_be32(res[i] + k * 4, std::bit_cast<u32>(fin.result[i][k]));
+				for (u32 k = 0; k < 19; k++) vd1_sdsm::put_be32(sub[i] + k * 4, fin.cmd[i][k]);
+			}
+		}
+	};
+}
+
+// A native frame's end, on this thread: at the self-jump (the block still a jump to itself), or at the next label for a
+// frame whose self-jump never came. It never sleeps: the tiles that are left, a spin for the helpers' last ones, then
+// the writes in the job's order, the wait block last.
+void VKGSRender::vd1_nsdsm_finish(bool late)
+{
+	auto& s = *m_vd1_nsd;
+	auto& n = s_vd1_nsd;
+	const u64 t0 = get_system_time();
+
+	n.wait_spins += s.pool.finish();
+	f32 bounds[3][4];
+	s.pool.bounds(bounds);
+	const vd1_nsd_out o(s.P.data(), bounds);
+	const u8* Pb = s.P.data();
+	auto pw = [&](u32 off) { return vd1_sdsm::be32(Pb + off); };
+	const u32 npx = s.w * s.h;
+
+	// The card's writes, in its order and by its guarded write
+	vd1_sd_guest_write(pw(0x268), s.ha.data(), npx);
+	vd1_sd_guest_write(pw(0x26c), s.hb.data(), npx);
+	vd1_sd_guest_write(pw(0x270), s.q.data(), npx / 4);
+	vd1_sd_guest_write(pw(0x258), o.red, 48);
+	for (u32 i = 0; i < 3; i++)
+	{
+		vd1_sd_guest_write(pw(0x0c + 4 * i), o.res[i], 16);
+		vd1_sd_guest_write(pw(0x18 + 4 * i), o.sub[i], 76);
+	}
+
+	// The linear depth is in guest memory (the tiles' writes raised no fault). What a fault would have told: the surface's
+	// temporary copies are stale, the samplers must look their textures up again, and the depth surface must take guest
+	// memory at its next consuming read. Its RCB record is cleared for that (the SPUs' path leaves it to the record's
+	// 192-sample hash, which reads "same" when two frames' depths agree at every sample).
+	m_texture_cache.notify_surface_changed(utils::address_range32::start_length(s.z_ea, npx * 4));
+	if (vk::render_target* zs = m_rtts.get_surface_at(s.z_ea))
+	{
+		zs->vd1_seen_valid = false;
+	}
+	{
+		std::lock_guard lock(m_sampler_mutex);
+		vd1_sdm(vd1_sdm_sdsm); // vanillad1: X536 build 2 texture (SP61): the mark's source, counted
+		m_samplers_dirty.store(true);
+	}
+
+	static const u8 s_zero[128]{};
+	vd1_sd_guest_write(pw(0x25c), s_zero, 128);   // the release: the RSX goes on
+	s.state = 0;
+
+	const u64 took = get_system_time() - t0;
+	n.finish_us += took;
+	n.finish_max = std::max(n.finish_max, took);
+	if (late)
+	{
+		n.late++;
+		static u32 s_late_logs = 0;
+		if (s_late_logs++ < 10) rsx_log.warning("vanillad1: nsdsm: the frame's self-jump never came; finished at the next label");
+	}
+}
+
+// A check frame's end (SP87=2), when the SPUs have zeroed the block: every word they wrote against native code's
+void VKGSRender::vd1_nsdsm_check()
+{
+	auto& s = *m_vd1_nsd;
+	auto& n = s_vd1_nsd;
+	const u64 t0 = get_system_time();
+
+	n.wait_spins += s.pool.finish();
+	f32 bounds[3][4];
+	s.pool.bounds(bounds);
+	const vd1_nsd_out o(s.P.data(), bounds);
+	const u8* Pb = s.P.data();
+	auto pw = [&](u32 off) { return vd1_sdsm::be32(Pb + off); };
+	const u32 npx = s.w * s.h;
+
+	// the distance of two f32 words in the last place
+	auto ulp = [](u32 a, u32 b)
+	{
+		const s64 d = static_cast<s64>(vd1_sd_ordered(std::bit_cast<f32>(a))) - static_cast<s64>(vd1_sd_ordered(std::bit_cast<f32>(b)));
+		return static_cast<u32>(std::min<s64>(d < 0 ? -d : d, 0xffffffffll));
+	};
+
+	// The linear depth (the SPUs' in guest memory): the last place of the 24 bits kept above the stencil byte
+	u32 dz = 0, uz = 0, first = umax;
+	const u8* gz = vm::get_super_ptr<u8>(s.z_ea);
+	for (u32 i = 0; i < npx; i++)
+	{
+		const u32 g = vd1_sdsm::be32(gz + i * 4), m = vd1_sdsm::be32(s.lin.data() + i * 4);
+		if (g != m)
+		{
+			if (first == umax) first = i;
+			dz++;
+			uz = std::max(uz, ulp(g & 0xffffff00u, m & 0xffffff00u) >> 8);
+		}
+	}
+
+	auto cmp = [](u32 ea, const u8* mine, u32 len)
+	{
+		u32 d = 0;
+		const u8* g = vm::get_super_ptr<u8>(ea);
+		for (u32 i = 0; i < len; i += 4) d += std::memcmp(g + i, mine + i, 4) ? 1u : 0u;
+		return d;
+	};
+	const u32 dha = cmp(pw(0x268), s.ha.data(), npx);
+	const u32 dq = cmp(pw(0x270), s.q.data(), npx / 4);
+
+	// half_b: two 16-bit codes a word (truncated f16: neighbours in value are neighbours as integers)
+	u32 dhb = 0, uhb = 0;
+	const u8* ghb = vm::get_super_ptr<u8>(pw(0x26c));
+	for (u32 i = 0; i < npx; i += 4)
+	{
+		const u32 g = vd1_sdsm::be32(ghb + i), m = vd1_sdsm::be32(s.hb.data() + i);
+		if (g != m)
+		{
+			dhb++;
+			const s32 d_hi = static_cast<s32>(g >> 16) - static_cast<s32>(m >> 16), d_lo = static_cast<s32>(g & 0xffffu) - static_cast<s32>(m & 0xffffu);
+			uhb = std::max<u32>(uhb, std::max(d_hi < 0 ? -d_hi : d_hi, d_lo < 0 ? -d_lo : d_lo));
+		}
+	}
+
+	u32 dbox = 0, ubox = 0, dres = 0, ures = 0, dsub = 0, usub = 0;
+	for (u32 i = 0; i < 12; i++)
+	{
+		const u32 g = vd1_sd_be32(pw(0x258) + i * 4), m = vd1_sdsm::be32(o.red + i * 4);
+		dbox += g != m ? 1u : 0u;
+		ubox = std::max(ubox, ulp(g, m));
+	}
+	for (u32 i = 0; i < 3; i++)
+	{
+		for (u32 k = 0; k < 4; k++)
+		{
+			const u32 g = vd1_sd_be32(pw(0x0c + 4 * i) + k * 4), m = std::bit_cast<u32>(o.fin.result[i][k]);
+			dres += g != m ? 1u : 0u;
+			ures = std::max(ures, ulp(g, m));
+		}
+		for (u32 k = 0; k < 19; k++)   // the 76 bytes the card writes (the SPU's 80th word is stack garbage)
+		{
+			const u32 g = vd1_sd_be32(pw(0x18 + 4 * i) + k * 4), m = o.fin.cmd[i][k];
+			dsub += g != m ? 1u : 0u;
+			if (k >= 2 && k < 18) usub = std::max(usub, ulp(g, m));
+		}
+	}
+
+	n.checks++;
+	n.dz += dz; n.dha += dha; n.dhb += dhb; n.dq += dq; n.dbox += dbox; n.dres += dres; n.dsub += dsub;
+	n.uz = std::max(n.uz, uz); n.uhb = std::max(n.uhb, uhb); n.ubox = std::max(n.ubox, ubox);
+	n.ures = std::max(n.ures, ures); n.usub = std::max(n.usub, usub);
+
+	const bool diff = dz || dha || dhb || dq || dbox || dres || dsub;
+	static u32 s_logs = 0, s_diff_logs = 0;
+	if (s_logs++ < 4 || (diff && s_diff_logs++ < 12))
+	{
+		rsx_log.notice("vanillad1: nsdsm check %s: %ux%u: linear depth %u/%u words differ (largest %u in the last place; first %u: SPU %08x native %08x in %08x), "
+			"half_a %u, half_b %u (largest %u), quarter %u, box %u (largest %u), results %u (largest %u), subroutines %u (largest %u)",
+			diff ? "DIFF" : "equal", s.w, s.h, dz, npx, uz, first == umax ? 0u : first, first == umax ? 0u : vd1_sdsm::be32(gz + first * 4),
+			first == umax ? 0u : vd1_sdsm::be32(s.lin.data() + first * 4), first == umax ? 0u : vd1_sdsm::be32(s.in.data() + first * 4),
+			dha, dhb, uhb, dq, dbox, ubox, dres, ures, dsub, usub);
+	}
+
+	s.state = 0;
+	const u64 took = get_system_time() - t0;
+	n.finish_us += took;
+	n.finish_max = std::max(n.finish_max, took);
 }

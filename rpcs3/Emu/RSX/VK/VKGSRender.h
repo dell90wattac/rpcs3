@@ -530,6 +530,14 @@ protected:
 	std::unique_ptr<vk::event> m_vd1_sd_event;       // set once the readback copies are done
 	u32 m_vd1_sd_spin_ea = 0;                        // the self-jump being timed
 	u64 m_vd1_sd_spin_t0 = 0, m_vd1_sd_spin_last = 0;
+	// vanillad1 (X550 R2): the shadow job in native code (VKGSRender.cpp, vd1_sdsm_native.h; live SP87, SP88). The frame in
+	// flight and the tile pool, made at the first native frame; its deleter stops and joins the helper threads
+	struct vd1_nsd_t;
+	std::unique_ptr<vd1_nsd_t, void (*)(vd1_nsd_t*)> m_vd1_nsd{ nullptr, nullptr };
+	void vd1_nsdsm_boot();                    // the constructor: SP87 at boot arms the hooks; the boot line
+	bool vd1_nsdsm_label(u32 P, u32 nmode);   // the label: true = native code took the frame
+	void vd1_nsdsm_finish(bool late);         // the self-jump (or the next label): the last tiles, the results, the release
+	void vd1_nsdsm_check();                   // SP87=2: the SPUs' outputs against native code's at the release
 	// vanillad1: X527 SUBN (live, VKDraw.cpp begin): draws recorded into the open primary command buffer since its last submit
 	u32 m_vd1_draws_in_cb = 0;
 	bool m_vd1_cfdrop_clear = false; // vanillad1: X527 CFDROP: this init_buffers comes from a full-surface depth clear
