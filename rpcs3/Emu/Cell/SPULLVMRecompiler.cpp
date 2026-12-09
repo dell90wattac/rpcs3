@@ -2044,18 +2044,13 @@ public:
 		m_base_pc = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::pc));
 
 		// Emit state check
-		// vanillad1 (X550 R1a, SP89 not 0): not here. The chunk this function enters tests the state in its first block (every
-		// chunk does when the block size is not Safe: "State check at the beginning of the chunk"), so this test is the first
-		// of two in a row; between them lie only the code check and the block counter. label_stop stays, unreached.
+		// vanillad1 (X550 R1a): this test stays in every mode. j1 (31450e6) dropped it when SP89 was not 0, because the chunk
+		// entered tests the state again in its first block; the storm with SP89=2 then crashed 2 times in 3 (0 in 2 with
+		// SP89=0, 0 in 1 with block size Safe, which kept the test). The two tests are not the same: this one leaves through
+		// the dispatcher, so the state's work is done BEFORE the code check and the program is looked up again; the chunk's
+		// test does the work after the check and runs on. With this test gone a state set on arrival always took that path.
 		const auto pstate = spu_ptr(&spu_thread::state);
-		if (vd1_x550().ent != 0 && g_cfg.core.spu_block_size != spu_block_size_type::safe)
-		{
-			m_ir->CreateBr(label_test);
-		}
-		else
-		{
-			m_ir->CreateCondBr(m_ir->CreateICmpNE(spu_context_attr(m_ir->CreateLoad(get_type<u32>(), pstate)), m_ir->getInt32(0)), label_stop, label_test, m_md_unlikely);
-		}
+		m_ir->CreateCondBr(m_ir->CreateICmpNE(spu_context_attr(m_ir->CreateLoad(get_type<u32>(), pstate)), m_ir->getInt32(0)), label_stop, label_test, m_md_unlikely);
 
 		// Emit code check
 		u32 check_iterations = 0;
