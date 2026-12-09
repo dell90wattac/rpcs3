@@ -7,6 +7,27 @@
 #include <cstdint>
 #include <cstring>
 
+// vanillad1 (X550 R2): contraction pinned off for this header's functions only. The maths below has an explicit fma32
+// wherever the SPU has a fused multiply-add; every other product must round on its own, whatever the compiler may fuse.
+// Two guards, because one pragma does not cover both of clang's modes (re/notes/X550/r2/nsdsm_check.py, clang 23):
+// - clang's default fuses a product and a sum written in ONE expression once the target has FMA (-march=znver2, the
+//   Deck's build). The pragma at the head of each function body turns that off (block scope: nothing after this header
+//   is touched). GCC has no block form: the namespace is wrapped in push_options. MSVC does not contract under
+//   /fp:precise.
+// - -ffp-contract=fast fuses in the code generator, across statements, and the pragma does not reach it: `nu0 - 0.5f`
+//   took the product before it, and the results came out one or two places off in 8 of 40 parameter blocks. The only
+//   products here that feed a sum or difference and are not exact are nu0 and nv0 (finalise), so they are taken through
+//   mul_alone: no generator can fuse them. (off_v * -2 is exact: fused or not, the same word.)
+#if defined(__clang__)
+#define VD1_SDSM_NO_CONTRACT _Pragma("clang fp contract(off)")
+#else
+#define VD1_SDSM_NO_CONTRACT
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
 namespace vd1_sdsm
 {
 	inline float bf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
@@ -15,11 +36,16 @@ namespace vd1_sdsm
 	inline void put_be32(uint8_t* p, uint32_t v) { p[0] = static_cast<uint8_t>(v >> 24); p[1] = static_cast<uint8_t>(v >> 16); p[2] = static_cast<uint8_t>(v >> 8); p[3] = static_cast<uint8_t>(v); }
 	inline float fma32(float a, float b, float c) { return std::fma(a, b, c); }
 	inline float rcp(float x) { return 1.0f / x; }
+	// x * y rounded once on its own, for a product that feeds a sum: fma(x, y, +0) is the rounded product (only a product of
+	// -0 comes back as +0, which no sum after it can tell apart), and its result cannot be fused into what follows. The
+	// addend must be +0: with -0 the optimiser may turn the call back into a plain product (x * y + -0 is x * y exactly).
+	inline float mul_alone(float x, float y) { return std::fma(x, y, 0.0f); }
 	inline float min_first(float a, float b) { return (b < a) ? b : a; }   // Python's min(a, b): a unless b < a
 
 	// LS 0x050a8
 	inline float spu_log2(float x)
 	{
+		VD1_SDSM_NO_CONTRACT
 		if (x == 0.0f)
 		{
 			return 0.0f;
@@ -54,6 +80,7 @@ namespace vd1_sdsm
 	// LS 0x052a8
 	inline float spu_floor(float x)
 	{
+		VD1_SDSM_NO_CONTRACT
 		if (!(std::fabs(x) < 8388608.0f))
 		{
 			return x;
@@ -67,6 +94,7 @@ namespace vd1_sdsm
 	// LS 0x051b8
 	inline float spu_exp2(float x)
 	{
+		VD1_SDSM_NO_CONTRACT
 		if (x > bf(0x4300ffffu))
 		{
 			return bf(0x7fffffffu);
@@ -103,6 +131,7 @@ namespace vd1_sdsm
 	// the merge with (2, 2, -2, -2)
 	inline final_t finalise(const uint8_t* P, const float bounds[3][4])
 	{
+		VD1_SDSM_NO_CONTRACT
 		auto pw = [&](uint32_t off) { return be32(P + off); };
 		auto pf = [&](uint32_t off) { return bf(be32(P + off)); };
 		const uint32_t uvmask = pw(0x240), qmask = pw(0x244);
@@ -133,7 +162,7 @@ namespace vd1_sdsm
 				iw = fma32(fma32(-iw, w, 1.0f), iw, iw);
 				float ih = rcp(h);
 				ih = fma32(fma32(-ih, h, 1.0f), ih, ih);
-				const float nu0 = (-u0) * iw, nv0 = (-v0) * ih;
+				const float nu0 = mul_alone(-u0, iw), nv0 = mul_alone(-v0, ih);   // (-u0) * iw, (-v0) * ih: see the head of the file
 				float su = min_first(iw, pf(0x1e0 + 4 * i));
 				float sv = min_first(ih, pf(0x1ec + 4 * i));
 				const bool quant = (qmask >> i) & 1;
@@ -197,3 +226,7 @@ namespace vd1_sdsm
 		return o;
 	}
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
