@@ -528,6 +528,14 @@ namespace vd1_nsdsm
 		tile_fn fn = &tile_scalar;
 		void (*on_helper_start)(uint32_t index) = nullptr;   // names the thread (the host's own call); set before the first publish
 
+		// A frame's side task (the host's: SP87=4 and 5, a flush that must not run on the owner's thread). Helper 0 runs it
+		// once, after its tiles and outside "busy", so the owner waits for it neither in finish() nor in the next begin().
+		// It may use the argument only, never the frame.
+		void (*after_task)(void* ctx, uint32_t arg) = nullptr;
+		void* after_ctx = nullptr;
+		uint32_t after_arg = 0;
+		std::atomic<uint32_t> after{0};
+
 		std::atomic<uint32_t> next{0};       // the next tile to claim
 		std::atomic<uint32_t> done{0};       // tiles finished, their boxes merged
 		std::atomic<uint32_t> open{0};       // 1 while the frame takes claims
@@ -621,6 +629,11 @@ namespace vd1_nsdsm
 					tiles_helper.fetch_add(run(), std::memory_order_relaxed);
 				}
 				busy.fetch_sub(1);
+
+				if (index == 0 && after_task && after.exchange(0))
+				{
+					after_task(after_ctx, after_arg);
+				}
 			}
 		}
 
@@ -660,6 +673,17 @@ namespace vd1_nsdsm
 				gen.fetch_add(1);
 				gen.notify_all();
 			}
+		}
+
+		// Owner: publish() with the side task asked of helper 0 (helpers >= 1, or nobody would run it)
+		void publish_with_task(uint32_t helpers, uint32_t arg)
+		{
+			if (helpers)
+			{
+				after_arg = arg;
+				after.store(1);
+			}
+			publish(helpers);
 		}
 
 		bool complete() const

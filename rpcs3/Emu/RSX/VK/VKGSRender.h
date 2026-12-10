@@ -537,6 +537,7 @@ protected:
 	void vd1_nsdsm_boot();                    // the constructor: SP87 at boot arms the hooks; the boot line
 	bool vd1_nsdsm_label(u32 P, u32 nmode);   // the label: true = native code took the frame
 	void vd1_nsdsm_finish(bool late);         // the self-jump (or the next label): the last tiles, the results, the release
+	void vd1_nsdsm_helper_flush(u32 ea);      // SP87=4 / 5, on a helper thread: the buffer behind the depth copy flushed early
 	void vd1_nsdsm_check();                   // SP87=2: the SPUs' outputs against native code's at the release
 	// vanillad1: X527 SUBN (live, VKDraw.cpp begin): draws recorded into the open primary command buffer since its last submit
 	u32 m_vd1_draws_in_cb = 0;

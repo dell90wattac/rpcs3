@@ -7076,6 +7076,10 @@ namespace
 		u64 last_ms = 0;
 	} s_vd1_nsd;
 
+	// vanillad1 (X550 R2) SP87=4 / 5: the helper thread's flush (written there, read and zeroed by the line)
+	std::atomic<u32> s_vd1_hf_asked{0}, s_vd1_hf_guarded{0};
+	std::atomic<u64> s_vd1_hf_wait_us{0}, s_vd1_hf_flush_us{0};
+
 	void vd1_nsd_tick(vd1_nsdsm::pool_t* pool)
 	{
 		const u64 now = get_system_time() / 1000;
@@ -7091,16 +7095,20 @@ namespace
 		}
 		const u32 t_rsx = pool ? pool->tiles_owner.exchange(0) : 0u, t_helper = pool ? pool->tiles_helper.exchange(0) : 0u;
 		const u32 did = std::max<u32>(n.ran + n.checks, 1);
+		const u32 hf_asked = s_vd1_hf_asked.exchange(0), hf_guarded = s_vd1_hf_guarded.exchange(0);
+		const u64 hf_wait = s_vd1_hf_wait_us.exchange(0), hf_flush = s_vd1_hf_flush_us.exchange(0);
 		rsx_log.notice("vanillad1: nsdsm 10s: frames=%u ran=%u declined=%u (card=%u slot=%u unfilled=%u abort=%u taken=%u shape=%u) helpers=%u tiles rsx=%u helper=%u "
 			"us label=%.1f us selfjump=%.1f check: frames=%u diff words z=%llu ha=%llu hb=%llu q=%llu box=%llu res=%llu sub=%llu; "
 			"largest last-place difference z=%u hb=%u box=%u res=%u sub=%u; late=%u (check %u) guard=%u selfjump max=%llu us, waited on helpers %llu spins; "
-			"check sweeps=%u guarded inner pages=%u; the copy's last page still guarded after the flush=%u, flushed too (SP87=3)=%u",
+			"check sweeps=%u guarded inner pages=%u; the copy's last page still guarded after the flush=%u, flushed too (SP87=3)=%u; "
+			"helper flush (SP87=4, 5): asked=%u found guarded=%u, waited for the guard %.0f us a frame, in the flush %.0f us each",
 			n.frames, n.ran, n.d_card + n.d_slot + n.d_unfilled + n.d_abort + n.d_taken + n.d_shape,
 			n.d_card, n.d_slot, n.d_unfilled, n.d_abort, n.d_taken, n.d_shape,
 			std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers), t_rsx, t_helper,
 			static_cast<double>(n.label_us) / did, static_cast<double>(n.finish_us) / did,
 			n.checks, n.dz, n.dha, n.dhb, n.dq, n.dbox, n.dres, n.dsub, n.uz, n.uhb, n.ubox, n.ures, n.usub,
-			n.late, n.check_late, n.guard, n.finish_max, n.wait_spins, n.sweeps, n.sweep_guard, n.edge, n.edge_flush);
+			n.late, n.check_late, n.guard, n.finish_max, n.wait_spins, n.sweeps, n.sweep_guard, n.edge, n.edge_flush,
+			hf_asked, hf_guarded, static_cast<double>(hf_wait) / std::max<u32>(hf_asked, 1), static_cast<double>(hf_flush) / std::max<u32>(hf_guarded, 1));
 		n = {};
 		n.last_ms = now;
 	}
@@ -7760,7 +7768,7 @@ void VKGSRender::vd1_nsdsm_boot()
 	{
 		m_vd1_sdsm_on = true;
 	}
-	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check, 3 native with the copy's last page flushed too; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
+	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check, 3 native with the copy's last page flushed too, 4 native with a helper's flush of the next buffer, 5 the SPUs with that flush; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
 		mode, helpers, avx2 ? 1u : 0u, avx2 ? "AVX2 + FMA" : "scalar: the same words, slowly",
 		m_vd1_sdsm_on ? "armed" : "not armed: SP87 set later does nothing on this boot",
 		card > sd_stats ? "; VANILLAD1_GPU_SDSM's pass keeps the frame while it is set" : "");
@@ -7820,7 +7828,34 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 	}
 
 	const u64 t0 = get_system_time();
-	const bool use = nmode == 1 || nmode == 3; // 3 = 1 with the last page's flush below
+	const bool use = nmode == 1 || nmode == 3 || nmode == 4; // 3 = 1 with the last page's flush below, 4 = 1 with the helper's flush
+
+	const auto ensure_pool = [this]()
+	{
+		if (!m_vd1_nsd)
+		{
+			m_vd1_nsd = decltype(m_vd1_nsd)(new vd1_nsd_t(), +[](vd1_nsd_t* p) { delete p; });
+			m_vd1_nsd->pool.fn = vd1_nsdsm::pick_tile(utils::has_avx2() && utils::has_fma3());
+			m_vd1_nsd->pool.on_helper_start = +[](u32 index) { thread_base::set_name(fmt::format("vd1 nsdsm %u", index)); };
+			m_vd1_nsd->pool.after_task = +[](void* ctx, u32 ea) { static_cast<VKGSRender*>(ctx)->vd1_nsdsm_helper_flush(ea); };
+			m_vd1_nsd->pool.after_ctx = this;
+		}
+	};
+
+	// SP87=5: the SPUs do the job as in the base (nothing retired, nothing computed here); only a helper thread is asked to
+	// flush the buffer behind the depth copy early (vd1_nsdsm_helper_flush), so the six instances find its guard gone.
+	if (nmode == 5)
+	{
+		ensure_pool();
+		auto& pool = m_vd1_nsd->pool;
+		if (!m_vd1_nsd->state)
+		{
+			vd1_nsdsm::frame_t& f5 = pool.begin();
+			f5.tiles = 0; // no tile: the helper goes straight to the side task
+			pool.publish_with_task(1, z_ea + npx * 4u + 0x1000u);
+		}
+		return false;
+	}
 
 	// The six SPU instances retired exactly as the card's path retires them (the label has not landed: none has started)
 	if (use && !vd1_sd_retire_spus(tile_ea, claim_ea, w, h))
@@ -7829,12 +7864,7 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 		return false;
 	}
 
-	if (!m_vd1_nsd)
-	{
-		m_vd1_nsd = decltype(m_vd1_nsd)(new vd1_nsd_t(), +[](vd1_nsd_t* p) { delete p; });
-		m_vd1_nsd->pool.fn = vd1_nsdsm::pick_tile(utils::has_avx2() && utils::has_fma3());
-		m_vd1_nsd->pool.on_helper_start = +[](u32 index) { thread_base::set_name(fmt::format("vd1 nsdsm %u", index)); };
-	}
+	ensure_pool();
 	auto& s = *m_vd1_nsd;
 
 	// The depth copy into guest memory: the stock CPU-read flush of its section on this thread, the call SDPRE makes and
@@ -7918,11 +7948,59 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 	s.w = w;
 	s.h = h;
 	s.state = use ? 1 : 2;
-	s.pool.publish(std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers));
+	if (nmode == 4)
+	{
+		// SP87=4: helper 0, after its tiles, flushes the buffer behind the depth copy (needs SP88 >= 1)
+		s.pool.publish_with_task(std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers), z_ea + npx * 4u + 0x1000u);
+	}
+	else
+	{
+		s.pool.publish(std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers));
+	}
 
 	n.label_us += get_system_time() - t0;
 	n.ran += use ? 1 : 0;
 	return use;
+}
+
+// SP87=4 and 5, on helper thread 0 (never the graphics thread). ea = one page into the buffer behind the depth copy:
+// G-buffer A's hand-off buffer (0x44813A80; the page after its first, because its first page is the depth copy's last
+// and the depth copy's own section guards that one until the label's flush). Order 007 (the Deck): in the base the
+// shadow job's SPU instances fault on that page while they run; one of them writes the section back by the fast path
+// (the card's copy is ready by then) and the others queue on the cache lock behind it, 6.6 to 8.2 ms of SPU time a
+// frame. With the job native nobody faults there, and the section is first hit by another job's write, which finds no
+// copy and takes the stock path with a card copy (10 to 12.5 ms of SPU time, the graphics thread spinning 1.4 to 1.9 ms).
+// Here one host thread raises the read fault an SPU's read raised (on_access_violation as any game thread calls it:
+// the fast path when the copy is ready, else stock): the same event as the base's, so no picture change. The page is
+// not guarded at the label (SP87=3's and HO2's counters read 0), so it is waited for, 1.5 ms at most.
+void VKGSRender::vd1_nsdsm_helper_flush(u32 ea)
+{
+	s_vd1_hf_asked++;
+
+	const u64 t0 = get_system_time();
+	bool guarded = m_texture_cache.vd1_page_locked(ea);
+
+	while (!guarded && get_system_time() - t0 < 1500)
+	{
+		for (u32 i = 0; i < 64; i++)
+		{
+			utils::pause();
+		}
+
+		guarded = m_texture_cache.vd1_page_locked(ea);
+	}
+
+	const u64 t1 = get_system_time();
+	s_vd1_hf_wait_us += t1 - t0;
+
+	if (!guarded)
+	{
+		return;
+	}
+
+	s_vd1_hf_guarded++;
+	on_access_violation(ea, false);
+	s_vd1_hf_flush_us += get_system_time() - t1;
 }
 
 namespace
