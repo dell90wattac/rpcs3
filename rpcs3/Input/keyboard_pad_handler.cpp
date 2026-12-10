@@ -478,6 +478,13 @@ void keyboard_pad_handler::processKeyEvent(QKeyEvent* event, bool pressed)
 		return;
 	}
 
+	// vanillad1: the key layer (F551): a key one of its actions uses is the action's, never also a pad button here
+	if (vd1_key_claimed(GetKeyName(event, false)))
+	{
+		event->ignore();
+		return;
+	}
+
 	const auto handle_key = [this, pressed, event]()
 	{
 		QStringList list = GetKeyNames(event);
