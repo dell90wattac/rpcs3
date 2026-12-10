@@ -1563,10 +1563,11 @@ namespace vk
 					src_address = uptr(base_addr) - uptr(vm::g_base_addr);
 				}
 
-				auto dma_mapping = vk::map_dma(static_cast<u32>(src_address), static_cast<u32>(data_length));
+				// vanillad1 (X550 R2): map_dma + load_dma as before, or (live SP95) the card reading a large staged range
+				// through a passthrough buffer made for loads; this buffer is only ever a copy source below
+				auto dma_mapping = vk::map_dma_for_load(static_cast<u32>(src_address), static_cast<u32>(data_length));
 
 				ensure(dma_mapping.second->size() >= (dma_mapping.first + data_length));
-				vk::load_dma(::narrow<u32>(src_address), data_length);
 
 				upload_buffer = dma_mapping.second;
 				offset_in_upload_buffer = dma_mapping.first;
