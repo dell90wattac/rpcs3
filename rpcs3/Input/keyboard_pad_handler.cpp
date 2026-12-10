@@ -576,6 +576,13 @@ void keyboard_pad_handler::mousePressEvent(QMouseEvent* event)
 		return;
 	}
 
+	// vanillad1: mouse layer (F551): the left and right buttons are the layer's (fire / aim in a world, select / back in menus)
+	if (vd1_mouse_enabled() && (event->button() == Qt::LeftButton || event->button() == Qt::RightButton))
+	{
+		event->ignore();
+		return;
+	}
+
 	Key(mouse::button + static_cast<u32>(event->button()), true);
 	event->ignore();
 }
@@ -584,6 +591,13 @@ void keyboard_pad_handler::mouseReleaseEvent(QMouseEvent* event)
 {
 	if (!event) [[unlikely]]
 	{
+		return;
+	}
+
+	// vanillad1: mouse layer (F551): the left and right buttons are the layer's (fire / aim in a world, select / back in menus)
+	if (vd1_mouse_enabled() && (event->button() == Qt::LeftButton || event->button() == Qt::RightButton))
+	{
+		event->ignore();
 		return;
 	}
 

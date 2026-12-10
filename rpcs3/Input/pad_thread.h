@@ -112,3 +112,31 @@ namespace pad
 		handler->SetIntercepted(intercepted);
 	}
 }
+
+// vanillad1: mouse layer (F551): VANILLAD1_MOUSE=<settings json> (the launcher's captures/mouseaim.json).
+// The game window (gs_frame) fills this from the mouse; the pad thread hands it to the game through a guest block that
+// the game patch patches/mouse_layer.yml reads in the game's own frame (the look in a world, the menu cursor), and
+// sets `mode` from what the game says ran last: 1 a world's look, 2 a menu cursor, 0 neither.
+struct vd1_mouse_state
+{
+	atomic_t<s32> raw_dx{0};         // counts since the pad thread last took them (exchange 0)
+	atomic_t<s32> raw_dy{0};
+	atomic_t<u32> pointer_x{0};      // f32 bits: the pointer on the game's 1280 x 720 picture
+	atomic_t<u32> pointer_y{0};
+	atomic_t<u32> pointer_seq{0};    // +1 each pointer move
+	atomic_t<u32> buttons{0};        // bit 0 left, 1 right, 2 middle, 3 back, 4 forward (only while held)
+	atomic_t<s32> wheel{0};          // notches since the pad thread last took them
+	atomic_t<u32> mode{0};           // pad thread -> window: 0 neither, 1 world, 2 menu
+	atomic_t<bool> held{false};      // window -> pad thread: the pointer is the game's (focused, Alt up, over the picture)
+	atomic_t<bool> on{true};         // pad thread -> window: the settings' "enabled" (false: the player plays with a controller)
+	atomic_t<u32> menu_seq{0};       // pad thread -> window: +1 each time a menu starts (the window puts its pointer on the cursor)
+	atomic_t<u32> cursor_x{0};       // pad thread -> window, f32 bits: the game's cursor and its bounds (1280 x 720)
+	atomic_t<u32> cursor_y{0};
+	atomic_t<u32> bound_x{0};
+	atomic_t<u32> bound_y{0};
+	atomic_t<u32> bound_w{0};
+	atomic_t<u32> bound_h{0};
+};
+
+vd1_mouse_state& vd1_mouse();
+bool vd1_mouse_enabled();

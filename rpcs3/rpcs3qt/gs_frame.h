@@ -107,8 +107,20 @@ protected:
 	bool has_alpha() override;
 
 	bool event(QEvent* ev) override;
+	bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override; // vanillad1: mouse layer (F551)
 
 private:
+	// vanillad1: mouse layer (F551): VANILLAD1_MOUSE set: the pointer held and hidden while the game window is in
+	// front, Alt up and the pointer over the picture; the mouse goes to vd1_mouse() (Input/pad_thread.h)
+	QTimer m_vd1_timer;
+	bool m_vd1_held = false;
+	bool m_vd1_skip_buttons = false; // the click that took the pointer back never reaches the game
+	bool m_vd1_raw = false;          // Windows raw input registered for this window
+	u32 m_vd1_menu_seq = 0;          // the last menu start the pointer was put on the cursor for
+	void vd1_mouse_tick();
+	bool vd1_mouse_event(QEvent* ev);
+	QPoint vd1_picture_centre() const;
+
 	void load_gui_settings();
 	void hide_on_close();
 	void toggle_recording();

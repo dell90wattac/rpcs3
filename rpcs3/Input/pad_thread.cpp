@@ -391,6 +391,209 @@ static void vd1_vpad_apply(Pad& pad)
 	}
 }
 
+// vanillad1: mouse layer (F551): VANILLAD1_MOUSE=<settings json>. The game patch patches/opt/mouse_layer.yml (source
+// patches/src/mouse_layer.s) reads the guest block 0x01acb600..0x01acb6a0 in the game's own frame (big-endian; F = this
+// fork writes it, G = the game's caves):
+//   +0x00 u32 magic 'NFM1' (F: the caves act only with it)   +0x04 u32 flags (F): bit 0 the pointer owns the menu cursor
+//   +0x08 / +0x0c f32 the pointer (F; 1280 x 720)   +0x10 u32 its seq (F)   +0x14 buttons, +0x18 wheel (F, info)
+//   +0x1c f32 the extra aim-down-sights factor (F; 1.0 = the game's own zoom scale only)
+//   +0x24 u32 steps of the cursor the game reads (G)   +0x38 / +0x3c f32 that cursor (G)   +0x40..+0x4c its min, size (G)
+//   +0x50 u32 look ticks (G: user 0's look update ran)   +0x54 u32 looks the mouse turned (G)
+//   +0x68 / +0x6c s32 the mouse counts ever (F)   +0x80 f32 k yaw (F; -radians a count), +0x84 k pitch (F; inverted: -)
+// The mode follows the ticks: the read cursor stepped in the last 150 ms = a menu (it wins: a menu over a world), else a
+// look update = a world, else neither (loads, cutscenes, orbit's flight). In a world the left / right buttons are R2 / L2,
+// elsewhere Cross / Circle; the counts are kept only in a world with the pointer held. A menu's start leaves the cursor
+// where the game put it (the window moves its pointer there); the pointer owns the cursor from its first move until the
+// left stick (keys or a pad) moves it. Log: "vanillad1: mouse layer on (F551) ..." once.
+constexpr u32 vd1_mouse_block = 0x01ACB600;
+constexpr u32 vd1_mouse_magic = 0x4E464D31; // 'NFM1'
+
+static vd1_mouse_state s_vd1_mouse;
+
+vd1_mouse_state& vd1_mouse()
+{
+	return s_vd1_mouse;
+}
+
+static const std::string& vd1_mouse_path()
+{
+	static const std::string s_path = []()
+	{
+		const char* env = std::getenv("VANILLAD1_MOUSE");
+		return std::string(env ? env : "");
+	}();
+	return s_path;
+}
+
+bool vd1_mouse_enabled()
+{
+	return !vd1_mouse_path().empty();
+}
+
+struct vd1_mouse_settings
+{
+	f32 sens_deg = 0.03f; // degrees per count (tools/mouseaim.py SENS_DEG)
+	f32 ads = 0.6f;
+	bool invert = false;
+	bool enabled = true;
+};
+
+// {"sens": 0.03, "ads": 0.6, "invert": false, "enabled": true} (tools/controls.py write_mouse); a key missing or bad keeps its value
+static void vd1_mouse_read_settings(vd1_mouse_settings& s)
+{
+	fs::file f(vd1_mouse_path());
+	if (!f) return;
+	const std::string text = f.to_string();
+
+	const auto value_at = [&](std::string_view key) -> std::string_view
+	{
+		const usz k = text.find(fmt::format("\"%s\"", key));
+		if (k == umax) return {};
+		usz v = text.find(':', k);
+		if (v == umax) return {};
+		v++;
+		while (v < text.size() && (text[v] == ' ' || text[v] == '\t')) v++;
+		usz e = v;
+		while (e < text.size() && text[e] != ',' && text[e] != '}' && text[e] != '\n' && text[e] != '\r') e++;
+		return std::string_view(text).substr(v, e - v);
+	};
+	const auto number = [&](std::string_view key, f32& out, f32 lo, f32 hi)
+	{
+		const std::string v(value_at(key));
+		if (v.empty()) return;
+		char* end = nullptr;
+		const f32 n = std::strtof(v.c_str(), &end);
+		if (end != v.c_str() && n > lo && n < hi) out = n;
+	};
+	const auto flag = [&](std::string_view key, bool& out)
+	{
+		const std::string_view v = value_at(key);
+		if (v.starts_with("true")) out = true;
+		else if (v.starts_with("false")) out = false;
+	};
+	number("sens", s.sens_deg, 0.0f, 10.0f);
+	number("ads", s.ads, 0.0f, 10.0f);
+	flag("invert", s.invert);
+	flag("enabled", s.enabled);
+}
+
+static void vd1_mouse_apply(Pad& pad)
+{
+	if (!vd1_mouse_enabled()) return;
+
+	vd1_mouse_state& st = vd1_mouse();
+	using clock = std::chrono::steady_clock;
+	static vd1_mouse_settings s_set;
+	static clock::time_point s_next_read{}, s_t_look{}, s_t_cursor{};
+	static u32 s_last_look = 0, s_last_cursor = 0, s_seen_seq = 0, s_last_mode = 0;
+	static s32 s_total_dx = 0, s_total_dy = 0;
+	static bool s_logged = false, s_owns = false;
+
+	const u32 a = vd1_mouse_block;
+	if (!vm::check_addr(a, static_cast<u8>(vm::page_readable | vm::page_writable), 0xa0))
+	{
+		st.mode = 0;
+		st.raw_dx.exchange(0);
+		st.raw_dy.exchange(0);
+		st.wheel.exchange(0);
+		return;
+	}
+
+	const clock::time_point now = clock::now();
+	if (!s_logged)
+	{
+		s_logged = true;
+		input_log.success("vanillad1: mouse layer on (F551): block 0x%08x, settings %s", a, vd1_mouse_path());
+	}
+	if (now >= s_next_read)
+	{
+		s_next_read = now + std::chrono::milliseconds(500);
+		vd1_mouse_read_settings(s_set);
+		st.on = s_set.enabled;
+	}
+
+	const auto rd = [a](u32 off) -> u32 { return *vm::_ptr<u32>(a + off); };
+	const u32 look = rd(0x50);
+	const u32 cursor = rd(0x24);
+	if (look != s_last_look) { s_last_look = look; s_t_look = now; }
+	if (cursor != s_last_cursor) { s_last_cursor = cursor; s_t_cursor = now; }
+	const bool menu = now - s_t_cursor < std::chrono::milliseconds(150);
+	const bool world = !menu && now - s_t_look < std::chrono::milliseconds(150);
+	const u32 mode = menu ? 2 : world ? 1 : 0;
+
+	st.cursor_x = rd(0x38);
+	st.cursor_y = rd(0x3c);
+	st.bound_x = rd(0x40);
+	st.bound_y = rd(0x44);
+	st.bound_w = rd(0x48);
+	st.bound_h = rd(0x4c);
+	if (mode == 2 && s_last_mode != 2)
+	{
+		s_owns = false;     // the cursor starts where the game puts it; the window moves its pointer there
+		st.menu_seq++;
+	}
+	s_last_mode = mode;
+	st.mode = mode;
+
+	const bool held = st.held && s_set.enabled;
+	const s32 dx = st.raw_dx.exchange(0);
+	const s32 dy = st.raw_dy.exchange(0);
+	const s32 wheel = st.wheel.exchange(0); // the wheel's jobs come with the key layer (F551 part K)
+	if (world && held)
+	{
+		s_total_dx += dx;
+		s_total_dy += dy;
+	}
+
+	const u32 seq = st.pointer_seq;
+	if (seq != s_seen_seq)
+	{
+		s_seen_seq = seq;
+		if (menu && held) s_owns = true;
+	}
+	for (const AnalogStickExternal& stick : pad.m_sticks_external)
+	{
+		// the left stick moved by keys or a pad: the cursor is the stick's until the mouse moves again
+		if ((stick.m_offset == CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X || stick.m_offset == CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y)
+			&& std::abs(static_cast<s32>(stick.m_value) - 128) > 48)
+		{
+			s_owns = false;
+		}
+	}
+	if (!held) s_owns = false;
+
+	const f32 k = s_set.sens_deg * 0.017453292f;
+	const auto wr = [a](u32 off) { return vm::get_super_ptr<u32>(a + off); };
+	*vm::get_super_ptr<f32>(a + 0x08) = std::bit_cast<f32>(st.pointer_x.load());
+	*vm::get_super_ptr<f32>(a + 0x0c) = std::bit_cast<f32>(st.pointer_y.load());
+	*wr(0x10) = seq;
+	*wr(0x14) = held ? st.buttons.load() : 0u;
+	*vm::get_super_ptr<s32>(a + 0x18) = wheel;
+	*vm::get_super_ptr<f32>(a + 0x1c) = 1.0f;
+	*vm::get_super_ptr<s32>(a + 0x68) = s_total_dx;
+	*vm::get_super_ptr<s32>(a + 0x6c) = s_total_dy;
+	*vm::get_super_ptr<f32>(a + 0x80) = -k;
+	*vm::get_super_ptr<f32>(a + 0x84) = s_set.invert ? -k : k;
+	*wr(0x04) = (menu && s_owns) ? 1u : 0u;
+	*wr(0x00) = vd1_mouse_magic;
+
+	// the buttons: R2 / L2 in a world, Cross / Circle elsewhere (menus, loads, cutscenes)
+	const u32 b = held ? st.buttons.load() : 0;
+	u32 d2 = 0;
+	if (b & 1) d2 |= world ? CELL_PAD_CTRL_R2 : CELL_PAD_CTRL_CROSS;
+	if (b & 2) d2 |= world ? CELL_PAD_CTRL_L2 : CELL_PAD_CTRL_CIRCLE;
+	if (!d2) return;
+
+	for (ButtonExternal& button : pad.m_buttons_external)
+	{
+		if (button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL2 && (d2 & button.m_outKeyCode))
+		{
+			button.m_pressed = true;
+			button.m_value = 255;
+		}
+	}
+}
+
 void pad_thread::apply_copilots()
 {
 	const auto normalize = [](s32 value)
@@ -494,6 +697,7 @@ void pad_thread::apply_copilots()
 	if (m_pads[0] && m_pads[0]->is_connected())
 	{
 		vd1_vpad_apply(*m_pads[0]);
+		vd1_mouse_apply(*m_pads[0]); // vanillad1: mouse layer (F551)
 	}
 }
 
