@@ -9,6 +9,7 @@ namespace vk
 	// vanillad1: passthrough labels only (L20.2.1): set around a host label's map_dma (VKDMA.cpp)
 	void set_dma_label_hint(bool label);
 	void load_dma(u32 local_address, u32 length);
+	dma_mapping_handle map_dma_for_load(u32 local_address, u32 length); // vanillad1 (X550 R2): map_dma + load_dma, or SP95's passthrough load
 	void flush_dma(u32 local_address, u32 length);
 	void unmap_dma(u32 local_address, u32 length);
 

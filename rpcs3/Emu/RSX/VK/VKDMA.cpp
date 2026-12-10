@@ -23,6 +23,15 @@ namespace vk
 	// Validation
 	atomic_t<u64> s_allocated_dma_pool_size{ 0 };
 
+	// vanillad1 (X550 R2) PTLOAD (live SP95; defined below load_dma)
+	namespace vd1_dma_pt
+	{
+		void keep(u32 start, u32 len, const u8* src);
+		void before_writeback(const utils::address_range32& range);
+		void drop_ext(u32 start, u32 end, bool all);
+		std::string take_line();
+	}
+
 	dma_block::~dma_block()
 	{
 		// Use safe free (uses gc to clean up)
@@ -151,6 +160,11 @@ namespace vk
 			// Parent may be a different type of block
 			inheritance_info.parent->flush(range);
 			return;
+		}
+
+		if (vd1::live(vd1::lf::SP95) & 1) [[unlikely]] // vanillad1 (X550 R2) PTLOAD: the compare's moment (modes 1 and 3)
+		{
+			vd1_dma_pt::before_writeback(range);
 		}
 
 		auto src = map_range(range);
@@ -297,9 +311,9 @@ namespace vk
 					if (r.n) fmt::append(rows, " 0x%08x %.1f MiB (%llu loads, up to 0x%x bytes)", r.start, r.bytes / 1048576., r.n, r.len);
 				}
 				rsx_log.notice("vanillad1: dma load 10s: %llu loads copied %.1f MiB of guest memory into staged blocks in %.1f ms; by start address:%s; "
-					"other addresses %.1f MiB; SP94=%u: streamed %llu loads, %.1f MiB in %.1f ms, check differ %llu (a running total)",
+					"other addresses %.1f MiB; SP94=%u: streamed %llu loads, %.1f MiB in %.1f ms, check differ %llu (a running total); %s",
 					g_n, g_bytes / 1048576., g_us / 1000., rows, g_other_bytes / 1048576.,
-					vd1::live(vd1::lf::SP94), g_nt_n, g_nt_bytes / 1048576., g_nt_us / 1000., g_nt_diff);
+					vd1::live(vd1::lf::SP94), g_nt_n, g_nt_bytes / 1048576., g_nt_us / 1000., g_nt_diff, vd1_dma_pt::take_line());
 			}
 
 			for (auto& r : g_rows)
@@ -325,6 +339,14 @@ namespace vk
 		auto dst = map_range(range);
 		vd1_dma_load::copy(static_cast<u8*>(dst), static_cast<const u8*>(src), range.length()); // vanillad1 (X550 R2): memcpy, or SP94's streamed copy
 		vd1_dma_load::note(range.start, range.length()); // vanillad1 (X550 R2)
+
+		if (range.length() >= 0x40000) // vanillad1 (X550 R2) PTLOAD, modes 1 and 3: the snapshot, from the bytes the card will read
+		{
+			if (const u32 vd1_pt = vd1::live(vd1::lf::SP95); vd1_pt & 1)
+			{
+				vd1_dma_pt::keep(range.start, range.length(), static_cast<const u8*>(dst));
+			}
+		}
 
 		// NOTE: Do not unmap. This can be extremely slow on some platforms.
 	}
@@ -623,6 +645,8 @@ namespace vk
 
 	void unmap_dma(u32 local_address, u32 length)
 	{
+		vd1_dma_pt::drop_ext(local_address & s_dma_block_mask, utils::align(local_address + length, static_cast<u32>(s_dma_block_length)), false); // vanillad1 (X550 R2) PTLOAD
+
 		std::lock_guard lock(g_dma_mutex);
 
 		const u32 start = (local_address & s_dma_block_mask);
@@ -705,6 +729,217 @@ namespace vk
 		sync_dma_impl<true>(local_address, length);
 	}
 
+	// vanillad1 (X550 R2) PTLOAD (live SP95). A texture upload from guest memory maps the range as a DMA block and loads
+	// it; a passthrough block needs no copy, a staged one is copied in whole (dma_block::load). The two hand-off buffers
+	// are staged by VANILLAD1_PT_DENY: with passthrough the card's READ-BACKS land in guest memory past the texture
+	// cache's flush exclusions (the white band, L20.2). A load is the card reading, so that fault does not apply to it;
+	// what changes is the moment of the read: a staged load is a snapshot taken at this call, a passthrough load reads
+	// guest memory when the copy command executes. They give the same picture when nothing writes the range in between.
+	//   1 = check only: the load is staged as before and its snapshot kept; when the next read-back is about to be
+	//       written into the range (dma_block::flush: by then the card has executed every command recorded before that
+	//       read-back, the load's included, and the next frame's producers have not written yet) guest memory is compared
+	//       with the snapshot. Same = nothing wrote the range from the load to the next read-back, so a passthrough read
+	//       at any moment in between sees the very bytes. Differ = something wrote it in that span: counted, with the first
+	//       differing byte and the number of 4 KiB pages that differ. (Stricter than needed: a write after the card's read
+	//       also counts.) A load replaced by the next load with no read-back in between is counted "not judged".
+	//   2 = passthrough loads: a range of 256 KiB or more whose block is staged is read through one buffer imported from
+	//       host memory for loads only (grown to cover the ranges asked, 16 MiB at most). The staged block stays and takes
+	//       the read-backs exactly as before. No copy.
+	//   3 = 2 with 1's comparison (the snapshot is then an extra copy: a test mode).
+	namespace vd1_dma_pt
+	{
+		struct track_t { u32 start = 0, len = 0; bool live = false; std::vector<u8> copy; u64 same = 0, diff = 0; };
+
+		std::mutex g_lock;
+		track_t g_tracks[4];
+		u64 g_unjudged = 0, g_pt_loads = 0, g_pt_bytes = 0, g_refused = 0;
+		u32 g_last_diff[3]{}; // start, the first differing byte, 4 KiB pages that differ
+
+		u32 g_ext_base = 0, g_ext_size = 0;
+		std::unique_ptr<vk::buffer> g_ext;
+
+		// The snapshot the card reads (staged) or would have read at this call (passthrough): src = those bytes
+		void keep(u32 start, u32 len, const u8* src)
+		{
+			std::lock_guard lock(g_lock);
+			track_t* t = nullptr;
+			for (auto& x : g_tracks)
+			{
+				if (x.len && x.start == start) { t = &x; break; }
+				if (!x.len && !t) t = &x;
+			}
+			if (!t)
+			{
+				return; // more than four start addresses: not tracked
+			}
+			if (t->live)
+			{
+				g_unjudged++;
+			}
+			t->start = start;
+			t->len = len;
+			t->copy.resize(len);
+			std::memcpy(t->copy.data(), src, len);
+			t->live = true;
+		}
+
+		// A staged read-back is about to be written into guest memory over "range"
+		void before_writeback(const utils::address_range32& range)
+		{
+			std::lock_guard lock(g_lock);
+			for (auto& t : g_tracks)
+			{
+				if (!t.live || range.start >= t.start + t.len || range.end < t.start)
+				{
+					continue;
+				}
+
+				t.live = false;
+				const u8* now = vm::get_super_ptr<const u8>(t.start);
+
+				if (std::memcmp(now, t.copy.data(), t.len) == 0)
+				{
+					t.same++;
+					continue;
+				}
+
+				t.diff++;
+				u32 first = umax, pages = 0;
+				for (u32 o = 0; o < t.len; o += 4096)
+				{
+					const u32 n = std::min<u32>(4096, t.len - o);
+					if (std::memcmp(now + o, t.copy.data() + o, n) != 0)
+					{
+						pages++;
+						if (first == umax)
+						{
+							first = o;
+							while (now[first] == t.copy[first]) first++;
+						}
+					}
+				}
+				g_last_diff[0] = t.start;
+				g_last_diff[1] = first;
+				g_last_diff[2] = pages;
+			}
+		}
+
+		// SP95 = 2 or 3: the buffer over host memory for [start, start + len), or nothing (the load is then staged)
+		vk::buffer* ext_for(u32 start, u32 len)
+		{
+			if (!rsx::get_current_renderer()->get_backend_config().supports_passthrough_dma)
+			{
+				return nullptr;
+			}
+
+			const u32 lo = start & s_dma_block_mask;
+			const u32 hi = utils::align<u32>(start + len, static_cast<u32>(s_dma_block_length));
+
+			if (g_ext && lo >= g_ext_base && hi <= g_ext_base + g_ext_size)
+			{
+				return g_ext.get();
+			}
+
+			const u32 nlo = g_ext ? std::min(lo, g_ext_base) : lo;
+			const u32 nhi = g_ext ? std::max(hi, g_ext_base + g_ext_size) : hi;
+
+			if (nhi - nlo > 0x1000000 || !vm::check_addr(nlo, 0, nhi - nlo) || !test_host_pointer(nlo, nhi - nlo))
+			{
+				g_refused++;
+				return nullptr;
+			}
+
+			if (g_ext)
+			{
+				vk::get_resource_manager()->dispose(g_ext); // commands already recorded may still read it: the collector frees it
+			}
+
+			g_ext = std::make_unique<vk::buffer>(*g_render_device,
+				VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				vm::get_super_ptr<void>(nlo),
+				nhi - nlo);
+			g_ext_base = nlo;
+			g_ext_size = nhi - nlo;
+			rsx_log.notice("vanillad1: PTLOAD: a passthrough buffer for loads over 0x%x-0x%x (SP95)", nlo, nhi - 1);
+			return g_ext.get();
+		}
+
+		void drop_ext(u32 start, u32 end, bool all)
+		{
+			std::lock_guard lock(g_lock);
+			if (g_ext && (all || (start < g_ext_base + g_ext_size && end > g_ext_base)))
+			{
+				vk::get_resource_manager()->dispose(g_ext);
+				g_ext_base = g_ext_size = 0;
+			}
+		}
+
+		std::string take_line()
+		{
+			std::lock_guard lock(g_lock);
+			std::string rows;
+			for (auto& t : g_tracks)
+			{
+				if (t.len) fmt::append(rows, " 0x%08x same %llu differ %llu", t.start, t.same, t.diff);
+			}
+			std::string out = fmt::format("SP95=%u: passthrough loads %llu, %.1f MiB not copied, refused %llu; compare (running totals):%s; not judged %llu; "
+				"the last difference: start 0x%x first byte 0x%x pages %u",
+				vd1::live(vd1::lf::SP95), g_pt_loads, g_pt_bytes / 1048576., g_refused, rows.empty() ? " none" : rows, g_unjudged,
+				g_last_diff[0], g_last_diff[1], g_last_diff[2]);
+			g_pt_loads = g_pt_bytes = 0;
+			return out;
+		}
+	}
+
+	dma_mapping_handle map_dma_for_load(u32 local_address, u32 length)
+	{
+		const dma_mapping_handle staged = map_dma(local_address, length); // the block, as before: it takes the read-backs in every mode
+		const u32 mode = length >= 0x40000 ? vd1::live(vd1::lf::SP95) : 0u;
+
+		if (mode)
+		{
+			bool is_staged = false;
+			{
+				reader_lock lock(g_dma_mutex);
+				if (auto found = g_dma_pool.find(local_address & s_dma_block_mask); found != g_dma_pool.end())
+				{
+					is_staged = !dynamic_cast<dma_block_EXT*>(found->second->head());
+				}
+			}
+
+			if (is_staged && mode >= 2)
+			{
+				vk::buffer* ext = nullptr;
+				{
+					std::lock_guard lock(vd1_dma_pt::g_lock);
+					ext = vd1_dma_pt::ext_for(local_address, length);
+					if (ext)
+					{
+						vd1_dma_pt::g_pt_loads++;
+						vd1_dma_pt::g_pt_bytes += length;
+					}
+				}
+
+				if (ext)
+				{
+					if (mode == 3)
+					{
+						vd1_dma_pt::keep(local_address, length, vm::get_super_ptr<const u8>(local_address));
+					}
+
+					vd1_dma_load::note(local_address, 0); // the line's clock runs on a frame of passthrough loads too
+					return { local_address - vd1_dma_pt::g_ext_base, ext };
+				}
+			}
+
+			load_dma(local_address, length); // staged: dma_block::load keeps the snapshot in modes 1 and 3
+			return staged;
+		}
+
+		load_dma(local_address, length);
+		return staged;
+	}
+
 	void flush_dma(u32 local_address, u32 length)
 	{
 		sync_dma_impl<false>(local_address, length);
@@ -712,6 +947,7 @@ namespace vk
 
 	void clear_dma_resources()
 	{
+		vd1_dma_pt::drop_ext(0, 0, true); // vanillad1 (X550 R2) PTLOAD
 		g_dma_pool.clear();
 	}
 }

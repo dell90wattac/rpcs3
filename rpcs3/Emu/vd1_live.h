@@ -32,7 +32,7 @@ namespace vd1
 	X(SP81) \
 	X(SP85) X(SP86) \
 	X(SP87) X(SP88) X(SP89) X(SP90) X(SP91) X(SP92) \
-	X(DLYPPU) X(DLYPPUT) X(SP94)
+	X(DLYPPU) X(DLYPPUT) X(SP94) X(SP95)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -70,6 +70,10 @@ namespace vd1
 	// vanillad1: X550 R2 (appended): SP94 = DMANT, a staged DMA load of 256 KiB or more copied with streaming stores
 	// (VK/VKDMA.cpp dma_block::load: 1 use, 2 check: compared with the source after the copy; the line "dma load 10s", SP62=1).
 	// 155 of the 160 flags used: SP94 is 154 (after DLYPPUT; the k-branches have no SP93)
+	// vanillad1: X550 R2 (appended): SP95 = PTLOAD, a texture upload's large load from a staged DMA block (the two hand-off
+	// buffers under VANILLAD1_PT_DENY) read by the card through a passthrough buffer made for loads only; read-backs stay
+	// staged (VK/VKDMA.cpp map_dma_for_load: 1 = check only, the load staged as before and compared; 2 = passthrough loads;
+	// 3 = passthrough + the comparison; the line "dma load 10s", SP62=1). 156 of the 160 used: SP95 is 155
 
 	enum class lf : u32
 	{
