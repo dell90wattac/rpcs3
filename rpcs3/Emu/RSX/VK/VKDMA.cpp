@@ -172,6 +172,83 @@ namespace vk
 		std::mutex g_lock;
 		row_t g_rows[8];
 		u64 g_bytes = 0, g_n = 0, g_other_bytes = 0, g_last_us = 0;
+		u64 g_us = 0, g_nt_n = 0, g_nt_bytes = 0, g_nt_us = 0, g_nt_diff = 0; // SP94 (DMANT); g_nt_diff is a running total
+
+		// vanillad1 (X550 R2) DMANT (live SP94: 1 use, 2 check). The two hand-off buffers (0x445a3a80, 0x44813a80; staged
+		// because VANILLAD1_PT_DENY keeps passthrough off them) are loaded whole once a frame each: 2.5 MB each, 290 MB a
+		// second on the PC at 60 frames a second (k8's "dma load 10s"), the Deck's 2.8 ms a frame in libc's copy. memcpy
+		// reads each destination line before it writes it and leaves both buffers' 5 MB in the caches (the Deck's L3 is
+		// 4 MB for all eight threads; glibc streams only above about three quarters of the cache size). Here a load of
+		// 256 KiB or more is copied with streaming stores: the destination is not read and not cached, and the source is
+		// fetched with the non-temporal hint. The same bytes land at the same moment, so nothing the card reads changes.
+		// 2 = check: the destination is compared with the source after the copy; a difference is counted and the range
+		// copied again with memcpy (a writer to the source in between shows here too).
+		void nt_copy(u8* dst, const u8* src, usz len)
+		{
+#if defined(ARCH_X64)
+			if (const usz head = (64 - (reinterpret_cast<uptr>(dst) & 63)) & 63; head && head <= len)
+			{
+				std::memcpy(dst, src, head);
+				dst += head;
+				src += head;
+				len -= head;
+			}
+
+			for (; len >= 64; dst += 64, src += 64, len -= 64)
+			{
+				_mm_prefetch(reinterpret_cast<const char*>(src) + 512, _MM_HINT_NTA);
+				const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+				const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 16));
+				const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32));
+				const __m128i d = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 48));
+				_mm_stream_si128(reinterpret_cast<__m128i*>(dst), a);
+				_mm_stream_si128(reinterpret_cast<__m128i*>(dst + 16), b);
+				_mm_stream_si128(reinterpret_cast<__m128i*>(dst + 32), c);
+				_mm_stream_si128(reinterpret_cast<__m128i*>(dst + 48), d);
+			}
+
+			_mm_sfence();
+#endif
+			if (len)
+			{
+				std::memcpy(dst, src, len);
+			}
+		}
+
+		// The load's copy, timed. Returns nothing: note() books the range afterwards.
+		void copy(u8* dst, const u8* src, u32 len)
+		{
+			const u32 mode = len >= 0x40000 ? vd1::live(vd1::lf::SP94) : 0u;
+			const u64 t0 = get_system_time();
+
+			if (!mode)
+			{
+				std::memcpy(dst, src, len);
+			}
+			else
+			{
+				nt_copy(dst, src, len);
+			}
+
+			const u64 dt = get_system_time() - t0;
+			bool diff = false;
+
+			if (mode == 2 && std::memcmp(dst, src, len) != 0)
+			{
+				diff = true;
+				std::memcpy(dst, src, len);
+			}
+
+			std::lock_guard lock(g_lock);
+			g_us += dt;
+			if (mode)
+			{
+				g_nt_n++;
+				g_nt_bytes += len;
+				g_nt_us += dt;
+				g_nt_diff += diff;
+			}
+		}
 
 		void note(u32 start, u32 len)
 		{
@@ -219,8 +296,10 @@ namespace vk
 				{
 					if (r.n) fmt::append(rows, " 0x%08x %.1f MiB (%llu loads, up to 0x%x bytes)", r.start, r.bytes / 1048576., r.n, r.len);
 				}
-				rsx_log.notice("vanillad1: dma load 10s: %llu loads copied %.1f MiB of guest memory into staged blocks; by start address:%s; other addresses %.1f MiB",
-					g_n, g_bytes / 1048576., rows, g_other_bytes / 1048576.);
+				rsx_log.notice("vanillad1: dma load 10s: %llu loads copied %.1f MiB of guest memory into staged blocks in %.1f ms; by start address:%s; "
+					"other addresses %.1f MiB; SP94=%u: streamed %llu loads, %.1f MiB in %.1f ms, check differ %llu (a running total)",
+					g_n, g_bytes / 1048576., g_us / 1000., rows, g_other_bytes / 1048576.,
+					vd1::live(vd1::lf::SP94), g_nt_n, g_nt_bytes / 1048576., g_nt_us / 1000., g_nt_diff);
 			}
 
 			for (auto& r : g_rows)
@@ -228,6 +307,7 @@ namespace vk
 				r = {};
 			}
 			g_bytes = g_n = g_other_bytes = 0;
+			g_us = g_nt_n = g_nt_bytes = g_nt_us = 0;
 			g_last_us = now;
 		}
 	}
@@ -243,7 +323,7 @@ namespace vk
 
 		auto src = vm::get_super_ptr(range.start);
 		auto dst = map_range(range);
-		std::memcpy(dst, src, range.length());
+		vd1_dma_load::copy(static_cast<u8*>(dst), static_cast<const u8*>(src), range.length()); // vanillad1 (X550 R2): memcpy, or SP94's streamed copy
 		vd1_dma_load::note(range.start, range.length()); // vanillad1 (X550 R2)
 
 		// NOTE: Do not unmap. This can be extremely slow on some platforms.
