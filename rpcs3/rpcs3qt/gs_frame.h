@@ -119,6 +119,7 @@ private:
 	u32 m_vd1_menu_seq = 0;          // the last menu start the pointer was put on the cursor for
 	QPoint m_vd1_warp;               // where that put the pointer (window coordinates)
 	bool m_vd1_warp_pending = false; // its move event is still to come
+	bool m_vd1_was_active = false;   // the window was in front at the last tick
 	void vd1_mouse_tick();
 	bool vd1_mouse_event(QEvent* ev);
 	QPoint vd1_picture_centre() const;
