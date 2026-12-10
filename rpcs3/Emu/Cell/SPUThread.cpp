@@ -2067,7 +2067,16 @@ void spu_thread::push_snr(u32 number, u32 value)
 
 void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
 {
-	perf_meter<"DMA"_u32> perf_;
+	// vanillad1 (X550 R2): the meter starts disabled and reads the clock only when the perf report is on. Stock reads it at
+	// every transfer and throws it away (its destructor, and those of the three meters copied from it below, return at once
+	// unless the report is on; nothing else in this function reads it): on the Deck that rdtsc was 7 % of this function,
+	// 0.25 % of every SPU thread (order 003 boot 8). The game sees no difference; the report's sums are as before.
+	perf_meter<"DMA"_u32> perf_(0);
+
+	if (g_cfg.core.perf_report) [[unlikely]]
+	{
+		perf_.restart();
+	}
 
 	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
 
