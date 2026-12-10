@@ -23,6 +23,7 @@
 #include "Emu/Io/interception.h"
 #include "Emu/Io/recording_config.h"
 #include "Input/pad_thread.h"
+#include "Input/keyboard_pad_handler.h" // vanillad1: the key layer (F551)
 
 #include <QApplication>
 #include <QDateTime>
@@ -1297,6 +1298,12 @@ void gs_frame::vd1_mouse_tick()
 		gui_log.notice("vanillad1: mouse layer: the pointer %s", want ? "held" : "free");
 	}
 	st.held = m_vd1_held;
+	if (!active)
+	{
+		// the key layer: a window not in front holds no key (a release may never come)
+		std::lock_guard lock(st.keys_mutex);
+		st.keys.clear();
+	}
 
 #ifdef _WIN32
 	if (!m_vd1_raw && winId())
@@ -1381,19 +1388,41 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 #endif
 		return false;
 	}
+	case QEvent::KeyPress:
+	case QEvent::KeyRelease:
+	{
+		// the key layer (F551 part K): the key's own RPCS3 name ("E", "Shift Left"); the profile's handler sees it too
+		const auto* ke = static_cast<QKeyEvent*>(ev);
+		if (ke->isAutoRepeat()) return false;
+		const std::string name = keyboard_pad_handler::GetKeyName(ke, false);
+		if (!name.empty())
+		{
+			std::lock_guard lock(st.keys_mutex);
+			if (ev->type() == QEvent::KeyPress) st.keys.insert(name);
+			else st.keys.erase(name);
+		}
+		return false;
+	}
 	case QEvent::MouseButtonPress:
 	case QEvent::MouseButtonRelease:
 	{
 		const auto* me = static_cast<QMouseEvent*>(ev);
 		u32 bit = 0;
+		const char* name = nullptr;  // the key layer's names for the other buttons (keyboard_pad_handler's)
 		switch (me->button())
 		{
 		case Qt::LeftButton: bit = 1; break;
 		case Qt::RightButton: bit = 2; break;
-		case Qt::MiddleButton: bit = 4; break;
-		case Qt::BackButton: bit = 8; break;
-		case Qt::ForwardButton: bit = 16; break;
+		case Qt::MiddleButton: bit = 4; name = "Mouse Middle"; break;
+		case Qt::BackButton: bit = 8; name = "Mouse Back"; break;
+		case Qt::ForwardButton: bit = 16; name = "Mouse Fwd"; break;
 		default: break;
+		}
+		if (name && m_vd1_held && !m_vd1_skip_buttons)
+		{
+			std::lock_guard lock(st.keys_mutex);
+			if (ev->type() == QEvent::MouseButtonPress) st.keys.insert(name);
+			else st.keys.erase(name);
 		}
 		if (m_vd1_skip_buttons)
 		{
@@ -1408,7 +1437,10 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 	case QEvent::Wheel:
 	{
 		if (!m_vd1_held) return false;
-		st.wheel += static_cast<QWheelEvent*>(ev)->angleDelta().y() / 120;
+		const int notches = static_cast<QWheelEvent*>(ev)->angleDelta().y() / 120;
+		st.wheel += notches;
+		if (notches > 0) st.wheel_up += notches;
+		if (notches < 0) st.wheel_down -= notches;
 		return true;
 	}
 	// (no FocusOut case: X11's headers define FocusOut as a macro; a lost focus frees the hold, and the tick clears the buttons)

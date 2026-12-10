@@ -9,6 +9,7 @@
 #include "Utilities/mutex.h"
 
 #include <map>
+#include <set>
 #include <mutex>
 #include <string_view>
 #include <string>
@@ -136,6 +137,12 @@ struct vd1_mouse_state
 	atomic_t<u32> bound_y{0};
 	atomic_t<u32> bound_w{0};
 	atomic_t<u32> bound_h{0};
+	// F551 part K, the key layer: the keys held now by their RPCS3 names (keyboard_pad_handler::GetKeyNames: "E",
+	// "Shift Left", "Mouse Middle"), the wheel's notches since the pad thread took them; the window fills them
+	std::mutex keys_mutex;
+	std::set<std::string> keys;
+	atomic_t<s32> wheel_up{0};
+	atomic_t<s32> wheel_down{0};
 };
 
 vd1_mouse_state& vd1_mouse();
