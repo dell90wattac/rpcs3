@@ -1354,6 +1354,24 @@ void gs_frame::vd1_mouse_tick()
 bool gs_frame::vd1_mouse_event(QEvent* ev)
 {
 	vd1_mouse_state& st = vd1_mouse();
+	// the key events by value (QEvent::KeyPress = 6, KeyRelease = 7): X11's headers define KeyPress and KeyRelease as
+	// macros, so the names can't be spelled in a file that sees them (the Linux build)
+	const int type = static_cast<int>(ev->type());
+	if (type == 6 || type == 7)
+	{
+		const bool key_down = type == 6;
+		// the key layer (F551 part K): the key's own RPCS3 name ("E", "Shift Left"); the profile's handler sees it too
+		const auto* ke = static_cast<QKeyEvent*>(ev);
+		if (ke->isAutoRepeat()) return false;
+		const std::string name = keyboard_pad_handler::GetKeyName(ke, false);
+		if (!name.empty())
+		{
+			std::lock_guard lock(st.keys_mutex);
+			if (key_down) st.keys.insert(name);
+			else st.keys.erase(name);
+		}
+		return false;
+	}
 	switch (ev->type())
 	{
 	case QEvent::MouseMove:
@@ -1386,21 +1404,6 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 			}
 		}
 #endif
-		return false;
-	}
-	case QEvent::KeyPress:
-	case QEvent::KeyRelease:
-	{
-		// the key layer (F551 part K): the key's own RPCS3 name ("E", "Shift Left"); the profile's handler sees it too
-		const auto* ke = static_cast<QKeyEvent*>(ev);
-		if (ke->isAutoRepeat()) return false;
-		const std::string name = keyboard_pad_handler::GetKeyName(ke, false);
-		if (!name.empty())
-		{
-			std::lock_guard lock(st.keys_mutex);
-			if (ev->type() == QEvent::KeyPress) st.keys.insert(name);
-			else st.keys.erase(name);
-		}
 		return false;
 	}
 	case QEvent::MouseButtonPress:
