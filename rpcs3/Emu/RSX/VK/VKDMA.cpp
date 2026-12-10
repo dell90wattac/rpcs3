@@ -8,6 +8,7 @@
 #include "Utilities/mutex.h"
 
 #include "util/asm.hpp"
+#include "Emu/vd1_live.h"
 #include <unordered_map>
 #include <cstdlib>
 
@@ -159,6 +160,78 @@ namespace vk
 		// NOTE: Do not unmap. This can be extremely slow on some platforms.
 	}
 
+	// vanillad1 (X550 R2): what the staged loads copy. Order 009's profile (the Deck, the ship fight) has libc's copy at
+	// 9.9 % of the graphics thread, about 2.8 ms a frame, and the one caller perf could name is sync_dma_impl<true>: a
+	// load = a memcpy of guest memory into a staged block's buffer before the card reads it (a passthrough block copies
+	// nothing). Counted always (a few adds beside a copy of kilobytes to megabytes); printed every 10 s with live SP62=1:
+	// "dma load 10s": the loads, the MiB, and the eight ranges with the most bytes.
+	namespace vd1_dma_load
+	{
+		struct row_t { u32 start = 0, len = 0; u64 bytes = 0, n = 0; };
+
+		std::mutex g_lock;
+		row_t g_rows[8];
+		u64 g_bytes = 0, g_n = 0, g_other_bytes = 0, g_last_us = 0;
+
+		void note(u32 start, u32 len)
+		{
+			std::lock_guard lock(g_lock);
+			g_bytes += len;
+			g_n++;
+
+			row_t* slot = nullptr;
+			for (auto& r : g_rows)
+			{
+				if (r.n && r.start == start)
+				{
+					slot = &r;
+					break;
+				}
+				if (!r.n && !slot)
+				{
+					slot = &r;
+				}
+			}
+
+			if (slot)
+			{
+				slot->start = start;
+				slot->len = std::max(slot->len, len);
+				slot->bytes += len;
+				slot->n++;
+			}
+			else
+			{
+				g_other_bytes += len;
+			}
+
+			const u64 now = get_system_time();
+			if (now - g_last_us < 10'000'000)
+			{
+				return;
+			}
+
+			if (g_last_us && vd1::live(vd1::lf::SP62) == 1)
+			{
+				std::sort(std::begin(g_rows), std::end(g_rows), [](const row_t& a, const row_t& b) { return a.bytes > b.bytes; });
+				std::string rows;
+				for (const auto& r : g_rows)
+				{
+					if (r.n) fmt::append(rows, " 0x%08x %.1f MiB (%llu loads, up to 0x%x bytes)", r.start, r.bytes / 1048576., r.n, r.len);
+				}
+				rsx_log.notice("vanillad1: dma load 10s: %llu loads copied %.1f MiB of guest memory into staged blocks; by start address:%s; other addresses %.1f MiB",
+					g_n, g_bytes / 1048576., rows, g_other_bytes / 1048576.);
+			}
+
+			for (auto& r : g_rows)
+			{
+				r = {};
+			}
+			g_bytes = g_n = g_other_bytes = 0;
+			g_last_us = now;
+		}
+	}
+
 	void dma_block::load(const utils::address_range32& range)
 	{
 		if (inheritance_info.parent)
@@ -171,6 +244,7 @@ namespace vk
 		auto src = vm::get_super_ptr(range.start);
 		auto dst = map_range(range);
 		std::memcpy(dst, src, range.length());
+		vd1_dma_load::note(range.start, range.length()); // vanillad1 (X550 R2)
 
 		// NOTE: Do not unmap. This can be extremely slow on some platforms.
 	}
