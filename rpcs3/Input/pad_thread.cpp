@@ -25,6 +25,7 @@
 #include "Emu/System.h"
 #include "Emu/system_config.h"
 #include "Emu/RSX/RSXThread.h" // vanillad1: virtual pad (P17)
+#include "util/yaml.hpp" // vanillad1: the key layer (F551)
 #include "Emu/system_utils.hpp" // vanillad1: pad reload flag (X234)
 #include "Emu/RSX/Overlays/HomeMenu/overlay_home_menu.h"
 #include "Emu/RSX/Overlays/overlay_message.h"
@@ -477,6 +478,157 @@ static void vd1_mouse_read_settings(vd1_mouse_settings& s)
 	flag("enabled", s.enabled);
 }
 
+// vanillad1: the key layer (F551 part K): <the settings' folder>/keybinds.json (the launcher writes it from the Controls
+// screen; read again within 0.5 s of a change, so a rebind is live). {"actions": [{"name", "keys": [RPCS3 key names, or
+// "Wheel Up" / "Wheel Down"], "pad": [pad buttons: Cross Circle Square Triangle L1 R1 L2 R2 L3 R3 Start Select Up Down Left
+// Right], "kind": press | tap | hold | toggle, "ms": n, "when": world | menu | any}]}. press: the buttons while a key is
+// held; tap: the buttons for ms at a key's press, whatever the key does after; hold: at least ms, and on while a key is
+// held; toggle: a key's press latches the buttons on or off (a world action's latch drops when the world does). A wheel
+// notch is a press of its name for one tap. The game's rules (which button aims, how long a hold is) live in the file.
+struct vd1_action
+{
+	std::string name;
+	std::vector<std::string> keys;
+	u32 d1 = 0, d2 = 0;          // CELL_PAD_BTN_OFFSET_DIGITAL1 / DIGITAL2 bits
+	int kind = 0;                // 0 press, 1 tap, 2 hold, 3 toggle
+	u32 ms = 120;
+	int when = 0;                // 0 any, 1 world, 2 menu
+	bool was = false, latched = false;
+	std::chrono::steady_clock::time_point until{};
+};
+
+static bool vd1_pad_bits(const std::string& b, u32& d1, u32& d2)
+{
+	static const std::map<std::string, std::pair<u32, u32>> s_bits = {
+		{"Cross", {0, CELL_PAD_CTRL_CROSS}}, {"Circle", {0, CELL_PAD_CTRL_CIRCLE}}, {"Square", {0, CELL_PAD_CTRL_SQUARE}},
+		{"Triangle", {0, CELL_PAD_CTRL_TRIANGLE}}, {"L1", {0, CELL_PAD_CTRL_L1}}, {"R1", {0, CELL_PAD_CTRL_R1}},
+		{"L2", {0, CELL_PAD_CTRL_L2}}, {"R2", {0, CELL_PAD_CTRL_R2}}, {"L3", {CELL_PAD_CTRL_L3, 0}}, {"R3", {CELL_PAD_CTRL_R3, 0}},
+		{"Start", {CELL_PAD_CTRL_START, 0}}, {"Select", {CELL_PAD_CTRL_SELECT, 0}}, {"Up", {CELL_PAD_CTRL_UP, 0}},
+		{"Down", {CELL_PAD_CTRL_DOWN, 0}}, {"Left", {CELL_PAD_CTRL_LEFT, 0}}, {"Right", {CELL_PAD_CTRL_RIGHT, 0}}};
+	const auto it = s_bits.find(b);
+	if (it == s_bits.end()) return false;
+	d1 |= it->second.first;
+	d2 |= it->second.second;
+	return true;
+}
+
+static std::vector<vd1_action> vd1_load_actions(const std::string& path)
+{
+	std::vector<vd1_action> out;
+	fs::file f(path);
+	if (!f) return out;
+	auto [root, error] = yaml_load(f.to_string());
+	if (!error.empty())
+	{
+		input_log.error("vanillad1: key layer: %s: %s", path, error);
+		return out;
+	}
+	// no exceptions in this build: as<T>(fallback) never throws; a bad value takes the fallback
+	for (const auto& a : root["actions"])
+	{
+		vd1_action act;
+		act.name = a["name"].as<std::string>(std::string("?"));
+		for (const auto& k : a["keys"])
+		{
+			const std::string key = k.as<std::string>(std::string());
+			if (!key.empty()) act.keys.push_back(key);
+		}
+		bool ok = true;
+		for (const auto& b : a["pad"]) ok = vd1_pad_bits(b.as<std::string>(std::string()), act.d1, act.d2) && ok;
+		const std::string kind = a["kind"].as<std::string>(std::string("press"));
+		act.kind = kind == "tap" ? 1 : kind == "hold" ? 2 : kind == "toggle" ? 3 : 0;
+		act.ms = std::clamp(a["ms"].as<u32>(120u), 16u, 5000u);
+		const std::string when = a["when"].as<std::string>(std::string("any"));
+		act.when = when == "world" ? 1 : when == "menu" ? 2 : 0;
+		if (!ok || act.keys.empty() || !(act.d1 | act.d2))
+		{
+			input_log.error("vanillad1: key layer: action '%s' skipped (no keys, or a pad button not known)", act.name);
+			continue;
+		}
+		out.push_back(std::move(act));
+	}
+	return out;
+}
+
+// The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes
+static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
+{
+	using clock = std::chrono::steady_clock;
+	static std::vector<vd1_action> s_actions;
+	static std::string s_path;
+	static s64 s_mtime = -1;
+	static clock::time_point s_next{};
+	const clock::time_point now = clock::now();
+
+	if (now >= s_next)
+	{
+		s_next = now + std::chrono::milliseconds(500);
+		if (s_path.empty())
+		{
+			const std::string& m = vd1_mouse_path();
+			const usz slash = m.find_last_of("/\\");
+			s_path = (slash == umax ? std::string() : m.substr(0, slash + 1)) + "keybinds.json";
+		}
+		fs::stat_t info{};
+		const s64 mtime = fs::get_stat(s_path, info) ? info.mtime : -2;
+		if (mtime != s_mtime)
+		{
+			s_mtime = mtime;
+			s_actions = vd1_load_actions(s_path);
+			input_log.success("vanillad1: key layer: %u action(s) from %s", static_cast<u32>(s_actions.size()), s_path);
+		}
+	}
+	if (s_actions.empty()) return;
+
+	vd1_mouse_state& st = vd1_mouse();
+	std::set<std::string> keys;
+	{
+		std::lock_guard lock(st.keys_mutex);
+		keys = st.keys;
+	}
+	const s32 up = st.wheel_up.exchange(0), down = st.wheel_down.exchange(0);
+	if (up > 0) keys.insert("Wheel Up");
+	if (down > 0) keys.insert("Wheel Down");
+
+	for (vd1_action& a : s_actions)
+	{
+		const bool fits = a.when == 0 || static_cast<u32>(a.when) == mode;
+		bool down_now = false;
+		for (const std::string& k : a.keys) down_now = down_now || keys.contains(k);
+		const bool pressed = down_now && !a.was;
+		a.was = down_now;
+		if (!fits)
+		{
+			if (a.when == 1) a.latched = false;
+			continue;
+		}
+		bool on = false;
+		switch (a.kind)
+		{
+		case 1: // tap
+			if (pressed) a.until = now + std::chrono::milliseconds(a.ms);
+			on = now < a.until;
+			break;
+		case 2: // hold
+			if (pressed) a.until = now + std::chrono::milliseconds(a.ms);
+			on = down_now || now < a.until;
+			break;
+		case 3: // toggle
+			if (pressed) a.latched = !a.latched;
+			on = a.latched;
+			break;
+		default: // press
+			on = down_now;
+			break;
+		}
+		if (on)
+		{
+			d1 |= a.d1;
+			d2 |= a.d2;
+		}
+	}
+}
+
 static void vd1_mouse_apply(Pad& pad)
 {
 	if (!vd1_mouse_enabled()) return;
@@ -577,16 +729,18 @@ static void vd1_mouse_apply(Pad& pad)
 	*wr(0x04) = (menu && s_owns) ? 1u : 0u;
 	*wr(0x00) = vd1_mouse_magic;
 
-	// the buttons: R2 / L2 in a world, Cross / Circle elsewhere (menus, loads, cutscenes)
+	// the buttons: R2 / L2 in a world, Cross / Circle elsewhere (menus, loads, cutscenes); then the key layer's actions
 	const u32 b = held ? st.buttons.load() : 0;
-	u32 d2 = 0;
+	u32 d1 = 0, d2 = 0;
 	if (b & 1) d2 |= world ? CELL_PAD_CTRL_R2 : CELL_PAD_CTRL_CROSS;
 	if (b & 2) d2 |= world ? CELL_PAD_CTRL_L2 : CELL_PAD_CTRL_CIRCLE;
-	if (!d2) return;
+	if (s_set.enabled) vd1_keys_apply(mode, d1, d2);
+	if (!d1 && !d2) return;
 
 	for (ButtonExternal& button : pad.m_buttons_external)
 	{
-		if (button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL2 && (d2 & button.m_outKeyCode))
+		const u32 mask = button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL2 ? d2 : button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 ? d1 : 0u;
+		if (mask & button.m_outKeyCode)
 		{
 			button.m_pressed = true;
 			button.m_value = 255;
