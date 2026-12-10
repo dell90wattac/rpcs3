@@ -7768,7 +7768,7 @@ void VKGSRender::vd1_nsdsm_boot()
 	{
 		m_vd1_sdsm_on = true;
 	}
-	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check, 3 native with the copy's last page flushed too, 4 native with a helper's flush of the next buffer, 5 the SPUs with that flush; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
+	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check, 3 native with the copy's last page flushed too, 4 native with a helper's flush of the next buffer, 5 the SPUs with that flush, 6 as 4 with the flush after the frame's end; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
 		mode, helpers, avx2 ? 1u : 0u, avx2 ? "AVX2 + FMA" : "scalar: the same words, slowly",
 		m_vd1_sdsm_on ? "armed" : "not armed: SP87 set later does nothing on this boot",
 		card > sd_stats ? "; VANILLAD1_GPU_SDSM's pass keeps the frame while it is set" : "");
@@ -7828,7 +7828,7 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 	}
 
 	const u64 t0 = get_system_time();
-	const bool use = nmode == 1 || nmode == 3 || nmode == 4; // 3 = 1 with the last page's flush below, 4 = 1 with the helper's flush
+	const bool use = nmode == 1 || nmode == 3 || nmode == 4 || nmode == 6; // 3 = 1 with the last page's flush below, 4 and 6 = 1 with the helper's flush
 
 	const auto ensure_pool = [this]()
 	{
@@ -7948,10 +7948,13 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 	s.w = w;
 	s.h = h;
 	s.state = use ? 1 : 2;
-	if (nmode == 4)
+	if (nmode == 4 || nmode == 6)
 	{
-		// SP87=4: helper 0, after its tiles, flushes the buffer behind the depth copy (needs SP88 >= 1)
-		s.pool.publish_with_task(std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers), z_ea + npx * 4u + 0x1000u);
+		// SP87=4: helper 0, after its tiles, flushes the buffer behind the depth copy (needs SP88 >= 1). SP87=6: the same,
+		// but the flush waits (1.5 ms at most) until this thread has written the frame's end: order 009's SP87=4 window
+		// has this thread's write of half_b in the fault handler 1.06 ms a frame, behind the helper's hold of the cache
+		// lock, and the finish 1,530 us against 650 with SP87=1.
+		s.pool.publish_with_task(std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers), z_ea + npx * 4u + 0x1000u, nmode == 6);
 	}
 	else
 	{
@@ -7999,8 +8002,24 @@ void VKGSRender::vd1_nsdsm_helper_flush(u32 ea)
 	}
 
 	s_vd1_hf_guarded++;
+
+	u64 t2 = t1;
+	if (auto& pool = m_vd1_nsd->pool; pool.after_wait_owner.load()) // SP87=6: not while the graphics thread writes the frame's end
+	{
+		while (!pool.owner_done.load() && get_system_time() - t1 < 1500)
+		{
+			for (u32 i = 0; i < 64; i++)
+			{
+				utils::pause();
+			}
+		}
+
+		t2 = get_system_time();
+		s_vd1_hf_wait_us += t2 - t1;
+	}
+
 	on_access_violation(ea, false);
-	s_vd1_hf_flush_us += get_system_time() - t1;
+	s_vd1_hf_flush_us += get_system_time() - t2;
 }
 
 namespace
@@ -8070,6 +8089,7 @@ void VKGSRender::vd1_nsdsm_finish(bool late)
 	static const u8 s_zero[128]{};
 	vd1_sd_guest_write(pw(0x25c), s_zero, 128);   // the release: the RSX goes on
 	s.state = 0;
+	s.pool.owner_done.store(1); // SP87=6: the helper's flush may start
 
 	const u64 took = get_system_time() - t0;
 	n.finish_us += took;

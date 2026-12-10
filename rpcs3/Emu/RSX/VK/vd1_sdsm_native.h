@@ -535,6 +535,8 @@ namespace vd1_nsdsm
 		void* after_ctx = nullptr;
 		uint32_t after_arg = 0;
 		std::atomic<uint32_t> after{0};
+		std::atomic<uint32_t> after_wait_owner{0}; // SP87=6: the task holds back until the owner says its frame's end is written
+		std::atomic<uint32_t> owner_done{0};       // set by the owner (the host) at that end; cleared by publish_with_task
 
 		std::atomic<uint32_t> next{0};       // the next tile to claim
 		std::atomic<uint32_t> done{0};       // tiles finished, their boxes merged
@@ -676,11 +678,13 @@ namespace vd1_nsdsm
 		}
 
 		// Owner: publish() with the side task asked of helper 0 (helpers >= 1, or nobody would run it)
-		void publish_with_task(uint32_t helpers, uint32_t arg)
+		void publish_with_task(uint32_t helpers, uint32_t arg, bool wait_owner = false)
 		{
 			if (helpers)
 			{
 				after_arg = arg;
+				owner_done.store(0);
+				after_wait_owner.store(wait_owner ? 1 : 0);
 				after.store(1);
 			}
 			publish(helpers);
