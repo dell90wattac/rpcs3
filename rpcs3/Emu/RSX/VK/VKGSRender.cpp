@@ -7067,7 +7067,7 @@ namespace
 	// vanillad1 (X550 R2): the native job's counters, one line every 10 s while SP87 is on
 	struct vd1_nsd_counters
 	{
-		u32 frames = 0, ran = 0, late = 0, guard = 0;
+		u32 frames = 0, ran = 0, late = 0, guard = 0, edge = 0, edge_flush = 0;
 		u32 d_card = 0, d_slot = 0, d_unfilled = 0, d_abort = 0, d_taken = 0, d_shape = 0;
 		u64 label_us = 0, finish_us = 0, finish_max = 0, wait_spins = 0;
 		u32 checks = 0, check_late = 0, sweeps = 0, sweep_guard = 0;
@@ -7094,13 +7094,13 @@ namespace
 		rsx_log.notice("vanillad1: nsdsm 10s: frames=%u ran=%u declined=%u (card=%u slot=%u unfilled=%u abort=%u taken=%u shape=%u) helpers=%u tiles rsx=%u helper=%u "
 			"us label=%.1f us selfjump=%.1f check: frames=%u diff words z=%llu ha=%llu hb=%llu q=%llu box=%llu res=%llu sub=%llu; "
 			"largest last-place difference z=%u hb=%u box=%u res=%u sub=%u; late=%u (check %u) guard=%u selfjump max=%llu us, waited on helpers %llu spins; "
-			"check sweeps=%u guarded inner pages=%u",
+			"check sweeps=%u guarded inner pages=%u; the copy's last page still guarded after the flush=%u, flushed too (SP87=3)=%u",
 			n.frames, n.ran, n.d_card + n.d_slot + n.d_unfilled + n.d_abort + n.d_taken + n.d_shape,
 			n.d_card, n.d_slot, n.d_unfilled, n.d_abort, n.d_taken, n.d_shape,
 			std::min<u32>(vd1::live(vd1::lf::SP88), vd1_nsdsm::max_helpers), t_rsx, t_helper,
 			static_cast<double>(n.label_us) / did, static_cast<double>(n.finish_us) / did,
 			n.checks, n.dz, n.dha, n.dhb, n.dq, n.dbox, n.dres, n.dsub, n.uz, n.uhb, n.ubox, n.ures, n.usub,
-			n.late, n.check_late, n.guard, n.finish_max, n.wait_spins, n.sweeps, n.sweep_guard);
+			n.late, n.check_late, n.guard, n.finish_max, n.wait_spins, n.sweeps, n.sweep_guard, n.edge, n.edge_flush);
 		n = {};
 		n.last_ms = now;
 	}
@@ -7760,7 +7760,7 @@ void VKGSRender::vd1_nsdsm_boot()
 	{
 		m_vd1_sdsm_on = true;
 	}
-	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
+	rsx_log.success("vanillad1: nsdsm: mode=%u helpers=%u avx2=%u (live SP87: 0 off, 1 native, 2 check, 3 native with the copy's last page flushed too; live SP88: helper threads; the tile code is %s; the hooks are %s%s)",
 		mode, helpers, avx2 ? 1u : 0u, avx2 ? "AVX2 + FMA" : "scalar: the same words, slowly",
 		m_vd1_sdsm_on ? "armed" : "not armed: SP87 set later does nothing on this boot",
 		card > sd_stats ? "; VANILLAD1_GPU_SDSM's pass keeps the frame while it is set" : "");
@@ -7820,7 +7820,7 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 	}
 
 	const u64 t0 = get_system_time();
-	const bool use = nmode == 1;
+	const bool use = nmode == 1 || nmode == 3; // 3 = 1 with the last page's flush below
 
 	// The six SPU instances retired exactly as the card's path retires them (the label has not landed: none has started)
 	if (use && !vd1_sd_retire_spus(tile_ea, claim_ea, w, h))
@@ -7865,6 +7865,28 @@ bool VKGSRender::vd1_nsdsm_label(u32 P, u32 nmode)
 		for (u32 page = pg_first; page <= pg_last; page += 0x1000u)
 		{
 			n.sweep_guard += m_texture_cache.vd1_page_locked(page) ? 1u : 0u;
+		}
+	}
+
+	// SP87=3, a test of the Deck's loss (order 005 block S; re/notes/X550/r2/blockS_reading.md). The depth copy ends at
+	// 0x44813A80, where the second hand-off buffer (G-buffer A's copy) starts, so the copy's last page stays guarded by that
+	// buffer's section after the flush above (HO2's finding, above in vd1_sdsm_label). With the SPUs doing the job, their
+	// reads of the copy's last rows fault on that page and write G-buffer A's section back, once a frame, cheaply. With the
+	// job here no SPU touches the page; on the Deck the section is then first hit by SPU writes into the buffer's last rows,
+	// 1.5 times a frame at 2.4 ms each with the card waited for, the graphics thread spinning beside them. Counted in every
+	// mode: the page still guarded here. 3 = this thread raises the read fault the SPU's first read raised (HO2's own
+	// call: the stock CPU-read flush, no picture change).
+	if (use)
+	{
+		if (const u32 last = z_ea + npx * 4u - 1u; m_texture_cache.vd1_page_locked(last))
+		{
+			n.edge++;
+
+			if (nmode == 3)
+			{
+				n.edge_flush++;
+				on_access_violation(last, false);
+			}
 		}
 	}
 
