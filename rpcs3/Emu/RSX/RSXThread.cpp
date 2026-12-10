@@ -65,6 +65,13 @@ extern CellGcmOffsetTable offsetTable;
 extern thread_local std::string(*g_tls_log_prefix)();
 extern atomic_t<u32> g_lv2_preempts_taken;
 
+#ifdef __linux__
+// vanillad1 (X550 R3): a training build (-fprofile-instr-generate) writes its profile only at a normal exit.
+// VANILLAD1_PGO_DUMP_S=n has the graphics thread write it every n seconds as well (not under 10), so a run that
+// is killed still leaves one. Weak: the symbol exists only in a training build, and nothing happens in any other.
+extern "C" int __llvm_profile_write_file(void) __attribute__((weak));
+#endif
+
 LOG_CHANNEL(perf_log, "PERF");
 
 template <>
@@ -3995,10 +4002,45 @@ namespace rsx
 				vd1_p.fp_hit = vd1_p.fp_miss = vd1_p.fp_changed = vd1_p.fp_seed = vd1_p.fp_bad = vd1_p.vp_seed = vd1_p.vp_bad = 0;
 				vd1_fs.last_ms = now;
 
+#ifdef __linux__
+				// vanillad1 (X550 R3): the training build's periodic profile write (see the declaration)
+				if (__llvm_profile_write_file)
+				{
+					static const u64 s_dump_ms = []() -> u64
+					{
+						const char* e = ::getenv("VANILLAD1_PGO_DUMP_S");
+						const long n = e ? std::strtol(e, nullptr, 10) : 0;
+						return n > 0 ? static_cast<u64>(n < 10 ? 10 : n) * 1000 : 0;
+					}();
+					static u64 s_dump_last = now;
+
+					if (s_dump_ms && now - s_dump_last >= s_dump_ms)
+					{
+						s_dump_last = now;
+						const u64 t0 = get_system_time();
+						const int rc = __llvm_profile_write_file();
+						rsx_log.warning("vanillad1: x550 pgo: the profile written (rc %d, %u ms; VANILLAD1_PGO_DUMP_S=%u)", rc,
+							static_cast<u32>((get_system_time() - t0) / 1000), static_cast<u32>(s_dump_ms / 1000));
+					}
+				}
+#endif
+
 				// vanillad1 (X466.2): the SPU return shortcut's lookups (VANILLAD1_SPU_MIRROR_STATS=1; unlocked counters)
 				if (const u64 hits = std::exchange(vd1::g_spu_mirror_stats[0], 0), misses = std::exchange(vd1::g_spu_mirror_stats[1], 0); hits | misses)
 				{
 					rsx_log.notice("vanillad1: spu mirror 10s hits=%u misses=%u", hits, misses);
+				}
+
+				// vanillad1 (X550 R1): the SPU recompiler's check counters (SP90=2: the insertion masks on $sp)
+				if (const u64 masks = std::exchange(vd1::g_spu_x550_stats[0], 0), unal = vd1::g_spu_x550_stats[1]; masks | unal) // [1]: a running total, never reset
+				{
+					rsx_log.notice("vanillad1: x550 spu 10s: SPUMASK check: masks on $sp %u, $sp not a multiple of 16 %u (a running total)", masks, unal);
+				}
+
+				// vanillad1 (X550 R1a): the entry memo's check (SP89=2): "wrong" must stay 0
+				if (const u64 ent = std::exchange(vd1::g_spu_x550_stats[2], 0), hit = std::exchange(vd1::g_spu_x550_stats[3], 0), wrong = vd1::g_spu_x550_stats[4]; ent | hit | wrong) // [4]: a running total, never reset
+				{
+					rsx_log.notice("vanillad1: x550 spu 10s: SPUENT check: entries with a memo %u, memo said unchanged %u, of those the real check failed %u (a running total)", ent, hit, wrong);
 				}
 			}
 		}

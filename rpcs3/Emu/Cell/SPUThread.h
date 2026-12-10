@@ -16,6 +16,11 @@
 
 #include <span>
 
+namespace vd1
+{
+	extern bool g_x550_ent; // vanillad1 (X550 R1a): Emu/vd1_live.h
+}
+
 LOG_CHANNEL(spu_log, "SPU");
 
 struct lv2_event_queue;
@@ -840,6 +845,47 @@ public:
 	u8 cpu_work_iteration_count = 0;
 
 	std::array<v128, 0x4000> stack_mirror; // Return address information
+
+	// vanillad1 (X550 R1a): the entry check remembered (SPULLVMRecompiler.cpp, SP89). Every write the EMULATOR makes into this
+	// local store (an MFC GET and a list's elements, GETLLAR's line, the compiled code's own GET, write_ls, a PUT from another
+	// thread of the group) counts up the cells it touches, at two sizes: 256 bytes and 4 KiB. An SPU program's entry function
+	// remembers {its id, the sum of the cells it covers} in this thread, keyed by its actual pc, and skips its code check
+	// while both still match. The counters only grow and the sums are u64, so an equal sum means no cell of the program was
+	// written. NOT seen: a store instruction of the SPU itself into code (stock code has the same blind spot inside a
+	// program) and the fork's native job paths, which write the data the SPU's stores would have. SP89=2 runs the real check
+	// beside the memo and counts a disagreement.
+	std::array<u64, 1024> vd1_ls_epoch0{}; // 256-byte cells
+	std::array<u64, 64> vd1_ls_epoch1{};   // 4 KiB cells
+
+	struct vd1_ent_memo_t
+	{
+		u64 id;
+		u64 esum;
+	};
+
+	std::array<vd1_ent_memo_t, 4096> vd1_ent_memo{}; // slot = (pc >> 2) & 4095
+
+	// May be called from another thread (a PUT into this local store): plain adds, the owner only reads
+	void vd1_ls_written(u32 lsa, u32 size)
+	{
+		if (!vd1::g_x550_ent || !size)
+		{
+			return;
+		}
+
+		lsa &= 0x3ffff;
+		const u32 end = lsa + size - 1;
+
+		for (u32 c = lsa >> 8; c <= end >> 8; c++)
+		{
+			vd1_ls_epoch0[c & 1023]++;
+		}
+
+		for (u32 c = lsa >> 12; c <= end >> 12; c++)
+		{
+			vd1_ls_epoch1[c & 63]++;
+		}
+	}
 	std::array<u32, 8> raddr_busy_wait_addr{}; // Return address information
 
 	const char* current_func{}; // Current STOP or RDCH blocking function

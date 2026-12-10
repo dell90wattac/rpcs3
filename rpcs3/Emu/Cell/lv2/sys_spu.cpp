@@ -1875,6 +1875,8 @@ error_code sys_spu_thread_write_ls(ppu_thread& ppu, u32 id, u32 lsa, u64 value, 
 		return CELL_ESTAT;
 	}
 
+	thread->vd1_ls_written(lsa, type); // vanillad1 (X550 R1a): the entry memo's writers (SPUThread.h)
+
 	switch (type)
 	{
 	case 1: thread->_ref<u8>(lsa) = static_cast<u8>(value); break;
@@ -1883,6 +1885,8 @@ error_code sys_spu_thread_write_ls(ppu_thread& ppu, u32 id, u32 lsa, u64 value, 
 	case 8: thread->_ref<u64>(lsa) = value; break;
 	default: fmt::throw_exception("Unreachable");
 	}
+
+	thread->vd1_ls_written(lsa, type); // vanillad1 (X550 R1a): and after the write (another thread's local store)
 
 	return CELL_OK;
 }

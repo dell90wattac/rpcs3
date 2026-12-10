@@ -23,7 +23,12 @@ namespace vd1
 
 	constinit volatile u32* g_live = s_storage;
 
-	u64 g_spu_mirror_stats[2]{}; // vanillad1 (X466.2): hits, misses
+	// vanillad1 (X550): each counter block on cache lines of its own. They stood right behind g_live, so every add from
+	// the SPU programs took the line of the pointer that every vd1::live() on every thread reads (and g_x550_ent's).
+	alignas(64) u64 g_spu_mirror_stats[8]{}; // vanillad1 (X466.2): hits, misses; [2] to [7] fill the line
+	alignas(64) u64 g_spu_x550_stats[8]{}; // vanillad1 (X550 R1): the SPU recompiler's check counters (vd1_live.h)
+	alignas(64) u64 g_vd1_pad_after_stats[8]{}; // keeps what follows off the counters' line
+	bool g_x550_ent = false;   // vanillad1 (X550 R1a): the entry memo is in use (set once, before any program is compiled)
 
 	static const char* const s_names[]
 	{

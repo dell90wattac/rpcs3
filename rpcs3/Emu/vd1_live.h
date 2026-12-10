@@ -30,7 +30,9 @@ namespace vd1
 	X(SP80) X(EXPWB) \
 	X(SP70) X(SP74) \
 	X(SP81) \
-	X(SP85) X(SP86)
+	X(SP85) X(SP86) \
+	X(SP87) X(SP88) X(SP89) X(SP90) X(SP91) X(SP92) \
+	X(DLYPPU) X(DLYPPUT)
 	// vanillad1: X536: SP60 = PREC, the program record (VKGSRender::load_program; 1 use, 2 check)
 	// vanillad1: X536 build 2 texture: SP61 = RMEMO not emptied by a blit (VKDraw.cpp load_texture_env; 1 use, 2 check)
 	// vanillad1: X536 build 2 geometry: SP63 = VXREC, the draw record (VK/vd1_vxenv.h: 1 use, 2 check, 3 write, 4 measure)
@@ -57,6 +59,14 @@ namespace vd1
 	// made of (SPUThread.cpp vd1_jq sw_*, the line "JQSW 10s"; 1 count, 2 also the thread's CPU time on Linux; only with SP70=1
 	// and SP74=1); SP86 = the kept-out SPU's tell with nothing to take (SPUThread.cpp vd1_jq::kt_filter, "KOTELL 10s"; 1 hold it up
 	// to the wait's bound, 2 test only). 146 of the 160 flags used: SP85 and SP86 are 144 and 145 (0-based places in the block)
+	// vanillad1: X550 (appended; the Deck's rewrites, all default 0 = the code as before): SP87 = NSDSM, the shadow job (sdsm) in
+	// native code on the host (VK/vd1_sdsm_native.h: 1 use, 2 check against the SPUs), SP88 = its helper threads (0 = the
+	// graphics thread alone); boot-only words for the SPU recompiler (SPULLVMRecompiler.cpp vd1_x550), read once when the first program is
+	// compiled (the SPU objects are rebuilt at every boot): SP89 = SPUENT (the entry check remembered per thread: 1 use, 2 check), SP90 = SPUMASK (constant masks for stack-relative inserts),
+	// SP91 = SPUGEN (bits: 1 = SPU programs compiled without vzeroupper, 2 = variable inserts by compare and select), SP92 = SPURET (returns kept off the dispatcher).
+	// vanillad1: X550 (appended): DLYPPU = the game's own (PPU) threads run n % slower (lv2.cpp vd1_dlyppu: a busy-wait of n % of each
+	// stretch between two syscalls), DLYPPUT = only the thread 0x1000000 + k (0 = every one; set with DLYPPU=0 it only measures).
+	// 154 of the 160 flags used: SP87 to SP92 are 146 to 151, DLYPPU and DLYPPUT 152 and 153
 
 	enum class lf : u32
 	{
@@ -82,7 +92,16 @@ namespace vd1
 	}
 
 	// vanillad1 (X466.2): the SPU return shortcut's lookups, counted by the LLVM code under VANILLAD1_SPU_MIRROR_STATS=1
-	extern u64 g_spu_mirror_stats[2]; // hits, misses
+	extern u64 g_spu_mirror_stats[8]; // hits, misses; the rest fills its cache line
+
+	// vanillad1 (X550 R1): the SPU recompiler's check counters, added to by the LLVM code (unlocked: diagnostics), printed and
+	// emptied by the RSX thread every 10 s ("x550 spu 10s"): [0] insertion masks made on $sp under SP90=2, [1] those where
+	// $sp was not a multiple of 16; under SP89=2: [2] entries of programs that keep a memo, [3] those where the memo said
+	// "unchanged", [4] those where it said so and the real check failed (must be 0); [5] to [7] are free
+	extern u64 g_spu_x550_stats[8];
+
+	// vanillad1 (X550 R1a): SP89 was not 0 at the first SPU program compiled: spu_thread::vd1_ls_written counts (else it returns)
+	extern bool g_x550_ent;
 
 	// vanillad1 (X549 build 2): JQSW's sites (SP85; SPUThread.cpp vd1_swi and vd1_jq's sw_*). g_sw_on is this thread's flag, set at SPUOUT's marks
 	// only while SP85=1 (with SP70=1 and SP74=1), so a site costs one thread-local load and a predictable branch otherwise.

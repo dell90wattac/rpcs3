@@ -111,10 +111,96 @@ static bool vd1_spu_mirror_stats()
 	return s_on;
 }
 
+// vanillad1 (X550 R1): the SPU recompiler's boot words (vd1_live.h SP89 to SP92). Read ONCE, at the first program compiled, from
+// the live block's boot values (VANILLAD1_LIVE_SET): a later live write changes nothing, so every program of a run is compiled
+// the same way. The SPU objects are not kept on disk (no llvm/ folder outside SPU Debug), so a boot word needs no cache key.
+//   SP89 = SPUENT, the entry function: not 0 = it leaves the state test to the chunk it enters (every chunk's first block
+//          tests it), and a program over 64 bytes remembers its passed code check in the thread (spu_thread::vd1_ent_memo,
+//          SPUThread.h) and skips it while no emulator write touched its cells. 1 = use. 2 = check: the real check always
+//          runs, and vd1::g_spu_x550_stats counts the entries, the memo's "unchanged" and those the real check refused.
+//   SP91 = SPUGEN, two bits of code generation: 1 = no vzeroupper in the SPU programs (the member m_jit below), 2 = an
+//          integer insert at a variable index is a compare and a select, not a trip through the stack
+//          (vd1_select_inserts below), 3 = both. SP92 = SPURET is reserved and unused.
+//   SP90 = SPUMASK: 1 = an insertion mask (cbd / chd / cwd / cdd and the x forms) whose base register is $sp is a constant:
+//          the stack pointer is a multiple of 16 (stock code does this only in Giga's own functions). 2 = check: the stock
+//          code, and vd1::g_spu_x550_stats counts the masks made and those where $sp was not a multiple of 16 (must be 0).
+struct vd1_x550_words
+{
+	u32 ent, mask, inl, ret;
+};
+
+// vanillad1 (X550 R1a): a number per compiled program for the entry memo (never 0, never reused in a run)
+static atomic_t<u64> s_vd1_unit_id{0};
+
+static const vd1_x550_words& vd1_x550()
+{
+	static const vd1_x550_words s_w = []() -> vd1_x550_words
+	{
+		const vd1_x550_words w{vd1::live(vd1::lf::SP89), vd1::live(vd1::lf::SP90), vd1::live(vd1::lf::SP91), vd1::live(vd1::lf::SP92)};
+		spu_log.notice("vanillad1: x550 spu: SPUENT (SP89)=%u SPUMASK (SP90)=%u SPUGEN (SP91)=%u SPURET (SP92)=%u (boot words, read once)", w.ent, w.mask, w.inl, w.ret);
+		vd1::g_x550_ent = w.ent != 0; // the local store's writers count from here on (spu_thread::vd1_ls_written)
+		return w;
+	}();
+	return s_w;
+}
+
+// vanillad1 (X550, SP91 = SPUGEN bit 1): every integer insertelement with a variable index in f becomes a compare and a
+// select: (splat(index) == {0, 1, .. n-1}) ? splat(element) : vector. Without AVX-512, LLVM's x86 backend lowers such an
+// insert through the stack (the vector stored, the element stored into it at the index, all 16 bytes loaded back): a
+// store-forwarding stall each time. The SPU has no scalar store, so compiled SPU code is full of them (cwd / chd / cbd /
+// cdd make the mask, shufb inserts through it): 386 such places carried 22 % of the hot chunks' samples on the Deck
+// (order 002's profile). Called after the function's passes, so the DSL's matchers still saw the insert. An index out
+// of range is poison for insertelement, so the truncated compare may answer anything there (every index here is masked).
+static u32 vd1_select_inserts(llvm::Function& f)
+{
+	std::vector<llvm::InsertElementInst*> list;
+
+	for (auto& bb : f)
+	{
+		for (auto& i : bb)
+		{
+			if (const auto ie = llvm::dyn_cast<llvm::InsertElementInst>(&i); ie && !llvm::isa<llvm::Constant>(ie->getOperand(2)))
+			{
+				if (const auto vt = llvm::dyn_cast<llvm::FixedVectorType>(ie->getType()); vt && vt->getElementType()->isIntegerTy())
+				{
+					list.push_back(ie);
+				}
+			}
+		}
+	}
+
+	for (const auto ie : list)
+	{
+		const auto vt = llvm::cast<llvm::FixedVectorType>(ie->getType());
+		const auto et = vt->getElementType();
+		const u32 n = vt->getNumElements();
+
+		llvm::IRBuilder<> ir(ie);
+		std::vector<llvm::Constant*> iota;
+
+		for (u32 k = 0; k < n; k++)
+		{
+			iota.push_back(llvm::ConstantInt::get(et, k));
+		}
+
+		const auto index = ir.CreateZExtOrTrunc(ie->getOperand(2), et);
+		const auto here = ir.CreateICmpEQ(ir.CreateVectorSplat(n, index), llvm::ConstantVector::get(iota));
+		const auto sel = ir.CreateSelect(here, ir.CreateVectorSplat(n, ie->getOperand(1)), ie->getOperand(0));
+		ie->replaceAllUsesWith(sel);
+		ie->eraseFromParent();
+	}
+
+	return static_cast<u32>(list.size());
+}
+
 class spu_llvm_recompiler : public spu_recompiler_base, public cpu_translator
 {
 	// JIT Instance
-	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string())};
+	// vanillad1 (X550): SP91 = SPUGEN, a boot word of two bits. Bit 0 (1) = the SPU programs are compiled without LLVM's
+	// vzeroupper (jit_compiler flag 0x4). On the Deck (Zen 2) a quarter to a half of a hot entry function's samples sat on
+	// the jump right after the vzeroupper LLVM puts before the tail call into the chunk (order 002's profile). The gateways
+	// keep their own. Bit 1 (2) = variable inserts by compare and select (vd1_select_inserts above). 3 = both.
+	jit_compiler m_jit{{}, jit_compiler::cpu(g_cfg.core.llvm_cpu.to_string()), (vd1_x550().inl & 1) ? 0x4u : 0u};
 
 	// Interpreter table size power
 	const u8 m_interp_magn;
@@ -1641,6 +1727,7 @@ public:
 		, m_interp_magn(interp_magn)
 	{
 		vd1_spu_mirror(); // vanillad1 (X466.2): read (and logged) before anything is compiled
+		vd1_x550(); // vanillad1 (X550 R1): the boot words, read (and logged) before anything is compiled
 	}
 
 	// vanillad1 (X466.2): one add on a counter of vd1::g_spu_mirror_stats (unlocked: a diagnostic)
@@ -1648,6 +1735,76 @@ public:
 	{
 		const auto ptr = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_mirror_stats[index])), get_type<u64*>());
 		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), ptr), m_ir->getInt64(1)), ptr);
+	}
+
+	// vanillad1 (X550 R1a): the entry memo's helpers (called from compiled code)
+	static u64 vd1_esum_cells(spu_thread* _spu, u32 pc, u32 cells)
+	{
+		u64 sum = 0;
+
+		for (u32 i = 0, c = (pc & 0x3fffc) >> 12; i < cells; i++)
+		{
+			sum += _spu->vd1_ls_epoch1[(c + i) & 63];
+		}
+
+		return sum;
+	}
+
+	static void vd1_ls_written_c(spu_thread* _spu, u32 lsa, u32 size)
+	{
+		_spu->vd1_ls_written(lsa, size);
+	}
+
+	// One add of "value" (an i1 or an integer) on vd1::g_spu_x550_stats[index]: a diagnostic. Unlocked for the plain
+	// counts (six SPU threads lose some of each other's adds, and of the RSX thread's reset: k1's lines read as running
+	// totals half the time). LOCKED for the two "must be 0" counts, [1] and [4]: an unlocked add of 0 by one thread
+	// could write back over another thread's add of 1, and a zero would prove less than it says. The RSX thread never
+	// resets those two (running totals).
+	void vd1_x550_count(u32 index, llvm::Value* value)
+	{
+		const auto ptr = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(&vd1::g_spu_x550_stats[index])), get_type<u64*>());
+
+		if (index == 1 || index == 4)
+		{
+			m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Add, ptr, m_ir->CreateZExt(value, get_type<u64>()), llvm::MaybeAlign{8}, llvm::AtomicOrdering::SequentiallyConsistent);
+			return;
+		}
+
+		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), ptr), m_ir->CreateZExt(value, get_type<u64>())), ptr);
+	}
+
+	// vanillad1 (X550 R1c): may this insertion mask take $sp as a multiple of 16? Stock: only inside Giga's own functions.
+	// SP90=1: in every compiled program (not in the interpreter's handlers). SP90=2: no, and the mask is counted, with the
+	// cases where $sp's low four bits were not 0 (two unlocked adds a mask: a diagnostic, printed by the RSX thread).
+	bool vd1_sp_aligned(spu_opcode_t op)
+	{
+		if (op.ra != s_reg_sp)
+		{
+			return false;
+		}
+
+		if (m_finfo && m_finfo->fn)
+		{
+			return true;
+		}
+
+		if (m_interp_magn)
+		{
+			return false;
+		}
+
+		const u32 mode = vd1_x550().mask;
+
+		if (mode == 2)
+		{
+			const auto sp = eval(get_scalar(get_vr(op.ra))).value;
+			const auto bad = m_ir->CreateZExt(m_ir->CreateICmpNE(m_ir->CreateAnd(sp, m_ir->getInt32(0xf)), m_ir->getInt32(0)), get_type<u64>());
+			vd1_x550_count(0, m_ir->getInt64(1));
+			vd1_x550_count(1, bad); // locked: must be 0
+			return false;
+		}
+
+		return mode == 1;
 	}
 
 	// vanillad1 (X466.2): the interpreter (spu_fast) side of VANILLAD1_SPU_MIRROR=1 / 3: drop the entry at the current sp
@@ -1887,6 +2044,11 @@ public:
 		m_base_pc = m_ir->CreateLoad(get_type<u32>(), spu_ptr(&spu_thread::pc));
 
 		// Emit state check
+		// vanillad1 (X550 R1a): this test stays in every mode. j1 (31450e6) dropped it when SP89 was not 0, because the chunk
+		// entered tests the state again in its first block; the storm with SP89=2 then crashed 2 times in 3 (0 in 2 with
+		// SP89=0, 0 in 1 with block size Safe, which kept the test). The two tests are not the same: this one leaves through
+		// the dispatcher, so the state's work is done BEFORE the code check and the program is looked up again; the chunk's
+		// test does the work after the check and runs on. With this test gone a state set on arrival always took that path.
 		const auto pstate = spu_ptr(&spu_thread::state);
 		m_ir->CreateCondBr(m_ir->CreateICmpNE(spu_context_attr(m_ir->CreateLoad(get_type<u32>(), pstate)), m_ir->getInt32(0)), label_stop, label_test, m_md_unlikely);
 
@@ -1897,6 +2059,59 @@ public:
 		// Set block hash for profiling (if enabled)
 		if ((g_cfg.core.spu_prof || g_cfg.core.spu_debug) && g_cfg.core.spu_verification)
 			m_ir->CreateStore(m_ir->getInt64((m_hash_start & -65536)), spu_ptr(&spu_thread::block_hash));
+
+		// vanillad1 (X550 R1a): the entry check remembered (SPUThread.h vd1_ent_memo). A program over 64 bytes looks up
+		// {its id, the sum of the write counters of the cells it covers} in the thread's memo at its actual pc; a match means
+		// the code check below passed here before and no emulator write touched the program since. SP89=1: the check is
+		// skipped on a match. SP89=2: it always runs and the outcomes are counted. The cells: 256 bytes each for a program
+		// of up to 2 KiB, 4 KiB each above; one cell more than the size needs, because the actual pc's offset in a cell is
+		// not known here (the program is position independent). After a passed check the memo is (re)written.
+		const u32 vd1_ent = vd1_x550().ent;
+		const bool vd1_memo = vd1_ent != 0 && g_cfg.core.spu_verification && m_size > 64 && func.entry_point == func.lower_bound;
+		const u64 vd1_id = vd1_memo ? ++s_vd1_unit_id : 0;
+		const auto label_body2 = vd1_memo ? BasicBlock::Create(m_context, "", m_function) : label_body;
+		llvm::Value* vd1_hit = nullptr;
+		llvm::Value* vd1_esum = nullptr;
+		llvm::Value* vd1_slot = nullptr;
+
+		if (vd1_memo)
+		{
+			const bool vd1_fine = m_size <= 2048;
+			const u32 vd1_shift = vd1_fine ? 8 : 12;
+			const u32 vd1_mask = vd1_fine ? 1023 : 63;
+			const u32 vd1_cells = std::min<u32>(((m_size + (1u << vd1_shift) - 1) >> vd1_shift) + 1, vd1_mask + 1);
+			const u32 vd1_base = vd1_fine ? ::offset32(&spu_thread::vd1_ls_epoch0) : ::offset32(&spu_thread::vd1_ls_epoch1);
+			const auto vd1_pc64 = m_ir->CreateZExt(m_ir->CreateAnd(m_base_pc, m_ir->getInt32(0x3fffc)), get_type<u64>());
+
+			if (vd1_cells <= 9)
+			{
+				const auto vd1_first = m_ir->CreateLShr(vd1_pc64, vd1_shift);
+
+				for (u32 i = 0; i < vd1_cells; i++)
+				{
+					const auto vd1_idx = m_ir->CreateAnd(m_ir->CreateAdd(vd1_first, m_ir->getInt64(i)), m_ir->getInt64(vd1_mask));
+					const auto vd1_val = m_ir->CreateLoad(get_type<u64>(), _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(vd1_idx, 3), m_ir->getInt64(vd1_base))));
+					vd1_esum = vd1_esum ? m_ir->CreateAdd(vd1_esum, vd1_val) : vd1_val;
+				}
+			}
+			else
+			{
+				vd1_esum = call("spu_vd1_esum", &vd1_esum_cells, m_thread, m_base_pc, m_ir->getInt32(vd1_cells));
+			}
+
+			const auto vd1_slot_i = m_ir->CreateAnd(m_ir->CreateLShr(vd1_pc64, 2), m_ir->getInt64(4095));
+			vd1_slot = _ptr(m_thread, m_ir->CreateAdd(m_ir->CreateShl(vd1_slot_i, 4), m_ir->getInt64(::offset32(&spu_thread::vd1_ent_memo))));
+			const auto vd1_id_now = m_ir->CreateLoad(get_type<u64>(), vd1_slot);
+			const auto vd1_es_now = m_ir->CreateLoad(get_type<u64>(), _ptr(vd1_slot, u32{8}));
+			vd1_hit = m_ir->CreateAnd(m_ir->CreateICmpEQ(vd1_id_now, m_ir->getInt64(vd1_id)), m_ir->CreateICmpEQ(vd1_es_now, vd1_esum));
+
+			if (vd1_ent == 1)
+			{
+				const auto label_check = BasicBlock::Create(m_context, "", m_function);
+				m_ir->CreateCondBr(vd1_hit, label_body2, label_check, m_md_likely);
+				m_ir->SetInsertPoint(label_check);
+			}
+		}
 
 		if (!g_cfg.core.spu_verification)
 		{
@@ -2552,6 +2767,28 @@ public:
 
 		// Increase block counter with statistics
 		m_ir->SetInsertPoint(label_body);
+
+		if (vd1_memo)
+		{
+			// vanillad1 (X550 R1a): the check passed: remember it, with the counters as read BEFORE the check
+			// SP89=3 and 4 split the check mode, to find what in it crashes the compile-stress test (SP89=2: 3 crashes in 4
+			// storms on j1 and j1b; SP89=1 0 in 4; SP90=2, hotter counters, 0 in 2): 3 = the check mode without its
+			// counters (the memo read and stored, the real check always run); 4 = its counters without the memo's stores.
+			if (vd1_ent != 4)
+			{
+				m_ir->CreateStore(m_ir->getInt64(vd1_id), vd1_slot);
+				m_ir->CreateStore(vd1_esum, _ptr(vd1_slot, u32{8}));
+			}
+
+			if (vd1_ent == 2 || vd1_ent == 4)
+			{
+				vd1_x550_count(2, m_ir->getInt64(1));
+				vd1_x550_count(3, vd1_hit);
+			}
+
+			m_ir->CreateBr(label_body2);
+			m_ir->SetInsertPoint(label_body2);
+		}
 		const auto pbcount = spu_ptr(&spu_thread::block_counter);
 		m_ir->CreateStore(m_ir->CreateAdd(m_ir->CreateLoad(get_type<u64>(), pbcount), m_ir->getInt64(check_iterations)), pbcount);
 
@@ -2583,6 +2820,12 @@ public:
 		m_ir->CreateRetVoid();
 
 		m_ir->SetInsertPoint(label_diff);
+
+		if (vd1_memo && (vd1_ent == 2 || vd1_ent == 4))
+		{
+			vd1_x550_count(2, m_ir->getInt64(1));
+			vd1_x550_count(4, vd1_hit); // vanillad1 (X550 R1a): the memo said "unchanged" and the code differs: must never count
+		}
 
 		if (g_cfg.core.spu_verification)
 		{
@@ -4012,6 +4255,29 @@ public:
 		{
 			const auto f = func.second.fn ? func.second.fn : func.second.chunk;
 			fpm.run(*f, fam);
+		}
+
+		// vanillad1 (X550, SP91 = SPUGEN bit 1): after the passes, so that what they removed is not rewritten
+		if (vd1_x550().inl & 2)
+		{
+			u32 vd1_n = 0;
+
+			for (auto& f : *m_module)
+			{
+				if (!f.isDeclaration())
+				{
+					vd1_n += vd1_select_inserts(f);
+				}
+			}
+
+			static atomic_t<u64> s_vd1_ins{0};
+			const u64 vd1_was = s_vd1_ins.fetch_add(vd1_n);
+
+			// One line at each power of two passed: a proof that the rewrite runs, and its size, in about 20 lines a boot
+			if (vd1_n && std::bit_width(vd1_was + vd1_n) != std::bit_width(vd1_was))
+			{
+				spu_log.notice("vanillad1: x550 spu: SPUGEN inserts by compare and select: %u so far", vd1_was + vd1_n);
+			}
 		}
 
 		if (m_test_state->use_empty())
@@ -5646,6 +5912,12 @@ public:
 					m_ir->CreateBr(next);
 					m_ir->SetInsertPoint(copy);
 
+					if ((cmd & MFC_GET_CMD) && vd1_x550().ent != 0)
+					{
+						// vanillad1 (X550 R1a): this GET writes the local store without do_dma_transfer: count its cells
+						call("spu_vd1_ls_written", &vd1_ls_written_c, m_thread, lsa.value, zext<u32>(size).eval(m_ir));
+					}
+
 					llvm::Type* vtype = get_type<u8[16]>();
 
 					switch (csize)
@@ -6727,7 +6999,7 @@ public:
 
 	void CBX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// Optimization with aligned stack assumption. Strange because SPU code could use CBD instead, but encountered in wild.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~get_scalar(get_vr(op.rb)) & 0xf));
@@ -6740,7 +7012,7 @@ public:
 
 	void CHX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~get_scalar(get_vr(op.rb)) >> 1 & 0x7));
@@ -6753,7 +7025,7 @@ public:
 
 	void CWX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~get_scalar(get_vr(op.rb)) >> 2 & 0x3));
@@ -6766,7 +7038,7 @@ public:
 
 	void CDX(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBX.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~get_scalar(get_vr(op.rb)) >> 3 & 0x1));
@@ -6963,7 +7235,7 @@ public:
 
 	void CBD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// Known constant with aligned stack assumption (optimization).
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u8[16]>(~get_imm<u32>(op.i7) & 0xf));
@@ -6976,7 +7248,7 @@ public:
 
 	void CHD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u16[8]>(~get_imm<u32>(op.i7) >> 1 & 0x7));
@@ -6989,7 +7261,7 @@ public:
 
 	void CWD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u32[4]>(~get_imm<u32>(op.i7) >> 2 & 0x3));
@@ -7002,7 +7274,7 @@ public:
 
 	void CDD(spu_opcode_t op)
 	{
-		if (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
+		if (vd1_sp_aligned(op)) // vanillad1 (X550 R1c): stock = (m_finfo && m_finfo->fn && op.ra == s_reg_sp)
 		{
 			// See CBD.
 			set_vr(op.rt, spu_get_insertion_shuffle_mask<u64[2]>(~get_imm<u32>(op.i7) >> 3 & 0x1));

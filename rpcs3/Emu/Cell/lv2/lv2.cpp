@@ -63,6 +63,7 @@
 #include "util/cctype.hpp"
 #include "util/asm.hpp"
 #include "Emu/vd1_live.h" // vanillad1 (X527.16): PPUSPIN
+#include <chrono> // vanillad1 (X550): DLYPPU
 #include "vd1_ppuspin.h"
 #include "vd1_links.h" // vanillad1 (X537): SP64, the audio link counters
 #include <mutex>
@@ -137,8 +138,44 @@ static void uns_func_(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_int
 	ppu.cia = vm::get_addr(this_op) + 4;
 }
 
+// vanillad1 (X550): DLYPPU / DLYPPUT, the delay probe for the game's own (PPU) threads; live, 0 = the code as before.
+// Every lv2 syscall passes here. The time a thread spends between one syscall's return and the next syscall's start is
+// its run time in the game's code (a PPU thread blocks only inside a syscall). DLYPPU=n: after each such stretch the
+// thread busy-waits n % of it (paid in pieces of 20 us to 2 ms, before the syscall, outside every lock), so the thread
+// behaves as if its code were n % slower; n is capped at 400. DLYPPUT=k: only the thread with the id 0x1000000 + k is
+// delayed (0 = every PPU thread). With DLYPPUT set and DLYPPU=0 nothing is delayed and the line still prints: each
+// thread's run time by the wall clock (time off the core inside a stretch counts as run time).
+// 10-s line "vanillad1: dlyppu 10s": per thread, the run time, the time added, the syscalls. No line = no syscall came by.
+namespace vd1_dlyppu
+{
+	void slow_before(ppu_thread& ppu, u32 pct, u32 sel);
+	void slow_after();
+
+	inline void before(ppu_thread& ppu)
+	{
+		const u32 pct = vd1::live(vd1::lf::DLYPPU), sel = vd1::live(vd1::lf::DLYPPUT);
+
+		if (pct | sel) [[unlikely]]
+		{
+			slow_before(ppu, pct, sel);
+		}
+	}
+
+	inline void after()
+	{
+		if (vd1::live(vd1::lf::DLYPPU) | vd1::live(vd1::lf::DLYPPUT)) [[unlikely]]
+		{
+			slow_after();
+		}
+	}
+}
+
 // Bind Syscall
-#define BIND_SYSC(func) {BIND_FUNC(func), #func}
+#define BIND_SYSC(func) {static_cast<ppu_intrp_func_t>([](ppu_thread& ppu, ppu_opcode_t op, be_t<u32>* this_op, ppu_intrp_func* next) { \
+	vd1_dlyppu::before(ppu); \
+	BIND_FUNC(func)(ppu, op, this_op, next); \
+	vd1_dlyppu::after(); \
+}), #func}
 #define NULL_FUNC(name) {null_func_, #name}
 
 constexpr std::pair<ppu_intrp_func_t, std::string_view> null_func{null_func_, ""};
@@ -3085,5 +3122,113 @@ namespace vd1
 		}
 
 		links_report(now);
+	}
+}
+
+// vanillad1 (X550): DLYPPU / DLYPPUT (the comment is at BIND_SYSC)
+namespace vd1_dlyppu
+{
+	struct tls_t
+	{
+		std::chrono::steady_clock::time_point exit{};
+		bool have = false;
+		u64 owe_ns = 0, run_ns = 0, add_ns = 0, calls = 0, flush_us = 0;
+	};
+
+	static thread_local tls_t t_d;
+	static atomic_t<u64> s_stat[64][3]{};
+	static atomic_t<u64> s_print_us{0};
+
+	static u64 ns_since(std::chrono::steady_clock::time_point t0)
+	{
+		return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+	}
+
+	void slow_before(ppu_thread& ppu, u32 pct, u32 sel)
+	{
+		if (!t_d.have)
+		{
+			return;
+		}
+
+		t_d.have = false;
+
+		const u64 run = ns_since(t_d.exit);
+
+		if (run > 1'000'000'000)
+		{
+			return; // not one stretch of game code
+		}
+
+		t_d.run_ns += run;
+		t_d.calls++;
+
+		if (pct && (!sel || sel == (ppu.id & 0xffffff)))
+		{
+			t_d.owe_ns = std::min<u64>(t_d.owe_ns + run * std::min<u32>(pct, 400) / 100, 20'000'000);
+
+			if (t_d.owe_ns >= 20'000)
+			{
+				const u64 want = std::min<u64>(t_d.owe_ns, 2'000'000);
+				const auto t0 = std::chrono::steady_clock::now();
+				u64 got = 0;
+
+				while (got < want && !ppu.is_stopped())
+				{
+					busy_wait(300);
+					got = ns_since(t0);
+				}
+
+				t_d.owe_ns -= std::min(t_d.owe_ns, got);
+				t_d.add_ns += got;
+			}
+		}
+		else
+		{
+			t_d.owe_ns = 0;
+		}
+
+		const u64 now = get_system_time();
+
+		if (now - t_d.flush_us < 1'000'000)
+		{
+			return;
+		}
+
+		t_d.flush_us = now;
+
+		auto& s = s_stat[ppu.id & 63];
+		s[0] += std::exchange(t_d.run_ns, 0);
+		s[1] += std::exchange(t_d.add_ns, 0);
+		s[2] += std::exchange(t_d.calls, 0);
+
+		const u64 last = s_print_us;
+
+		if (!last)
+		{
+			s_print_us.compare_and_swap_test(0, now);
+		}
+		else if (now - last >= 10'000'000 && s_print_us.compare_and_swap_test(last, now))
+		{
+			std::string all;
+
+			for (u32 i = 0; i < 64; i++)
+			{
+				const u64 r = s_stat[i][0].exchange(0), a = s_stat[i][1].exchange(0), c = s_stat[i][2].exchange(0);
+
+				if (c)
+				{
+					fmt::append(all, " 0x%x: run %.1f ms, added %.1f ms, syscalls %llu;", 0x1000000 + i, r / 1e6, a / 1e6, c);
+				}
+			}
+
+			ppu_log.warning("vanillad1: dlyppu 10s: DLYPPU=%u DLYPPUT=%u (%.1f s; a thread is its id & 63):%s", pct, sel, (now - last) / 1e6, all);
+		}
+	}
+
+	void slow_after()
+	{
+		t_d.exit = std::chrono::steady_clock::now();
+		t_d.have = true;
 	}
 }
