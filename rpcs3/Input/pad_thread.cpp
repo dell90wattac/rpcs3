@@ -495,6 +495,9 @@ struct vd1_action
 	int when = 0;                // 0 any, 1 world, 2 menu
 	bool was = false, latched = false;
 	std::chrono::steady_clock::time_point until{};
+	int slot = -1;               // weapon: 0 primary, 1 special, 2 heavy
+	int taps = 0;                // weapon: taps still to send
+	std::chrono::steady_clock::time_point next{};
 };
 
 static bool vd1_pad_bits(const std::string& b, u32& d1, u32& d2)
@@ -536,11 +539,13 @@ static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 		bool ok = true;
 		for (const auto& b : a["pad"]) ok = vd1_pad_bits(b.as<std::string>(std::string()), act.d1, act.d2) && ok;
 		const std::string kind = a["kind"].as<std::string>(std::string("press"));
-		act.kind = kind == "tap" ? 1 : kind == "hold" ? 2 : kind == "toggle" ? 3 : 0;
+		act.kind = kind == "tap" ? 1 : kind == "hold" ? 2 : kind == "toggle" ? 3 : kind == "weapon" ? 4 : 0;
+		act.slot = a["slot"].as<int>(-1);
+		if (act.kind == 4 && (act.slot < 0 || act.slot > 2)) act.kind = -1;   // skipped below
 		act.ms = std::clamp(a["ms"].as<u32>(120u), 16u, 5000u);
 		const std::string when = a["when"].as<std::string>(std::string("any"));
 		act.when = when == "world" ? 1 : when == "menu" ? 2 : 0;
-		if (!ok || act.keys.empty() || !(act.d1 | act.d2))
+		if (!ok || act.kind < 0 || act.keys.empty() || !(act.d1 | act.d2))
 		{
 			input_log.error("vanillad1: key layer: action '%s' skipped (no keys, or a pad button not known)", act.name);
 			continue;
@@ -548,6 +553,14 @@ static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 		out.push_back(std::move(act));
 	}
 	return out;
+}
+
+// The slot the game is going to for user 0 (re/notes/F551/switch_reload.md): s32 *(*0x018e6ac0 + 0x88); -1 unknown
+static s32 vd1_desired_slot()
+{
+	const u32 base = *vm::_ptr<u32>(0x018E6AC0);
+	if (!base || !vm::check_addr(base + 0x88, vm::page_readable, 4)) return -1;
+	return static_cast<s32>(static_cast<u32>(*vm::_ptr<u32>(base + 0x88)));
 }
 
 // The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes
@@ -617,6 +630,32 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 			if (pressed) a.latched = !a.latched;
 			on = a.latched;
 			break;
+		case 4: // weapon: the slot to go to, by the game's own switch rules (re/notes/F551/switch_reload.md): a tap
+		        // (< 0.3 s) goes 0 -> 1 and anything else -> primary; a hold (0.3 s) goes to the heavy
+		{
+			if (pressed)
+			{
+				const s32 cur = vd1_desired_slot();
+				a.taps = 0;
+				a.until = {};
+				if (a.slot == 2 && cur != 2) a.until = now + std::chrono::milliseconds(a.ms);   // the hold
+				if (a.slot == 0 && cur != 0) a.taps = 1;
+				if (a.slot == 1) a.taps = cur == 0 || cur < 0 ? 1 : cur == 2 ? 2 : 0;
+				a.next = now;
+			}
+			if (now < a.until)
+			{
+				on = true;
+			}
+			else if (a.taps > 0 && now >= a.next)
+			{
+				// one tap: down 100 ms, then up 100 ms before the next
+				const auto t = now - a.next;
+				if (t < std::chrono::milliseconds(100)) on = true;
+				else if (t >= std::chrono::milliseconds(200)) { a.taps--; a.next = now; }
+			}
+			break;
+		}
 		default: // press
 			on = down_now;
 			break;
