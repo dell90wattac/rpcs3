@@ -610,6 +610,14 @@ static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 	return out;
 }
 
+bool vd1_key_claimed(const std::string& name)
+{
+	if (!vd1_mouse_enabled() || name.empty()) return false;
+	vd1_mouse_state& st = vd1_mouse();
+	std::lock_guard lock(st.keys_mutex);
+	return st.claimed.contains(name);
+}
+
 // The slot the game is going to for user 0 (re/notes/F551/switch_reload.md): s32 *(*0x018e6ac0 + 0x88); -1 unknown
 static s32 vd1_desired_slot()
 {
@@ -644,6 +652,11 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 			s_mtime = mtime;
 			s_actions = vd1_load_actions(s_path);
 			input_log.success("vanillad1: key layer: %u action(s) from %s", static_cast<u32>(s_actions.size()), s_path);
+			std::set<std::string> claimed;
+			for (const vd1_action& a : s_actions) claimed.insert(a.keys.begin(), a.keys.end());
+			vd1_mouse_state& st = vd1_mouse();
+			std::lock_guard lock(st.keys_mutex);
+			st.claimed = std::move(claimed);
 		}
 	}
 	if (s_actions.empty()) return;
