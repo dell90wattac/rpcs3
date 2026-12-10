@@ -876,11 +876,19 @@ public:
 		lsa &= 0x3ffff;
 		const u32 end = lsa + size - 1;
 
+		// One or two cells nearly always: kept scalar (clang made 256-bit adds of both loops, and with them a vzeroupper
+		// before the return, where the Deck's profile had 42 % of this function's samples)
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
 		for (u32 c = lsa >> 8; c <= end >> 8; c++)
 		{
 			vd1_ls_epoch0[c & 1023]++;
 		}
 
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
 		for (u32 c = lsa >> 12; c <= end >> 12; c++)
 		{
 			vd1_ls_epoch1[c & 63]++;
