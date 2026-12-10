@@ -1742,6 +1742,9 @@ public:
 	{
 		u64 sum = 0;
 
+#if defined(__clang__)
+#pragma clang loop vectorize(disable) interleave(disable)
+#endif
 		for (u32 i = 0, c = (pc & 0x3fffc) >> 12; i < cells; i++)
 		{
 			sum += _spu->vd1_ls_epoch1[(c + i) & 63];
