@@ -402,7 +402,7 @@ static void vd1_vpad_apply(Pad& pad)
 //   +0x50 u32 look ticks (G: user 0's look update ran)   +0x54 u32 looks the mouse turned (G)
 //   +0x68 / +0x6c s32 the mouse counts ever (F)   +0x80 f32 k yaw (F; -radians a count), +0x84 k pitch (F; inverted: -)
 // The mode follows the ticks: the read cursor stepped in the last 150 ms = a menu (it wins: a menu over a world), else a
-// look update = a world, else neither (loads, cutscenes, orbit's flight). In a world the left / right buttons are R2 / L2,
+// look update = a world, else neither (loads, cutscenes, orbit's flight). In a world the left / right buttons are fire / aim by the player's layout,
 // elsewhere Cross / Circle; the counts are kept only in a world with the pointer held. A menu's start leaves the cursor
 // where the game put it (the window moves its pointer there); the pointer owns the cursor from its first move until the
 // left stick (keys or a pad) moves it. Log: "vanillad1: mouse layer on (F551) ..." once.
@@ -489,7 +489,7 @@ struct vd1_action
 {
 	std::string name;
 	std::vector<std::string> keys;
-	u32 d1 = 0, d2 = 0;          // CELL_PAD_BTN_OFFSET_DIGITAL1 / DIGITAL2 bits
+	std::vector<std::string> pad; // pad buttons or game actions (fire, aim...): resolved each tick by the player's layout
 	int kind = 0;                // 0 press, 1 tap, 2 hold, 3 toggle
 	u32 ms = 120;
 	int when = 0;                // 0 any, 1 world, 2 menu
@@ -515,6 +515,55 @@ static bool vd1_pad_bits(const std::string& b, u32& d1, u32& d2)
 	return true;
 }
 
+// The game's own layouts (re/notes/F551/pad_layouts.md, the tag 0x80b1a0a9's order): game action -> pad buttons for the
+// layout byte (options +0x11, 0..6); with the swap (options +0x1b == 0, every account here) L1 <-> L2 and R1 <-> R2.
+static const char* const vd1_action_names[] = {"fire", "aim", "grenade", "melee", "super", "jump", "crouch", "reload", "switch", "sprint"};
+static const char* const vd1_layouts[7][10] = {
+	// fire    aim     grenade melee   super       jump     crouch    reload    switch      sprint
+	{"R2", "L2", "L1", "R1", "L1 R1", "Cross", "Circle", "Square", "Triangle", "L3"}, // 0 default
+	{"R2", "L2", "L1", "R3", "L1 R3", "Cross", "Circle", "Square", "Triangle", "L3"}, // 1 green thumb
+	{"R2", "L2", "L1", "R1", "L1 R1", "Cross", "R3", "Square", "Triangle", "L3"},     // 2 puppeteer
+	{"L2", "R2", "R1", "L1", "L1 R1", "Cross", "Circle", "Square", "Triangle", "R3"}, // 3 mirror
+	{"R2", "L1", "R1", "L2", "L2 R1", "Cross", "Circle", "Square", "Triangle", "L3"}, // 4 brawler
+	{"R2", "L2", "R1", "R3", "Cross", "L1", "Circle", "Square", "Triangle", "L3"},    // 5 jumper
+	{"R2", "L2", "R1", "R3", "R1 R3", "Cross", "Circle", "Square", "Triangle", "L3"}, // 6 cold shoulder
+};
+
+static bool vd1_is_game_action(const std::string& name)
+{
+	for (const char* n : vd1_action_names) if (name == n) return true;
+	return false;
+}
+
+// The player's layout now: {layout 0..6, swap}; no options block yet: the default with the swap (the game's own rule)
+static std::pair<u32, bool> vd1_layout_now()
+{
+	const u32 opts = *vm::_ptr<u32>(0x018DA75C);
+	if (!opts || !vm::check_addr(opts + 8, vm::page_readable, 0x20)) return {0, true};
+	const u32 layout = *vm::_ptr<u8>(opts + 8 + 0x11);
+	return {layout < 7 ? layout : 0, *vm::_ptr<u8>(opts + 8 + 0x1b) == 0};
+}
+
+// A pad button or a game action -> its bits for the player's layout now
+static bool vd1_resolve(const std::string& name, u32& d1, u32& d2)
+{
+	if (!vd1_is_game_action(name)) return vd1_pad_bits(name, d1, d2);
+	const auto [layout, swap] = vd1_layout_now();
+	usz i = 0;
+	while (name != vd1_action_names[i]) i++;
+	u32 b1 = 0, b2 = 0;
+	for (const std::string& b : fmt::split(vd1_layouts[layout][i], {" "})) vd1_pad_bits(b, b1, b2);
+	if (swap)
+	{
+		const u32 l2 = b2 & CELL_PAD_CTRL_L2, r2 = b2 & CELL_PAD_CTRL_R2, l1 = b2 & CELL_PAD_CTRL_L1, r1 = b2 & CELL_PAD_CTRL_R1;
+		b2 &= ~(CELL_PAD_CTRL_L2 | CELL_PAD_CTRL_R2 | CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1);
+		b2 |= (l2 ? CELL_PAD_CTRL_L1 : 0) | (l1 ? CELL_PAD_CTRL_L2 : 0) | (r2 ? CELL_PAD_CTRL_R1 : 0) | (r1 ? CELL_PAD_CTRL_R2 : 0);
+	}
+	d1 |= b1;
+	d2 |= b2;
+	return true;
+}
+
 static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 {
 	std::vector<vd1_action> out;
@@ -537,7 +586,13 @@ static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 			if (!key.empty()) act.keys.push_back(key);
 		}
 		bool ok = true;
-		for (const auto& b : a["pad"]) ok = vd1_pad_bits(b.as<std::string>(std::string()), act.d1, act.d2) && ok;
+		for (const auto& b : a["pad"])
+		{
+			const std::string name = b.as<std::string>(std::string());
+			u32 t1 = 0, t2 = 0;
+			if (vd1_is_game_action(name) || vd1_pad_bits(name, t1, t2)) act.pad.push_back(name);
+			else ok = false;
+		}
 		const std::string kind = a["kind"].as<std::string>(std::string("press"));
 		act.kind = kind == "tap" ? 1 : kind == "hold" ? 2 : kind == "toggle" ? 3 : kind == "weapon" ? 4 : 0;
 		act.slot = a["slot"].as<int>(-1);
@@ -545,7 +600,7 @@ static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 		act.ms = std::clamp(a["ms"].as<u32>(120u), 16u, 5000u);
 		const std::string when = a["when"].as<std::string>(std::string("any"));
 		act.when = when == "world" ? 1 : when == "menu" ? 2 : 0;
-		if (!ok || act.kind < 0 || act.keys.empty() || !(act.d1 | act.d2))
+		if (!ok || act.kind < 0 || act.keys.empty() || act.pad.empty())
 		{
 			input_log.error("vanillad1: key layer: action '%s' skipped (no keys, or a pad button not known)", act.name);
 			continue;
@@ -662,8 +717,7 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 		}
 		if (on)
 		{
-			d1 |= a.d1;
-			d2 |= a.d2;
+			for (const std::string& b : a.pad) vd1_resolve(b, d1, d2);
 		}
 	}
 }
@@ -768,11 +822,12 @@ static void vd1_mouse_apply(Pad& pad)
 	*wr(0x04) = (menu && s_owns) ? 1u : 0u;
 	*wr(0x00) = vd1_mouse_magic;
 
-	// the buttons: R2 / L2 in a world, Cross / Circle elsewhere (menus, loads, cutscenes); then the key layer's actions
+	// the buttons: fire / aim in a world, Cross / Circle elsewhere (menus, loads, cutscenes); then the key layer's actions
 	const u32 b = held ? st.buttons.load() : 0;
 	u32 d1 = 0, d2 = 0;
-	if (b & 1) d2 |= world ? CELL_PAD_CTRL_R2 : CELL_PAD_CTRL_CROSS;
-	if (b & 2) d2 |= world ? CELL_PAD_CTRL_L2 : CELL_PAD_CTRL_CIRCLE;
+	// in a world the left / right buttons are fire / aim by the player's own layout (L1 / R1 with the game's swap)
+	if (b & 1) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
+	if (b & 2) { if (world) vd1_resolve("aim", d1, d2); else d2 |= CELL_PAD_CTRL_CIRCLE; }
 	if (s_set.enabled) vd1_keys_apply(mode, d1, d2);
 	if (!d1 && !d2) return;
 
