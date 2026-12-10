@@ -1260,10 +1260,13 @@ static QPointF vd1_from_game(f64 gx, f64 gy, const QSize& window)
 void gs_frame::vd1_mouse_tick()
 {
 	vd1_mouse_state& st = vd1_mouse();
-	bool active = isActive() && visibility() != Minimized && visibility() != Hidden;
+	bool active = visibility() != Minimized && visibility() != Hidden;
 #ifdef _WIN32
-	// Windows' own foreground window: Qt's isActive() stayed true with another program's window in front (live, F551 boot 1)
+	// Windows' own foreground window alone: Qt's isActive() was true with another program in front (boot 1) and false
+	// with this window in front (the joined build's launcher boot, 2026-12-10): neither way can be trusted here
 	active = active && GetForegroundWindow() == reinterpret_cast<HWND>(winId());
+#else
+	active = active && isActive();
 #endif
 	const bool alt = QGuiApplication::queryKeyboardModifiers().testFlag(Qt::AltModifier);
 	const QPoint local = mapFromGlobal(QCursor::pos());
@@ -1298,12 +1301,13 @@ void gs_frame::vd1_mouse_tick()
 		gui_log.notice("vanillad1: mouse layer: the pointer %s", want ? "held" : "free");
 	}
 	st.held = m_vd1_held;
-	if (!active)
+	if (!active && m_vd1_was_active)
 	{
-		// the key layer: a window not in front holds no key (a release may never come)
+		// the key layer: the window just left the front: it holds no key (a release may never come)
 		std::lock_guard lock(st.keys_mutex);
 		st.keys.clear();
 	}
+	m_vd1_was_active = active;
 
 #ifdef _WIN32
 	if (!m_vd1_raw && winId())
