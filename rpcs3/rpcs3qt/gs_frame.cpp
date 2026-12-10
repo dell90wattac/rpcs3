@@ -27,6 +27,10 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QKeyEvent>
+#include <QCursor> // vanillad1: mouse layer (F551)
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QGuiApplication>
 #include <QMessageBox>
 #include <QPainter>
 #include <QScreen>
@@ -130,6 +134,14 @@ gs_frame::gs_frame(QScreen* screen, const QRect& geometry, const QIcon& appIcon,
 	}
 
 	load_gui_settings();
+
+	// vanillad1: mouse layer (F551): the pointer's hold, checked every 8 ms
+	if (vd1_mouse_enabled())
+	{
+		connect(&m_vd1_timer, &QTimer::timeout, this, &gs_frame::vd1_mouse_tick);
+		m_vd1_timer.start(8);
+		gui_log.success("vanillad1: mouse layer (F551): the game window holds the pointer (Alt frees it)");
+	}
 
 	// Change cursor when in fullscreen.
 	connect(this, &QWindow::visibilityChanged, this, [this](Visibility visibility)
@@ -265,6 +277,13 @@ void gs_frame::handle_shortcut(gui::shortcuts::shortcut shortcut_key, const QKey
 	gui_log.notice("Game window registered shortcut: %s (%s)", shortcut_key, key_sequence.toString());
 
 	if (m_disable_kb_hotkeys)
+	{
+		return;
+	}
+
+	// vanillad1: mouse layer (F551): Escape is the game's (menus' back), and the keyboard never leaves the game's pad
+	if (vd1_mouse_enabled() && (shortcut_key == gui::shortcuts::shortcut::gw_exit_fullscreen
+		|| shortcut_key == gui::shortcuts::shortcut::gw_toggle_mouse_and_keyboard))
 	{
 		return;
 	}
@@ -1143,7 +1162,7 @@ void gs_frame::update_title(double fps)
 
 void gs_frame::mouseDoubleClickEvent(QMouseEvent* ev)
 {
-	if (m_disable_mouse)
+	if (m_disable_mouse || vd1_mouse_enabled()) // vanillad1: mouse layer (F551): a double click in a menu is two clicks
 	{
 		return;
 	}
@@ -1204,8 +1223,243 @@ void gs_frame::mouse_hide_timeout()
 	}
 }
 
+// vanillad1: mouse layer (F551) ---------------------------------------------------------------------------------------
+// The picture's centre in this window's coordinates (the picture keeps 16:9 unless Stretch To Display Area is on)
+QPoint gs_frame::vd1_picture_centre() const
+{
+	return QPoint(width() / 2, height() / 2);
+}
+
+// A point in the window -> the game's 1280 x 720, through the picture's letterbox
+static QPointF vd1_to_game(const QPointF& p, const QSize& window)
+{
+	const f64 w = std::max(1, window.width()), h = std::max(1, window.height());
+	f64 pw = w, ph = h, x0 = 0, y0 = 0;
+	if (!g_cfg.video.stretch_to_display_area)
+	{
+		if (w * 9 > h * 16) { pw = h * 16 / 9; x0 = (w - pw) / 2; }
+		else { ph = w * 9 / 16; y0 = (h - ph) / 2; }
+	}
+	return QPointF(std::clamp((p.x() - x0) / pw * 1280.0, 0.0, 1279.0), std::clamp((p.y() - y0) / ph * 720.0, 0.0, 719.0));
+}
+
+// The game's 1280 x 720 -> a point in the window (vd1_to_game's inverse)
+static QPointF vd1_from_game(f64 gx, f64 gy, const QSize& window)
+{
+	const f64 w = std::max(1, window.width()), h = std::max(1, window.height());
+	f64 pw = w, ph = h, x0 = 0, y0 = 0;
+	if (!g_cfg.video.stretch_to_display_area)
+	{
+		if (w * 9 > h * 16) { pw = h * 16 / 9; x0 = (w - pw) / 2; }
+		else { ph = w * 9 / 16; y0 = (h - ph) / 2; }
+	}
+	return QPointF(x0 + gx / 1280.0 * pw, y0 + gy / 720.0 * ph);
+}
+
+void gs_frame::vd1_mouse_tick()
+{
+	vd1_mouse_state& st = vd1_mouse();
+	const bool active = isActive() && visibility() != Minimized && visibility() != Hidden;
+	const bool alt = QGuiApplication::queryKeyboardModifiers().testFlag(Qt::AltModifier);
+	const QPoint local = mapFromGlobal(QCursor::pos());
+	const bool inside = QRect(QPoint(0, 0), size()).contains(local);
+	const bool button = QGuiApplication::mouseButtons() != Qt::NoButton;
+
+	bool want = false;
+	if (active && !alt && st.on)
+	{
+		// held: stays held; free: taken back only over the picture with no button down (a drag of the title bar, a resize)
+		want = m_vd1_held || (inside && !button);
+	}
+
+	if (want != m_vd1_held)
+	{
+		m_vd1_held = want;
+		st.buttons = 0;
+		m_vd1_skip_buttons = want && button;
+		if (want)
+		{
+			setCursor(Qt::BlankCursor);
+			m_show_mouse = false;
+		}
+		else
+		{
+			setCursor(Qt::ArrowCursor);
+			m_show_mouse = true;
+#ifdef _WIN32
+			ClipCursor(nullptr);
+#endif
+		}
+		gui_log.notice("vanillad1: mouse layer: the pointer %s", want ? "held" : "free");
+	}
+	st.held = m_vd1_held;
+
+#ifdef _WIN32
+	if (!m_vd1_raw && winId())
+	{
+		const RAWINPUTDEVICE rid{.usUsagePage = 0x01, .usUsage = 0x02, .dwFlags = 0, .hwndTarget = reinterpret_cast<HWND>(winId())};
+		m_vd1_raw = RegisterRawInputDevices(&rid, 1, sizeof(rid));
+		if (!m_vd1_raw) gui_log.error("vanillad1: mouse layer: RegisterRawInputDevices failed (%u)", static_cast<u32>(GetLastError()));
+	}
+
+	if (m_vd1_held)
+	{
+		// a menu: the pointer moves over the cursor's bounds; a world or neither: one point at the centre (the counts turn
+		// the view)
+		const qreal dpr = devicePixelRatio();
+		RECT clip{};
+		if (st.mode == 2)
+		{
+			const f32 bx = std::bit_cast<f32>(st.bound_x.load()), by = std::bit_cast<f32>(st.bound_y.load());
+			const f32 bw = std::bit_cast<f32>(st.bound_w.load()), bh = std::bit_cast<f32>(st.bound_h.load());
+			QPoint lo = mapToGlobal(QPoint(0, 0)), hi = mapToGlobal(QPoint(width(), height()));
+			if (bw > 1.0f && bh > 1.0f && bw <= 1280.0f && bh <= 720.0f)
+			{
+				lo = mapToGlobal(vd1_from_game(bx, by, size()).toPoint());
+				hi = mapToGlobal(vd1_from_game(bx + bw, by + bh, size()).toPoint());
+			}
+			clip = {static_cast<LONG>(lo.x() * dpr), static_cast<LONG>(lo.y() * dpr), static_cast<LONG>(hi.x() * dpr) + 1, static_cast<LONG>(hi.y() * dpr) + 1};
+		}
+		else
+		{
+			const QPoint c = mapToGlobal(vd1_picture_centre());
+			clip = {static_cast<LONG>(c.x() * dpr), static_cast<LONG>(c.y() * dpr), static_cast<LONG>(c.x() * dpr) + 1, static_cast<LONG>(c.y() * dpr) + 1};
+		}
+		ClipCursor(&clip);
+	}
+#endif
+
+	// a menu started: the pointer goes where the game's cursor is, so the first move continues from there
+	if (m_vd1_held && st.mode == 2 && st.menu_seq != m_vd1_menu_seq)
+	{
+		m_vd1_menu_seq = st.menu_seq;
+		const QPointF c = vd1_from_game(std::bit_cast<f32>(st.cursor_x.load()), std::bit_cast<f32>(st.cursor_y.load()), size());
+		QCursor::setPos(screen(), mapToGlobal(c.toPoint()));
+	}
+}
+
+bool gs_frame::vd1_mouse_event(QEvent* ev)
+{
+	vd1_mouse_state& st = vd1_mouse();
+	switch (ev->type())
+	{
+	case QEvent::MouseMove:
+	{
+		if (!m_vd1_held) return false;
+		const QPointF pos = static_cast<QMouseEvent*>(ev)->position();
+		if (st.mode == 2)
+		{
+			const QPointF g = vd1_to_game(pos, size());
+			st.pointer_x = std::bit_cast<u32>(static_cast<f32>(g.x()));
+			st.pointer_y = std::bit_cast<u32>(static_cast<f32>(g.y()));
+			st.pointer_seq++;
+		}
+#ifndef _WIN32
+		else
+		{
+			// no raw input here: the move from the centre, and back to the centre
+			const QPoint c = vd1_picture_centre();
+			const QPointF d = pos - QPointF(c);
+			if (d.x() != 0 || d.y() != 0)
+			{
+				st.raw_dx += static_cast<s32>(std::lround(d.x()));
+				st.raw_dy += static_cast<s32>(std::lround(d.y()));
+				QCursor::setPos(screen(), mapToGlobal(c));
+			}
+		}
+#endif
+		return false;
+	}
+	case QEvent::MouseButtonPress:
+	case QEvent::MouseButtonRelease:
+	{
+		const auto* me = static_cast<QMouseEvent*>(ev);
+		u32 bit = 0;
+		switch (me->button())
+		{
+		case Qt::LeftButton: bit = 1; break;
+		case Qt::RightButton: bit = 2; break;
+		case Qt::MiddleButton: bit = 4; break;
+		case Qt::BackButton: bit = 8; break;
+		case Qt::ForwardButton: bit = 16; break;
+		default: break;
+		}
+		if (m_vd1_skip_buttons)
+		{
+			if (me->buttons() == Qt::NoButton) m_vd1_skip_buttons = false;
+			return true;
+		}
+		if (!m_vd1_held || !bit) return false;
+		if (ev->type() == QEvent::MouseButtonPress) st.buttons |= bit;
+		else st.buttons &= ~bit;
+		return true;
+	}
+	case QEvent::Wheel:
+	{
+		if (!m_vd1_held) return false;
+		st.wheel += static_cast<QWheelEvent*>(ev)->angleDelta().y() / 120;
+		return true;
+	}
+	case QEvent::FocusOut:
+	{
+		st.buttons = 0;
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
+bool gs_frame::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
+{
+#ifdef _WIN32
+	if (m_vd1_held && message)
+	{
+		const MSG* msg = static_cast<const MSG*>(message);
+		if (msg->message == WM_INPUT)
+		{
+			RAWINPUT ri{};
+			UINT size = sizeof(ri);
+			if (GetRawInputData(reinterpret_cast<HRAWINPUT>(msg->lParam), RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)
+				&& ri.header.dwType == RIM_TYPEMOUSE)
+			{
+				vd1_mouse_state& st = vd1_mouse();
+				if (ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)
+				{
+					// remote desktop: absolute positions; their differences stand in for counts (tools/mouseaim.py's way)
+					static LONG s_last_x = -1, s_last_y = -1;
+					const bool virt = ri.data.mouse.usFlags & MOUSE_VIRTUAL_DESKTOP;
+					const LONG w = GetSystemMetrics(virt ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+					const LONG h = GetSystemMetrics(virt ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+					const LONG x = MulDiv(ri.data.mouse.lLastX, w, 65535), y = MulDiv(ri.data.mouse.lLastY, h, 65535);
+					if (s_last_x >= 0)
+					{
+						st.raw_dx += x - s_last_x;
+						st.raw_dy += y - s_last_y;
+					}
+					s_last_x = x;
+					s_last_y = y;
+				}
+				else
+				{
+					st.raw_dx += ri.data.mouse.lLastX;
+					st.raw_dy += ri.data.mouse.lLastY;
+				}
+			}
+		}
+	}
+#endif
+	return QWindow::nativeEvent(eventType, message, result);
+}
+// vanillad1: mouse layer (F551) end -----------------------------------------------------------------------------------
+
 bool gs_frame::event(QEvent* ev)
 {
+	if (vd1_mouse_enabled() && vd1_mouse_event(ev)) // vanillad1: mouse layer (F551)
+	{
+		return true;
+	}
+
 	if (ev->type() == QEvent::Close)
 	{
 		if (m_gui_settings->GetValue(gui::ib_confirm_exit).toBool())
