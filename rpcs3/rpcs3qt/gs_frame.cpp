@@ -1259,7 +1259,11 @@ static QPointF vd1_from_game(f64 gx, f64 gy, const QSize& window)
 void gs_frame::vd1_mouse_tick()
 {
 	vd1_mouse_state& st = vd1_mouse();
-	const bool active = isActive() && visibility() != Minimized && visibility() != Hidden;
+	bool active = isActive() && visibility() != Minimized && visibility() != Hidden;
+#ifdef _WIN32
+	// Windows' own foreground window: Qt's isActive() stayed true with another program's window in front (live, F551 boot 1)
+	active = active && GetForegroundWindow() == reinterpret_cast<HWND>(winId());
+#endif
 	const bool alt = QGuiApplication::queryKeyboardModifiers().testFlag(Qt::AltModifier);
 	const QPoint local = mapFromGlobal(QCursor::pos());
 	const bool inside = QRect(QPoint(0, 0), size()).contains(local);
@@ -1334,7 +1338,9 @@ void gs_frame::vd1_mouse_tick()
 	{
 		m_vd1_menu_seq = st.menu_seq;
 		const QPointF c = vd1_from_game(std::bit_cast<f32>(st.cursor_x.load()), std::bit_cast<f32>(st.cursor_y.load()), size());
-		QCursor::setPos(screen(), mapToGlobal(c.toPoint()));
+		m_vd1_warp = c.toPoint();
+		m_vd1_warp_pending = true; // the move this makes is ours, not the player's: it never takes the cursor
+		QCursor::setPos(screen(), mapToGlobal(m_vd1_warp));
 	}
 }
 
@@ -1347,6 +1353,11 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 	{
 		if (!m_vd1_held) return false;
 		const QPointF pos = static_cast<QMouseEvent*>(ev)->position();
+		if (m_vd1_warp_pending)
+		{
+			m_vd1_warp_pending = false;
+			if (std::abs(pos.x() - m_vd1_warp.x()) <= 1.0 && std::abs(pos.y() - m_vd1_warp.y()) <= 1.0) return false;
+		}
 		if (st.mode == 2)
 		{
 			const QPointF g = vd1_to_game(pos, size());
