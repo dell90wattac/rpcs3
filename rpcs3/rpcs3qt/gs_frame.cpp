@@ -1411,11 +1411,7 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 		st.wheel += static_cast<QWheelEvent*>(ev)->angleDelta().y() / 120;
 		return true;
 	}
-	case QEvent::FocusOut:
-	{
-		st.buttons = 0;
-		return false;
-	}
+	// (no FocusOut case: X11's headers define FocusOut as a macro; a lost focus frees the hold, and the tick clears the buttons)
 	default:
 		return false;
 	}
