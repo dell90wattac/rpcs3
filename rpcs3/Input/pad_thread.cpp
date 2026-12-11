@@ -483,17 +483,22 @@ static void vd1_mouse_read_settings(vd1_mouse_settings& s)
 // "Wheel Up" / "Wheel Down"], "pad": [pad buttons: Cross Circle Square Triangle L1 R1 L2 R2 L3 R3 Start Select Up Down Left
 // Right], "kind": press | tap | hold | toggle, "ms": n, "when": world | menu | any}]}. press: the buttons while a key is
 // held; tap: the buttons for ms at a key's press, whatever the key does after; hold: at least ms, and on while a key is
-// held; toggle: a key's press latches the buttons on or off (a world action's latch drops when the world does). A wheel
-// notch is a press of its name for one tap. The game's rules (which button aims, how long a hold is) live in the file.
+// held; toggle: a key's press latches the buttons on or off (a world action's latch drops when the world does); edge: a
+// tap at the press and another at the release (a hold made of the game's own toggle: crouch). A wheel notch is a press of
+// its name for one tap. A key is the action's only while the action fits the mode (world, menu), so one key can be a
+// world action and still its pad button in the menus; a press or hold works only when the press began in a fitting
+// mode. The game's rules (which button aims, how long a hold is) live in the file.
 struct vd1_action
 {
 	std::string name;
 	std::vector<std::string> keys;
 	std::vector<std::string> pad; // pad buttons or game actions (fire, aim...): resolved each tick by the player's layout
-	int kind = 0;                // 0 press, 1 tap, 2 hold, 3 toggle
+	int kind = 0;                // 0 press, 1 tap, 2 hold, 3 toggle, 4 weapon, 5 edge (a tap at the press and at the release)
 	u32 ms = 120;
 	int when = 0;                // 0 any, 1 world, 2 menu
 	bool was = false, latched = false;
+	bool armed = false;          // this press began while the action fitted the mode (a press or hold works only then)
+	bool gate = false;           // "interact": a prompt was offered during this press (it holds to the release)
 	std::chrono::steady_clock::time_point until{};
 	int slot = -1;               // weapon: 0 primary, 1 special, 2 heavy
 	int taps = 0;                // weapon: taps still to send
@@ -531,8 +536,33 @@ static const char* const vd1_layouts[7][10] = {
 
 static bool vd1_is_game_action(const std::string& name)
 {
+	if (name == "interact") return true;   // reload's button, pressed only while the game offers a prompt
 	for (const char* n : vd1_action_names) if (name == n) return true;
 	return false;
+}
+
+// An interact prompt offered to user 0 now (re/notes/F551/switch_reload.md "Interact"): 1 yes, 0 no, -1 not readable
+// (then "interact" presses as before: better a reload than an interact that never comes)
+static int vd1_prompt_offered()
+{
+	const auto u32_at = [](u32 addr, u32& out) -> bool
+	{
+		if (!addr || !vm::check_addr(addr, vm::page_readable, 4)) return false;
+		out = *vm::_ptr<u32>(addr);
+		return true;
+	};
+	u32 t = 0, p = 0, base = 0, h = 0, tab = 0, stride = 0, mask = 0, c = 0, off = 0, slot = 0;
+	if (!u32_at(0x0197FA80, t) || !u32_at(t + 4, p)) return -1;
+	p &= 0xffff;
+	if (!u32_at(0x0197F9D4, t) || !u32_at(t + 4, base)) return -1;
+	if (!u32_at(base + 0x27b0 * p + 0x24a0, h)) return -1;
+	if (h == umax) return 0;
+	if (!u32_at(0x018AEDA8, tab) || !u32_at(0x018AEDAC, stride) || !u32_at(0x018AEDC4, mask)) return -1;
+	c = tab + (h & 0x1fff) * stride;
+	if (!u32_at(c + 8, off)) return -1;
+	c -= off & mask;
+	if (!u32_at(c + 0x13c, slot) || !vm::check_addr(c + 0x16d, vm::page_readable, 1)) return -1;
+	return slot != umax && *vm::_ptr<u8>(c + 0x16d) == 2 ? 1 : 0;
 }
 
 // The player's layout now: {layout 0..6, swap}; no options block yet: the default with the swap (the game's own rule)
@@ -594,7 +624,7 @@ static std::vector<vd1_action> vd1_load_actions(const std::string& path)
 			else ok = false;
 		}
 		const std::string kind = a["kind"].as<std::string>(std::string("press"));
-		act.kind = kind == "tap" ? 1 : kind == "hold" ? 2 : kind == "toggle" ? 3 : kind == "weapon" ? 4 : 0;
+		act.kind = kind == "tap" ? 1 : kind == "hold" ? 2 : kind == "toggle" ? 3 : kind == "weapon" ? 4 : kind == "edge" ? 5 : 0;
 		act.slot = a["slot"].as<int>(-1);
 		if (act.kind == 4 && (act.slot < 0 || act.slot > 2)) act.kind = -1;   // skipped below
 		act.ms = std::clamp(a["ms"].as<u32>(120u), 16u, 5000u);
@@ -626,15 +656,29 @@ static s32 vd1_desired_slot()
 	return static_cast<s32>(static_cast<u32>(*vm::_ptr<u32>(base + 0x88)));
 }
 
-// The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes
-static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
+// The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes; the keys
+// the actions fitting the mode use are claimed (the pad profile and the mouse's own clicks leave them); off: none
+static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2)
 {
 	using clock = std::chrono::steady_clock;
 	static std::vector<vd1_action> s_actions;
 	static std::string s_path;
 	static s64 s_mtime = -1;
 	static clock::time_point s_next{};
+	static u32 s_claim_mode = umax;
 	const clock::time_point now = clock::now();
+
+	if (!enabled)
+	{
+		if (s_claim_mode != umax)
+		{
+			s_claim_mode = umax;
+			vd1_mouse_state& st = vd1_mouse();
+			std::lock_guard lock(st.keys_mutex);
+			st.claimed.clear();
+		}
+		return;
+	}
 
 	if (now >= s_next)
 	{
@@ -652,12 +696,20 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 			s_mtime = mtime;
 			s_actions = vd1_load_actions(s_path);
 			input_log.success("vanillad1: key layer: %u action(s) from %s", static_cast<u32>(s_actions.size()), s_path);
-			std::set<std::string> claimed;
-			for (const vd1_action& a : s_actions) claimed.insert(a.keys.begin(), a.keys.end());
-			vd1_mouse_state& st = vd1_mouse();
-			std::lock_guard lock(st.keys_mutex);
-			st.claimed = std::move(claimed);
+			s_claim_mode = umax;
 		}
+	}
+	if (mode != s_claim_mode)
+	{
+		s_claim_mode = mode;
+		std::set<std::string> claimed;
+		for (const vd1_action& a : s_actions)
+		{
+			if (a.when == 0 || static_cast<u32>(a.when) == mode) claimed.insert(a.keys.begin(), a.keys.end());
+		}
+		vd1_mouse_state& st = vd1_mouse();
+		std::lock_guard lock(st.keys_mutex);
+		st.claimed = std::move(claimed);
 	}
 	if (s_actions.empty()) return;
 
@@ -677,7 +729,15 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 		bool down_now = false;
 		for (const std::string& k : a.keys) down_now = down_now || keys.contains(k);
 		const bool pressed = down_now && !a.was;
+		const bool released = !down_now && a.was;
+		const bool was_armed = a.armed;
 		a.was = down_now;
+		if (pressed) a.armed = fits;
+		if (!down_now)
+		{
+			a.armed = false;
+			a.gate = false;
+		}
 		if (!fits)
 		{
 			if (a.when == 1) a.latched = false;
@@ -692,7 +752,25 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 			break;
 		case 2: // hold
 			if (pressed) a.until = now + std::chrono::milliseconds(a.ms);
-			on = down_now || now < a.until;
+			on = (down_now && a.armed) || now < a.until;
+			break;
+		case 5: // edge: a tap at the press, another at the release (after the first and a gap as long)
+			if (pressed)
+			{
+				a.until = now + std::chrono::milliseconds(a.ms);
+				a.taps = 0;
+			}
+			else if (released && was_armed)
+			{
+				a.taps = 1;
+				a.next = std::max(now, a.until + std::chrono::milliseconds(a.ms));
+			}
+			if (a.taps > 0 && now >= a.next)
+			{
+				a.until = now + std::chrono::milliseconds(a.ms);
+				a.taps = 0;
+			}
+			on = now < a.until;
 			break;
 		case 3: // toggle
 			if (pressed) a.latched = !a.latched;
@@ -725,12 +803,22 @@ static void vd1_keys_apply(u32 mode, u32& d1, u32& d2)
 			break;
 		}
 		default: // press
-			on = down_now;
+			on = down_now && a.armed;
 			break;
 		}
 		if (on)
 		{
-			for (const std::string& b : a.pad) vd1_resolve(b, d1, d2);
+			for (const std::string& b : a.pad)
+			{
+				if (b == "interact")
+				{
+					// held to the release once a prompt was offered (the hold must not drop mid-way: a reload)
+					if (!a.gate) a.gate = vd1_prompt_offered() != 0;
+					if (a.gate) vd1_resolve("reload", d1, d2);
+					continue;
+				}
+				vd1_resolve(b, d1, d2);
+			}
 		}
 	}
 }
@@ -838,10 +926,11 @@ static void vd1_mouse_apply(Pad& pad)
 	// the buttons: fire / aim in a world, Cross / Circle elsewhere (menus, loads, cutscenes); then the key layer's actions
 	const u32 b = held ? st.buttons.load() : 0;
 	u32 d1 = 0, d2 = 0;
-	// in a world the left / right buttons are fire / aim by the player's own layout (L1 / R1 with the game's swap)
-	if (b & 1) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
-	if (b & 2) { if (world) vd1_resolve("aim", d1, d2); else d2 |= CELL_PAD_CTRL_CIRCLE; }
-	if (s_set.enabled) vd1_keys_apply(mode, d1, d2);
+	vd1_keys_apply(mode, s_set.enabled, d1, d2);
+	// in a world the left / right buttons are fire / aim by the player's own layout (L1 / R1 with the game's swap);
+	// elsewhere Cross / Circle; either gives way to an action that holds that button in this mode (rebound in the launcher)
+	if ((b & 1) && !vd1_key_claimed("Mouse Left")) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
+	if ((b & 2) && !vd1_key_claimed("Mouse Right")) { if (world) vd1_resolve("aim", d1, d2); else d2 |= CELL_PAD_CTRL_CIRCLE; }
 	if (!d1 && !d2) return;
 
 	for (ButtonExternal& button : pad.m_buttons_external)

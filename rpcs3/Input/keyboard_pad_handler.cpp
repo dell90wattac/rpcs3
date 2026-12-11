@@ -478,8 +478,9 @@ void keyboard_pad_handler::processKeyEvent(QKeyEvent* event, bool pressed)
 		return;
 	}
 
-	// vanillad1: the key layer (F551): a key one of its actions uses is the action's, never also a pad button here
-	if (vd1_key_claimed(GetKeyName(event, false)))
+	// vanillad1: the key layer (F551): a key an action uses in this mode is the action's, never also a pad button here;
+	// a release always passes (a key pressed in a menu and let go in a world lets its button go)
+	if (pressed && vd1_key_claimed(GetKeyName(event, false)))
 	{
 		event->ignore();
 		return;

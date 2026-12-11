@@ -1418,8 +1418,8 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 		const char* name = nullptr;  // the key layer's names for the other buttons (keyboard_pad_handler's)
 		switch (me->button())
 		{
-		case Qt::LeftButton: bit = 1; break;
-		case Qt::RightButton: bit = 2; break;
+		case Qt::LeftButton: bit = 1; name = "Mouse Left"; break;
+		case Qt::RightButton: bit = 2; name = "Mouse Right"; break;
 		case Qt::MiddleButton: bit = 4; name = "Mouse Middle"; break;
 		case Qt::BackButton: bit = 8; name = "Mouse Back"; break;
 		case Qt::ForwardButton: bit = 16; name = "Mouse Fwd"; break;
