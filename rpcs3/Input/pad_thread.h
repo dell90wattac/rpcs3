@@ -141,7 +141,7 @@ struct vd1_mouse_state
 	// "Shift Left", "Mouse Middle"), the wheel's notches since the pad thread took them; the window fills them
 	std::mutex keys_mutex;
 	std::set<std::string> keys;
-	std::set<std::string> claimed;   // the keys the key layer's actions use: the pad profile ignores them (one key, one job)
+	std::set<std::string> claimed;   // the keys the key layer's actions fitting the mode use: the pad profile ignores them
 	atomic_t<s32> wheel_up{0};
 	atomic_t<s32> wheel_down{0};
 };
