@@ -1367,6 +1367,18 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 	// the key events by value (QEvent::KeyPress = 6, KeyRelease = 7): X11's headers define KeyPress and KeyRelease as
 	// macros, so the names can't be spelled in a file that sees them (the Linux build)
 	const int type = static_cast<int>(ev->type());
+	// QEvent::ShortcutOverride (51): Escape belongs to the key layer while it is on (its exit-fullscreen shortcut does
+	// nothing then): taken here, it comes as a key press instead of the shortcut that swallowed it (the live check,
+	// 2026-12-10: "Shortcut pressed: gw_exit_fullscreen (Esc)" and no key)
+	if (type == 51)
+	{
+		if (static_cast<QKeyEvent*>(ev)->key() == Qt::Key_Escape)
+		{
+			ev->accept();
+			return true;
+		}
+		return false;
+	}
 	if (type == 6 || type == 7)
 	{
 		const bool key_down = type == 6;
