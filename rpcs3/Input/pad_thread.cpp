@@ -703,7 +703,7 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 	using clock = std::chrono::steady_clock;
 	static std::vector<vd1_action> s_actions;
 	static std::string s_path;
-	static s64 s_mtime = -1;
+	static std::string s_text;          // the file as last read (a change of any kind reloads it)
 	static clock::time_point s_next{};
 	static u32 s_claim_mode = umax;
 	const clock::time_point now = clock::now();
@@ -717,11 +717,12 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 			const usz slash = m.find_last_of("/\\");
 			s_path = (slash == umax ? std::string() : m.substr(0, slash + 1)) + "keybinds.json";
 		}
-		fs::stat_t info{};
-		const s64 mtime = fs::get_stat(s_path, info) ? info.mtime : -2;
-		if (mtime != s_mtime)
+		// by the content, not the time: two changes within a second (the time's grain) were missed (live, 2026-12-11)
+		fs::file kf(s_path);
+		std::string text = kf ? kf.to_string() : std::string("\x01none");
+		if (text != s_text)
 		{
-			s_mtime = mtime;
+			s_text = std::move(text);
 			s_actions = vd1_load_actions(s_path);
 			vd1_load_icons(s_path);
 			input_log.success("vanillad1: key layer: %u action(s) from %s", static_cast<u32>(s_actions.size()), s_path);
