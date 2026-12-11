@@ -348,10 +348,10 @@ static vd1_vpad_block* vd1_vpad()
 	return s_block;
 }
 
-static void vd1_vpad_apply(Pad& pad)
+static bool vd1_vpad_apply(Pad& pad)
 {
 	vd1_vpad_block* b = vd1_vpad();
-	if (!b) return;
+	if (!b) return false;
 	volatile vd1_vpad_block* vb = b;
 
 	const auto rsxthr = rsx::get_current_renderer();
@@ -361,7 +361,7 @@ static void vd1_vpad_apply(Pad& pad)
 
 	const u32 seq = vb->seq;
 	const u64 until = vb->until_flip;
-	if (!seq || flip >= until) return;
+	if (!seq || flip >= until) return false;
 
 	const u32 buttons = vb->buttons;
 	const u32 sticks = vb->sticks;
@@ -390,6 +390,7 @@ static void vd1_vpad_apply(Pad& pad)
 		if ((sticks & 2) && stick.m_offset == CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X) stick.m_value = rx;
 		if ((sticks & 2) && stick.m_offset == CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y) stick.m_value = ry;
 	}
+	return buttons || sticks;
 }
 
 // vanillad1: mouse layer (F551): VANILLAD1_MOUSE=<settings json>. The game patch patches/opt/mouse_layer.yml (source
@@ -1199,7 +1200,14 @@ void pad_thread::apply_copilots()
 	// vanillad1: virtual pad (P17): Player 1 takes the virtual pad's buttons and sticks on top
 	if (m_pads[0] && m_pads[0]->is_connected())
 	{
-		vd1_vpad_apply(*m_pads[0]);
+		// F551 part G, a test aid: VANILLAD1_VPAD_DEVICE=2 (a PlayStation pad) or 3 (another, Xbox) makes the virtual pad
+		// count as that pad when it presses something (the icons switch as with a real one; no pad on the test PC)
+		static const u32 s_vpad_device = []() -> u32
+		{
+			const char* env = std::getenv("VANILLAD1_VPAD_DEVICE");
+			return env && (env[0] == '2' || env[0] == '3') ? static_cast<u32>(env[0] - '0') : 0u;
+		}();
+		if (vd1_vpad_apply(*m_pads[0]) && s_vpad_device && vd1_mouse_enabled()) vd1_mouse().device = s_vpad_device;
 		vd1_mouse_apply(*m_pads[0]); // vanillad1: mouse layer (F551)
 	}
 }
