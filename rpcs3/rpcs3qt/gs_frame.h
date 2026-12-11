@@ -120,6 +120,9 @@ private:
 	QPoint m_vd1_warp;               // where that put the pointer (window coordinates)
 	bool m_vd1_warp_pending = false; // its move event is still to come
 	bool m_vd1_was_active = false;   // the window was in front at the last tick
+	bool m_vd1_world = false;        // held for the camera (a world): hidden, clipped to the centre (F551, the user 2026-12-10)
+	bool m_vd1_clipped = false;      // Windows' cursor clip is ours
+	int m_vd1_not_world = 0;         // ticks (8 ms) since the world last ticked
 	void vd1_mouse_tick();
 	bool vd1_mouse_event(QEvent* ev);
 	QPoint vd1_picture_centre() const;
