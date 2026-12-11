@@ -632,6 +632,10 @@ void gs_frame::toggle_mouselock()
 
 void gs_frame::update_cursor()
 {
+	// vanillad1: the mouse layer (F551) owns the pointer's look (vd1_mouse_tick): Qt's isActive() here read false with
+	// the game in front, which put the arrow back over the game's own pointer (the user, 2026-12-10)
+	if (vd1_mouse_enabled()) return;
+
 	bool show_mouse;
 
 	if (!isActive())
@@ -1273,32 +1277,41 @@ void gs_frame::vd1_mouse_tick()
 	const bool inside = QRect(QPoint(0, 0), size()).contains(local);
 	const bool button = QGuiApplication::mouseButtons() != Qt::NoButton;
 
-	bool want = false;
+	// The pointer is held (hidden, kept at the picture's centre, its counts turning the view) only for the camera, in a
+	// world; in a menu, a load or a cutscene it is free to leave the window and is the game's only while over it, hidden
+	// there (the game's circle is the pointer) (the user, 2026-12-10). A world that stops ticking for a moment (under
+	// 0.4 s, neither a menu) keeps the hold.
+	const bool world_now = st.mode == 1;
+	m_vd1_not_world = world_now ? 0 : m_vd1_not_world + 1;
+	const bool was_world = m_vd1_world;
+	bool want = false, world = false;
 	if (active && !alt && st.on)
 	{
-		// held: stays held; free: taken back only over the picture with no button down (a drag of the title bar, a resize)
-		want = m_vd1_held || (inside && !button);
+		if (world_now || (was_world && st.mode == 0 && m_vd1_not_world < 50))
+		{
+			// held: stays held; free: taken back only over the window with no button down (a drag of the title bar, a resize)
+			world = (m_vd1_held && was_world) || (inside && !button);
+			want = world;
+		}
+		else
+		{
+			want = inside;
+		}
 	}
+	m_vd1_world = world;
+	if (world != was_world) gui_log.notice("vanillad1: mouse layer: the pointer %s", world ? "held for the camera" : "free");
 
 	if (want != m_vd1_held)
 	{
 		m_vd1_held = want;
 		st.buttons = 0;
 		m_vd1_skip_buttons = want && button;
-		if (want)
-		{
-			setCursor(Qt::BlankCursor);
-			m_show_mouse = false;
-		}
-		else
-		{
-			setCursor(Qt::ArrowCursor);
-			m_show_mouse = true;
-#ifdef _WIN32
-			ClipCursor(nullptr);
-#endif
-		}
-		gui_log.notice("vanillad1: mouse layer: the pointer %s", want ? "held" : "free");
+	}
+	// hidden while the game has it (the window's own pointer: outside the window Windows shows its arrow anyway)
+	if (m_vd1_held == m_show_mouse)
+	{
+		m_show_mouse = !m_vd1_held;
+		setCursor(m_vd1_held ? Qt::BlankCursor : Qt::ArrowCursor);
 	}
 	st.held = m_vd1_held;
 	if (!active && m_vd1_was_active)
@@ -1317,37 +1330,30 @@ void gs_frame::vd1_mouse_tick()
 		if (!m_vd1_raw) gui_log.error("vanillad1: mouse layer: RegisterRawInputDevices failed (%u)", static_cast<u32>(GetLastError()));
 	}
 
-	if (m_vd1_held)
+	if (m_vd1_world)
 	{
-		// a menu: the pointer moves over the cursor's bounds; a world or neither: one point at the centre (the counts turn
-		// the view)
+		// the camera: one point at the picture's centre (the counts turn the view)
 		const qreal dpr = devicePixelRatio();
-		RECT clip{};
-		if (st.mode == 2)
-		{
-			const f32 bx = std::bit_cast<f32>(st.bound_x.load()), by = std::bit_cast<f32>(st.bound_y.load());
-			const f32 bw = std::bit_cast<f32>(st.bound_w.load()), bh = std::bit_cast<f32>(st.bound_h.load());
-			QPoint lo = mapToGlobal(QPoint(0, 0)), hi = mapToGlobal(QPoint(width(), height()));
-			if (bw > 1.0f && bh > 1.0f && bw <= 1280.0f && bh <= 720.0f)
-			{
-				lo = mapToGlobal(vd1_from_game(bx, by, size()).toPoint());
-				hi = mapToGlobal(vd1_from_game(bx + bw, by + bh, size()).toPoint());
-			}
-			clip = {static_cast<LONG>(lo.x() * dpr), static_cast<LONG>(lo.y() * dpr), static_cast<LONG>(hi.x() * dpr) + 1, static_cast<LONG>(hi.y() * dpr) + 1};
-		}
-		else
-		{
-			const QPoint c = mapToGlobal(vd1_picture_centre());
-			clip = {static_cast<LONG>(c.x() * dpr), static_cast<LONG>(c.y() * dpr), static_cast<LONG>(c.x() * dpr) + 1, static_cast<LONG>(c.y() * dpr) + 1};
-		}
+		const QPoint c = mapToGlobal(vd1_picture_centre());
+		const RECT clip{static_cast<LONG>(c.x() * dpr), static_cast<LONG>(c.y() * dpr), static_cast<LONG>(c.x() * dpr) + 1, static_cast<LONG>(c.y() * dpr) + 1};
 		ClipCursor(&clip);
+		m_vd1_clipped = true;
+	}
+	else if (m_vd1_clipped)
+	{
+		ClipCursor(nullptr);
+		m_vd1_clipped = false;
 	}
 #endif
 
-	// a menu started: the pointer goes where the game's cursor is, so the first move continues from there
-	if (m_vd1_held && st.mode == 2 && st.menu_seq != m_vd1_menu_seq)
+	// a menu started from the camera's hold: the hidden pointer goes where the game's cursor is, so the first move
+	// continues from there (from a free pointer the game's cursor comes to the pointer at its first move instead)
+	if (st.mode == 2 && st.menu_seq != m_vd1_menu_seq)
 	{
 		m_vd1_menu_seq = st.menu_seq;
+	}
+	if (was_world && st.mode == 2 && m_vd1_held)
+	{
 		const QPointF c = vd1_from_game(std::bit_cast<f32>(st.cursor_x.load()), std::bit_cast<f32>(st.cursor_y.load()), size());
 		m_vd1_warp = c.toPoint();
 		m_vd1_warp_pending = true; // the move this makes is ours, not the player's: it never takes the cursor
@@ -1395,7 +1401,7 @@ bool gs_frame::vd1_mouse_event(QEvent* ev)
 			st.pointer_seq++;
 		}
 #ifndef _WIN32
-		else
+		else if (m_vd1_world)
 		{
 			// no raw input here: the move from the centre, and back to the centre
 			const QPoint c = vd1_picture_centre();
