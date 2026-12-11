@@ -534,8 +534,22 @@ static const char* const vd1_layouts[7][10] = {
 	{"R2", "L2", "R1", "R3", "R1 R3", "Cross", "Circle", "Square", "Triangle", "L3"}, // 6 cold shoulder
 };
 
+// "flag0".."flag31": not a button: the bit in the block's +0x88 while the action is on (a game patch reads it)
+static int vd1_flag_bit(const std::string& name)
+{
+	if (!name.starts_with("flag") || name.size() < 5 || name.size() > 6) return -1;
+	int n = 0;
+	for (usz i = 4; i < name.size(); i++)
+	{
+		if (name[i] < '0' || name[i] > '9') return -1;
+		n = n * 10 + (name[i] - '0');
+	}
+	return n < 32 ? n : -1;
+}
+
 static bool vd1_is_game_action(const std::string& name)
 {
+	if (vd1_flag_bit(name) >= 0) return true;
 	if (name == "interact") return true;   // reload's button, pressed only while the game offers a prompt
 	for (const char* n : vd1_action_names) if (name == n) return true;
 	return false;
@@ -657,8 +671,9 @@ static s32 vd1_desired_slot()
 }
 
 // The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes; the keys
-// the actions fitting the mode use are claimed (the pad profile and the mouse's own clicks leave them); off: none
-static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2)
+// the actions fitting the mode use are claimed (the pad profile and the mouse's own clicks leave them); off: none.
+// flags: the bits of the actions on now that name "flagN" (the block's +0x88)
+static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 {
 	using clock = std::chrono::steady_clock;
 	static std::vector<vd1_action> s_actions;
@@ -810,6 +825,11 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2)
 		{
 			for (const std::string& b : a.pad)
 			{
+				if (const int bit = vd1_flag_bit(b); bit >= 0)
+				{
+					flags |= 1u << bit;
+					continue;
+				}
 				if (b == "interact")
 				{
 					// held to the release once a prompt was offered (the hold must not drop mid-way: a reload)
@@ -885,6 +905,14 @@ static void vd1_mouse_apply(Pad& pad)
 	const s32 dx = st.raw_dx.exchange(0);
 	const s32 dy = st.raw_dy.exchange(0);
 	const s32 wheel = st.wheel.exchange(0); // the wheel's jobs come with the key layer (F551 part K)
+	// G1: the keyboard and mouse in use when it moves, clicks or a key is down (the pads: vd1_device_note)
+	bool kbm = dx || dy || wheel || (held && st.buttons);
+	if (!kbm)
+	{
+		std::lock_guard lock(st.keys_mutex);
+		kbm = !st.keys.empty();
+	}
+	if (kbm) st.device = 1;
 	if (world && held)
 	{
 		s_total_dx += dx;
@@ -926,7 +954,10 @@ static void vd1_mouse_apply(Pad& pad)
 	// the buttons: fire / aim in a world, Cross / Circle elsewhere (menus, loads, cutscenes); then the key layer's actions
 	const u32 b = held ? st.buttons.load() : 0;
 	u32 d1 = 0, d2 = 0;
-	vd1_keys_apply(mode, s_set.enabled, d1, d2);
+	u32 flags = 0;
+	vd1_keys_apply(mode, s_set.enabled, d1, d2, flags);
+	*wr(0x88) = flags;
+	*wr(0x8c) = st.device;
 	// in a world the left / right buttons are fire / aim by the player's own layout (L1 / R1 with the game's swap);
 	// elsewhere Cross / Circle; either gives way to an action that holds that button in this mode (rebound in the launcher)
 	if ((b & 1) && !vd1_key_claimed("Mouse Left")) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
@@ -942,6 +973,28 @@ static void vd1_mouse_apply(Pad& pad)
 			button.m_value = 255;
 		}
 	}
+}
+
+// F551 part G1: a pad that does something (a button pressed, a stick pushed past the middle) is the device in use: a
+// PlayStation pad (the DS3 / DS4 / DualSense handlers, or Sony's vendor id through SDL) or another
+static void vd1_device_note(const Pad& p, pad_handler h)
+{
+	if (h == pad_handler::null || h == pad_handler::keyboard) return;
+	bool active = false;
+	for (const Button& b : p.m_buttons)
+	{
+		if (b.m_pressed && b.m_value > 64) { active = true; break; }
+	}
+	if (!active)
+	{
+		for (const AnalogStick& s : p.m_sticks)
+		{
+			if (std::abs(static_cast<s32>(s.m_value) - 128) > 64) { active = true; break; }
+		}
+	}
+	if (!active) return;
+	const bool sony = h == pad_handler::ds3 || h == pad_handler::ds4 || h == pad_handler::dualsense || p.m_vendor_id == 0x054C;
+	vd1_mouse().device = sony ? 2 : 3;
 }
 
 void pad_thread::apply_copilots()
@@ -1040,6 +1093,15 @@ void pad_thread::apply_copilots()
 			}
 
 			stick.m_value = static_cast<u16>(std::round(std::clamp(accumulated_value * 127.0f + 128.0f, 0.0f, 255.0f)));
+		}
+	}
+
+	// vanillad1: the device in use (F551 part G1), from each pad's own buttons before the virtual pad's
+	if (vd1_mouse_enabled())
+	{
+		for (usz i = 0; i < m_pads.size() && i < g_cfg_input.player.size(); i++)
+		{
+			if (m_pads[i] && m_pads[i]->is_connected()) vd1_device_note(*m_pads[i], g_cfg_input.player[i]->handler.get());
 		}
 	}
 
