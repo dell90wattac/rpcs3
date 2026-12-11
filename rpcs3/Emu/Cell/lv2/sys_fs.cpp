@@ -1229,6 +1229,31 @@ lv2_file::open_raw_result_t lv2_file::open_raw(const std::string& local_path, s3
 	return {.error = {}, .file = std::move(file)};
 }
 
+// vanillad1: F551 part G: the game's symbols font, read back from the HDD cache at temp/fonts/destiny_symbols_ps3.ttf,
+// comes from the launcher's merged copy (the game's glyphs + our key caps and pad glyphs: tools/fontmerge.py) beside
+// VANILLAD1_MOUSE's settings (nightfall_symbols.ttf), when it is there; the game's own write at boot is left alone
+static std::string vd1_font_override(std::string_view vpath, bool read_only)
+{
+	if (!read_only) return {};
+	constexpr std::string_view tail = "temp/fonts/destiny_symbols_ps3.ttf";
+	if (vpath.size() < tail.size()) return {};
+	const std::string_view end = vpath.substr(vpath.size() - tail.size());
+	for (usz i = 0; i < tail.size(); i++)
+	{
+		if (std::tolower(static_cast<unsigned char>(end[i])) != tail[i]) return {};
+	}
+	static const std::string s_path = []
+	{
+		const char* m = std::getenv("VANILLAD1_MOUSE");
+		if (!m || !*m) return std::string();
+		const std::string p(m);
+		const usz slash = p.find_last_of("/\\");
+		return slash == umax ? std::string() : p.substr(0, slash + 1) + "nightfall_symbols.ttf";
+	}();
+	if (s_path.empty() || !fs::is_file(s_path)) return {};
+	return s_path;
+}
+
 lv2_file::open_result_t lv2_file::open(std::string_view vpath, s32 flags, s32 /*mode*/, const void* arg, u64 size)
 {
 	if (vpath.empty())
@@ -1263,6 +1288,12 @@ lv2_file::open_result_t lv2_file::open(std::string_view vpath, s32 flags, s32 /*
 		default:
 			break;
 		}
+	}
+
+	if (std::string merged = vd1_font_override(vpath, (flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY); !merged.empty())
+	{
+		sys_fs.success("vanillad1: F551: the symbols font from %s", merged);
+		local_path = std::move(merged);
 	}
 
 	auto [error, file] = open_raw(local_path, flags, has_fs_write_rights(vpath), type, mp, ends_with_delim_dot_or_dotdot(vpath));
@@ -1812,7 +1843,11 @@ error_code sys_fs_stat(ppu_thread& ppu, vm::cptr<char> path, vm::ptr<CellFsStat>
 		return {path_error, vpath};
 	}
 
-	const std::string local_path = vfs::get(vpath);
+	std::string local_path = vfs::get(vpath);
+	if (std::string merged = vd1_font_override(vpath, true); !merged.empty() && !local_path.empty())
+	{
+		local_path = std::move(merged);   // vanillad1: F551: the merged font's size, as its read (lv2_file::open)
+	}
 
 	const auto& mp = g_fxo->get<lv2_fs_mount_info_map>().lookup(vpath);
 
