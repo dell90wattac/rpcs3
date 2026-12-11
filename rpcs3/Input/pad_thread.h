@@ -144,6 +144,9 @@ struct vd1_mouse_state
 	std::set<std::string> claimed;   // the keys the key layer's actions fitting the mode use: the pad profile ignores them
 	atomic_t<s32> wheel_up{0};
 	atomic_t<s32> wheel_down{0};
+	// F551 part G1: the device in use (the last that did something): 0 none yet, 1 the keyboard and mouse, 2 a
+	// PlayStation pad, 3 another pad; the pad thread writes it to the block (+0x8c) for the button icons
+	atomic_t<u32> device{0};
 };
 
 vd1_mouse_state& vd1_mouse();
