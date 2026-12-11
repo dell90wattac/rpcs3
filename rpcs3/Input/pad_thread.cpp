@@ -670,6 +670,31 @@ static s32 vd1_desired_slot()
 	return static_cast<s32>(static_cast<u32>(*vm::_ptr<u32>(base + 0x88)));
 }
 
+// F551 part G: the button icon tables from the same file: {"icons": {"world": [32], "menu": [32], "pad": [32]}}, a
+// character per PlayStation glyph U+E000..U+E01F (0 = keep the glyph); the block's +0xa0 gets the one for the device
+// in use and the mode each tick (patches/opt/button_icons.yml reads it). The launcher works them out from the bindings.
+static std::array<std::array<u16, 32>, 3> s_vd1_icons{};
+
+static void vd1_load_icons(const std::string& path)
+{
+	s_vd1_icons = {};
+	fs::file f(path);
+	if (!f) return;
+	auto [root, error] = yaml_load(f.to_string());
+	if (!error.empty()) return;
+	const char* const names[3] = {"world", "menu", "pad"};
+	for (usz t = 0; t < 3; t++)
+	{
+		usz i = 0;
+		for (const auto& v : root["icons"][names[t]])
+		{
+			if (i >= 32) break;
+			const u32 c = v.as<u32>(0u);
+			s_vd1_icons[t][i++] = static_cast<u16>(c <= 0xffff ? c : 0);
+		}
+	}
+}
+
 // The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes; the keys
 // the actions fitting the mode use are claimed (the pad profile and the mouse's own clicks leave them); off: none.
 // flags: the bits of the actions on now that name "flagN" (the block's +0x88)
@@ -682,18 +707,6 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 	static clock::time_point s_next{};
 	static u32 s_claim_mode = umax;
 	const clock::time_point now = clock::now();
-
-	if (!enabled)
-	{
-		if (s_claim_mode != umax)
-		{
-			s_claim_mode = umax;
-			vd1_mouse_state& st = vd1_mouse();
-			std::lock_guard lock(st.keys_mutex);
-			st.claimed.clear();
-		}
-		return;
-	}
 
 	if (now >= s_next)
 	{
@@ -710,9 +723,19 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 		{
 			s_mtime = mtime;
 			s_actions = vd1_load_actions(s_path);
+			vd1_load_icons(s_path);
 			input_log.success("vanillad1: key layer: %u action(s) from %s", static_cast<u32>(s_actions.size()), s_path);
 			s_claim_mode = umax;
 		}
+	}
+	if (!enabled)
+	{
+		// the player plays with a controller: no key is an action's (the icons still follow the pad in use)
+		s_claim_mode = umax;
+		vd1_mouse_state& st = vd1_mouse();
+		std::lock_guard lock(st.keys_mutex);
+		st.claimed.clear();
+		return;
 	}
 	if (mode != s_claim_mode)
 	{
@@ -856,7 +879,7 @@ static void vd1_mouse_apply(Pad& pad)
 	static bool s_logged = false, s_owns = false;
 
 	const u32 a = vd1_mouse_block;
-	if (!vm::check_addr(a, static_cast<u8>(vm::page_readable | vm::page_writable), 0xa0))
+	if (!vm::check_addr(a, static_cast<u8>(vm::page_readable | vm::page_writable), 0xe0))
 	{
 		st.mode = 0;
 		st.raw_dx.exchange(0);
@@ -958,6 +981,12 @@ static void vd1_mouse_apply(Pad& pad)
 	vd1_keys_apply(mode, s_set.enabled, d1, d2, flags);
 	*wr(0x88) = flags;
 	*wr(0x8c) = st.device;
+	// part G: the icon table for the device in use (the keyboard: the menus' or the world's keys; another pad: A B X Y)
+	{
+		const u32 dev = st.device;
+		const std::array<u16, 32>* tab = dev == 1 ? &s_vd1_icons[mode == 2 ? 1 : 0] : dev == 3 ? &s_vd1_icons[2] : nullptr;
+		for (u32 i = 0; i < 32; i++) *vm::get_super_ptr<u16>(a + 0xa0 + 2 * i) = tab ? (*tab)[i] : u16{0};
+	}
 	// in a world the left / right buttons are fire / aim by the player's own layout (L1 / R1 with the game's swap);
 	// elsewhere Cross / Circle; either gives way to an action that holds that button in this mode (rebound in the launcher)
 	if ((b & 1) && !vd1_key_claimed("Mouse Left")) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
