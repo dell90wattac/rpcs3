@@ -670,10 +670,11 @@ static s32 vd1_desired_slot()
 	return static_cast<s32>(static_cast<u32>(*vm::_ptr<u32>(base + 0x88)));
 }
 
-// F551 part G: the button icon tables from the same file: {"icons": {"world": [32], "menu": [32], "pad": [32]}}, a
-// character per PlayStation glyph U+E000..U+E01F (0 = keep the glyph); the block's +0xa0 gets the one for the device
+// F551 part G: the button icon tables from the same file: {"icons": {"world": [33], "menu": [33], "pad": [33]}}, a
+// character per PlayStation glyph U+E000..U+E020 (0 = keep the glyph; the last is the disc drawn under a face button,
+// a square backdrop under key caps); the block's +0xa0 gets the one for the device
 // in use and the mode each tick (patches/opt/button_icons.yml reads it). The launcher works them out from the bindings.
-static std::array<std::array<u16, 32>, 3> s_vd1_icons{};
+static std::array<std::array<u16, 33>, 3> s_vd1_icons{};
 
 static void vd1_load_icons(const std::string& path)
 {
@@ -688,7 +689,7 @@ static void vd1_load_icons(const std::string& path)
 		usz i = 0;
 		for (const auto& v : root["icons"][names[t]])
 		{
-			if (i >= 32) break;
+			if (i >= 33) break;
 			const u32 c = v.as<u32>(0u);
 			s_vd1_icons[t][i++] = static_cast<u16>(c <= 0xffff ? c : 0);
 		}
@@ -880,7 +881,7 @@ static void vd1_mouse_apply(Pad& pad)
 	static bool s_logged = false, s_owns = false;
 
 	const u32 a = vd1_mouse_block;
-	if (!vm::check_addr(a, static_cast<u8>(vm::page_readable | vm::page_writable), 0xe0))
+	if (!vm::check_addr(a, static_cast<u8>(vm::page_readable | vm::page_writable), 0x100))
 	{
 		st.mode = 0;
 		st.raw_dx.exchange(0);
@@ -988,8 +989,8 @@ static void vd1_mouse_apply(Pad& pad)
 	// part G: the icon table for the device in use (the keyboard: the menus' or the world's keys; another pad: A B X Y)
 	{
 		const u32 dev = st.device;
-		const std::array<u16, 32>* tab = dev == 1 ? &s_vd1_icons[mode == 2 ? 1 : 0] : dev == 3 ? &s_vd1_icons[2] : nullptr;
-		for (u32 i = 0; i < 32; i++) *vm::get_super_ptr<u16>(a + 0xa0 + 2 * i) = tab ? (*tab)[i] : u16{0};
+		const std::array<u16, 33>* tab = dev == 1 ? &s_vd1_icons[mode == 2 ? 1 : 0] : dev == 3 ? &s_vd1_icons[2] : nullptr;
+		for (u32 i = 0; i < 33; i++) *vm::get_super_ptr<u16>(a + 0xa0 + 2 * i) = tab ? (*tab)[i] : u16{0};
 	}
 	// F551: the character menu's tabs (roster, character, inventory, settings) take a click. The game's row has no
 	// cursor targets (L1 / R1 only), so a click on a label becomes the L1 / R1 taps that reach it. The menu is the
