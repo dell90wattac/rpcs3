@@ -990,10 +990,67 @@ static void vd1_mouse_apply(Pad& pad)
 		const std::array<u16, 32>* tab = dev == 1 ? &s_vd1_icons[mode == 2 ? 1 : 0] : dev == 3 ? &s_vd1_icons[2] : nullptr;
 		for (u32 i = 0; i < 32; i++) *vm::get_super_ptr<u16>(a + 0xa0 + 2 * i) = tab ? (*tab)[i] : u16{0};
 	}
+	// F551: the character menu's tabs (roster, character, inventory, settings) take a click. The game's row has no
+	// cursor targets (L1 / R1 only), so a click on a label becomes the L1 / R1 taps that reach it. The menu is the
+	// cursor's screen with the tag 0x80830010 (screen +0x10; orbit's is 0x8084c015); it opens on "character"; every L1 /
+	// R1 edge reaching the game moves the tab (the row does not wrap). A click on an end tab presses three times
+	// (extra presses do nothing at the end), so a count gone wrong comes right again.
+	static u32 s_prev_screen = 0;
+	static s32 s_tab = 1, s_tab_taps = 0;
+	static bool s_tab_l1 = false, s_tab_r1 = false, s_tab_click = false, s_prev_left = false;
+	static clock::time_point s_tab_t{};
+	const u32 scr = rd(0x2c);
+	const bool tabs = menu && scr && vm::check_addr(scr + 0x10, vm::page_readable, 4) && *vm::_ptr<u32>(scr + 0x10) == 0x80830010u;
+	if (scr != s_prev_screen)
+	{
+		s_prev_screen = scr;
+		if (tabs) { s_tab = 1; s_tab_taps = 0; }
+	}
+	const bool left = (b & 1) != 0;
+	if (tabs && left && !s_prev_left)
+	{
+		const f32 px = std::bit_cast<f32>(st.pointer_x.load()), py = std::bit_cast<f32>(st.pointer_y.load());
+		static constexpr f32 xs[5] = {92.0f, 168.0f, 272.0f, 374.0f, 466.0f};     // the labels' spans, 1280 x 720
+		if (py >= 16.0f && py <= 68.0f && px >= xs[0] && px < xs[4])
+		{
+			s32 k = 0;
+			while (k < 3 && px >= xs[k + 1]) k++;
+			s_tab_taps = k == 0 ? -3 : k == 3 ? 3 : k - s_tab;
+			s_tab_t = now;
+			s_tab_click = true;
+		}
+	}
+	if (!left) s_tab_click = false;
+	s_prev_left = left;
+	if (s_tab_taps != 0)
+	{
+		// one tap: 100 ms down, 250 ms up (the tab's slide takes the next press only after it)
+		const auto t = now - s_tab_t;
+		if (t < std::chrono::milliseconds(100)) d2 |= s_tab_taps > 0 ? CELL_PAD_CTRL_R1 : CELL_PAD_CTRL_L1;
+		else if (t >= std::chrono::milliseconds(350)) { s_tab_taps += s_tab_taps > 0 ? -1 : 1; s_tab_t = now; }
+		if (!tabs) s_tab_taps = 0;
+	}
+
 	// in a world the left / right buttons are fire / aim by the player's own layout (L1 / R1 with the game's swap);
 	// elsewhere Cross / Circle; either gives way to an action that holds that button in this mode (rebound in the launcher)
-	if ((b & 1) && !vd1_key_claimed("Mouse Left")) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
+	if ((b & 1) && !vd1_key_claimed("Mouse Left") && !s_tab_click) { if (world) vd1_resolve("fire", d1, d2); else d2 |= CELL_PAD_CTRL_CROSS; }
 	if ((b & 2) && !vd1_key_claimed("Mouse Right")) { if (world) vd1_resolve("aim", d1, d2); else d2 |= CELL_PAD_CTRL_CIRCLE; }
+
+	// the tab count follows every L1 / R1 that reaches the game on the menu (keys, pads and ours)
+	if (tabs)
+	{
+		bool l1 = (d2 & CELL_PAD_CTRL_L1) != 0, r1 = (d2 & CELL_PAD_CTRL_R1) != 0;
+		for (const ButtonExternal& bt : pad.m_buttons_external)
+		{
+			if (bt.m_offset != CELL_PAD_BTN_OFFSET_DIGITAL2 || !bt.m_pressed) continue;
+			if (bt.m_outKeyCode == CELL_PAD_CTRL_L1) l1 = true;
+			if (bt.m_outKeyCode == CELL_PAD_CTRL_R1) r1 = true;
+		}
+		if (l1 && !s_tab_l1) s_tab = std::max(0, s_tab - 1);
+		if (r1 && !s_tab_r1) s_tab = std::min(3, s_tab + 1);
+		s_tab_l1 = l1;
+		s_tab_r1 = r1;
+	}
 	if (!d1 && !d2) return;
 
 	for (ButtonExternal& button : pad.m_buttons_external)
