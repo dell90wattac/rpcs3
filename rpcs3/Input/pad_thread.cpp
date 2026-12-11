@@ -899,6 +899,9 @@ static void vd1_mouse_apply(Pad& pad)
 		s_next_read = now + std::chrono::milliseconds(500);
 		vd1_mouse_read_settings(s_set);
 		st.on = s_set.enabled;
+		// G1: a player who chose the keyboard and mouse uses them from the start (the HUD's prompt icons are laid out
+		// once while the game starts, before any input: they take the icon table in force then)
+		if (st.device == 0 && s_set.enabled) st.device = 1;
 	}
 
 	const auto rd = [a](u32 off) -> u32 { return *vm::_ptr<u32>(a + off); };
