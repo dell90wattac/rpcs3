@@ -500,6 +500,7 @@ struct vd1_action
 	bool was = false, latched = false;
 	bool armed = false;          // this press began while the action fitted the mode (a press or hold works only then)
 	bool gate = false;           // "interact": a prompt was offered during this press (it holds to the release)
+	std::chrono::steady_clock::time_point held_since{}, hold_until{};   // "interact" with no prompt: Square's own hold
 	std::chrono::steady_clock::time_point until{};
 	int slot = -1;               // weapon: 0 primary, 1 special, 2 heavy
 	int taps = 0;                // weapon: taps still to send
@@ -773,7 +774,12 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 		const bool released = !down_now && a.was;
 		const bool was_armed = a.armed;
 		a.was = down_now;
-		if (pressed) a.armed = fits;
+		if (pressed)
+		{
+			a.armed = fits;
+			a.held_since = now;
+			a.hold_until = {};
+		}
 		if (!down_now)
 		{
 			a.armed = false;
@@ -843,8 +849,8 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 			}
 			break;
 		}
-		default: // press
-			on = down_now && a.armed;
+		default: // press (an "interact" hold without a prompt runs to its own end: hold_until)
+			on = (down_now && a.armed) || now < a.hold_until;
 			break;
 		}
 		if (on)
@@ -860,7 +866,18 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 				{
 					// held to the release once a prompt was offered (the hold must not drop mid-way: a reload)
 					if (!a.gate) a.gate = vd1_prompt_offered() != 0;
-					if (a.gate) vd1_resolve("reload", d1, d2);
+					if (a.gate)
+					{
+						vd1_resolve("reload", d1, d2);
+						continue;
+					}
+					// no prompt offered (the Ghost's Summon Vehicle, the user 2026-12-11): Square once the key is
+					// held 250 ms, then for 600 ms at least, so it never reads as a tap (a tap of Square reloads)
+					if (now - a.held_since >= std::chrono::milliseconds(250))
+					{
+						if (a.hold_until == std::chrono::steady_clock::time_point{}) a.hold_until = now + std::chrono::milliseconds(600);
+						vd1_resolve("reload", d1, d2);
+					}
 					continue;
 				}
 				vd1_resolve(b, d1, d2);
