@@ -701,10 +701,15 @@ static void vd1_load_icons(const std::string& path)
 // The key layer's pad bits now (mode: 0 neither, 1 world, 2 menu); the actions file read again when it changes; the keys
 // the actions fitting the mode use are claimed (the pad profile and the mouse's own clicks leave them); off: none.
 // flags: the bits of the actions on now that name "flagN" (the block's +0x88)
-// F551: the Ghost's nav mode, judged by its buttons (vd1_mouse_apply): until this time "interact" may hold Square with
-// no prompt (Summon Vehicle). Outside it a held Square with nothing near reloads (live, 2026-12-11), so the hold stays
-// gated there.
-static std::chrono::steady_clock::time_point s_vd1_nav_until{};
+// F551: the Ghost out (nav mode): the game's own byte, player 0's input record +0x3b (0x018E6BEB): 1 in nav mode, 0
+// out of it; it follows every way in and out (Select held; Circle, firing, the vehicle summoned), found by a memory
+// diff (re/notes/F551/navdiff.py, navcheck.py, 2026-12-11). There "interact" may hold Square with no prompt (Summon
+// Vehicle); outside it a held Square with nothing near reloads, so the hold stays gated.
+static bool vd1_nav_mode()
+{
+	constexpr u32 addr = 0x018E6BEB;
+	return vm::check_addr(addr, vm::page_readable, 1) && *vm::_ptr<u8>(addr) == 1;
+}
 
 static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 {
@@ -878,7 +883,7 @@ static void vd1_keys_apply(u32 mode, bool enabled, u32& d1, u32& d2, u32& flags)
 					}
 					// no prompt offered, the Ghost out (Summon Vehicle, the user 2026-12-11): Square once the key is
 					// held 250 ms, then for 600 ms at least, so it never reads as a tap
-					if (now < s_vd1_nav_until && now - a.held_since >= std::chrono::milliseconds(250))
+					if (vd1_nav_mode() && now - a.held_since >= std::chrono::milliseconds(250))
 					{
 						if (a.hold_until == std::chrono::steady_clock::time_point{}) a.hold_until = now + std::chrono::milliseconds(600);
 						vd1_resolve("reload", d1, d2);
@@ -1006,28 +1011,6 @@ static void vd1_mouse_apply(Pad& pad)
 	const u32 b = held ? st.buttons.load() : 0;
 	u32 d1 = 0, d2 = 0;
 	u32 flags = 0;
-	// the Ghost's nav mode: on after Select held 0.3 s (the game's own way out of it); off at Circle or L3, at a new
-	// Select press, or 20 s after the last hold (the game leaves it in other ways too: then a held E may reload)
-	{
-		static clock::time_point s_sel_since{};
-		static bool s_sel_was = false;
-		bool sel = false, out = false;
-		for (const ButtonExternal& eb : pad.m_buttons_external)
-		{
-			if (!eb.m_pressed) continue;
-			if (eb.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 && eb.m_outKeyCode == CELL_PAD_CTRL_SELECT) sel = true;
-			if ((eb.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL2 && eb.m_outKeyCode == CELL_PAD_CTRL_CIRCLE)
-				|| (eb.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 && eb.m_outKeyCode == CELL_PAD_CTRL_L3)) out = true;
-		}
-		if (sel && !s_sel_was)
-		{
-			s_sel_since = now;
-			s_vd1_nav_until = {};
-		}
-		if (sel && now - s_sel_since >= std::chrono::milliseconds(300)) s_vd1_nav_until = now + std::chrono::seconds(20);
-		if (out) s_vd1_nav_until = {};
-		s_sel_was = sel;
-	}
 	vd1_keys_apply(mode, s_set.enabled, d1, d2, flags);
 	*wr(0x88) = flags;
 	*wr(0x8c) = st.device;
